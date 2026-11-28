@@ -92,7 +92,7 @@ impl SpanCopier {
         session: &Session,
         copies: &[(Buffer, usize, Buffer, usize, usize)],
     ) -> Result<Ticket> {
-        if copies.len() < 64 {
+        if copies.len() < 16 {
             return session.copy_many(copies);
         }
         let (spans, buffers) = session.prepare_copy_many(copies)?;
@@ -649,6 +649,10 @@ impl Snapshot {
             .into_iter()
             .filter(|p| p.buffer.allocation.handle.is_none())
             .collect::<Vec<_>>();
+        // Enqueue mutable span copies on compute before publishing paged KV so
+        // publish_shared's synchronization also drains the copies (one fence
+        // instead of two) while preserving transfer-stream safety.
+        let mut copied = None;
         if !pending.is_empty() {
             let bank = session.allocate(bytes.checked_add(255).ok_or("Snapshot size overflow")?)?;
             let base = (bank.pointer() as usize).div_ceil(256) * 256 - bank.pointer() as usize;
@@ -668,13 +672,16 @@ impl Snapshot {
                     },
                 });
             }
-            if let Some(copier) = copier {
-                copier.copy_many(session, &copies)?.wait()?;
+            copied = Some(if let Some(copier) = copier {
+                copier.copy_many(session, &copies)?
             } else {
-                session.copy_many(&copies)?.wait()?;
-            }
+                session.copy_many(&copies)?
+            });
         }
         pieces.extend(publish_shared(session, buffers, &shared)?);
+        if let Some(ticket) = copied {
+            ticket.wait()?;
+        }
         Ok(Self {
             history: history.to_vec(),
             pieces,
@@ -799,7 +806,7 @@ impl Worker {
                 .collect::<Result<Vec<_>>>()?;
             self.session.release_pages_many(&kv_buffers)?;
             if let Some(bank) = owner.bank {
-                const MAX_IDLE_OWNERS: usize = 4;
+                const MAX_IDLE_OWNERS: usize = 16;
                 let runtime = self.batch.as_mut().unwrap();
                 if runtime.idle_owners.len() < MAX_IDLE_OWNERS.min(runtime.contract.owners) {
                     runtime.idle_owners.push(super::batch::IdleOwner {

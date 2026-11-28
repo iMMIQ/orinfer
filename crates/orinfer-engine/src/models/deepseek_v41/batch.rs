@@ -828,6 +828,7 @@ pub(super) struct Layout {
     pub decode: bool,
     pub decoder_roles: Vec<super::replay::Role>,
     pub pad_slot: Option<usize>,
+    pub producer_pad_slot: Option<usize>,
     pub bucketed: bool,
     work_shape: Option<Vec<usize>>,
     work_padding: bool,
@@ -868,6 +869,7 @@ impl Layout {
             decode,
             decoder_roles,
             pad_slot: None,
+            producer_pad_slot: None,
             bucketed: false,
             work_shape: None,
             work_padding,
@@ -919,6 +921,35 @@ impl Layout {
         }
         self.rows = Rows::packet(&self.segments, owners, capacity)?;
         self.pad_slot = Some(slot);
+        self.enable_bucketing();
+        Ok(())
+    }
+    /// Append a scratch Producer-only padding segment (zero decoder rows / zero outputs)
+    /// to snap odd pure-prefill chunks onto prewarmed canonical Trunk graph buckets.
+    pub(super) fn append_producer_pad(
+        &mut self,
+        slot: usize,
+        pad_tokens: usize,
+        capacity: usize,
+        owners: usize,
+    ) -> Result<()> {
+        if pad_tokens == 0
+            || self.decode
+            || self.producer_pad_slot.is_some()
+            || self.pad_slot == Some(slot)
+        {
+            return Err("Invalid producer padding layout request".into());
+        }
+        self.segments.push(BatchSegment {
+            slot,
+            tokens: pad_tokens,
+        });
+        self.decoder_roles.push(super::replay::Role::Producer);
+        if let Some(shape) = &mut self.work_shape {
+            shape.push(pad_tokens);
+        }
+        self.rows = Rows::packet(&self.segments, owners, capacity)?;
+        self.producer_pad_slot = Some(slot);
         self.enable_bucketing();
         Ok(())
     }
@@ -2617,7 +2648,7 @@ impl Worker {
             inputs.push((get(&self.buffers, name)?.slice(0, bytes.len())?, bytes));
         }
         self.session.upload_inputs(&inputs)?;
-        let sampled = if let Some(trace) = &super::diag().batch_trace {
+        let (sampled, pre_readback) = if let Some(trace) = &super::diag().batch_trace {
             let owners = &self.batch_runtime()?.owners;
             let name = layout
                 .segments
@@ -2642,7 +2673,7 @@ impl Worker {
                 &path,
             )?;
             self.trace_rings(&path, "after")?;
-            self.sample_batch(&execution, layout, readout)?
+            (self.sample_batch(&execution, layout, readout)?, None)
         } else {
             let pending = self.enqueue_packet_retained(
                 Rc::clone(&execution),
@@ -2695,6 +2726,35 @@ impl Worker {
                 // Model, sampling and readback are ordered on the same stream.
                 self.sample_batch(&execution, layout, readout)
             });
+            // When returning best_value/best_index directly (e.g. Draft packets),
+            // enqueue the tiny D2H readback BEFORE save_draft and pending.wait() so
+            // save_draft executes on device in parallel with host readback and
+            // eliminates the double stream-fence roundtrip.
+            let pending_readback =
+                match &sampled {
+                    Ok(None) if !layout.outputs.is_empty() => {
+                        let count = execution
+                            .packet
+                            .draft_stride
+                            .map_or(layout.outputs.len(), |stride| {
+                                layout.segments.len() * stride
+                            });
+                        let values = get(
+                            &self.buffers,
+                            execution
+                                .packet
+                                .confidence
+                                .as_ref()
+                                .unwrap_or(&execution.packet.best_value),
+                        )?;
+                        let indices = get(&self.buffers, &execution.packet.best_index)?;
+                        Some(self.session.enqueue_readback(&[
+                            (&values, 0, count * 4),
+                            (&indices, 0, count * 4),
+                        ])?)
+                    }
+                    _ => None,
+                };
             if layout.role == super::PacketRole::Draft
                 && let Some(mut runtime) = self.device_inputs.take()
             {
@@ -2702,10 +2762,13 @@ impl Worker {
                 self.device_inputs = Some(runtime);
                 result?;
             }
+            let readback_result = pending_readback
+                .map(|rb| self.session.wait_readback(rb))
+                .transpose()?;
             // Errors still drain every rank's submitted collective order. On
-            // success the sampling readback has already fenced the model.
+            // success the sampling/readback fence has already completed pending.
             pending.wait()?;
-            sampled?
+            (sampled?, readback_result)
         };
         if !execution.all_captured() {
             execution.record_shared_use();
@@ -2720,6 +2783,9 @@ impl Worker {
                 });
             let (values, indices) = if sampled.is_some() {
                 (vec![], vec![])
+            } else if let Some(pre) = pre_readback {
+                let mut outputs = pre.into_iter();
+                (outputs.next().unwrap(), outputs.next().unwrap())
             } else {
                 let values = get(
                     &self.buffers,
@@ -2834,7 +2900,9 @@ impl Worker {
         }
         let runtime = self.batch_runtime_mut()?;
         for (segment, input) in layout.segments.iter().zip(tokens).filter(|(s, _)| {
-            layout.role == super::PacketRole::Target && layout.pad_slot != Some(s.slot)
+            layout.role == super::PacketRole::Target
+                && layout.pad_slot != Some(s.slot)
+                && layout.producer_pad_slot != Some(s.slot)
         }) {
             runtime
                 .owners

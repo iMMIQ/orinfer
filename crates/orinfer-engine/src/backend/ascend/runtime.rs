@@ -45,7 +45,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             device_bytes: 256 << 20,
-            pinned_bytes: 16 << 20,
+            pinned_bytes: 32 << 20,
             timeout_ms: 10_000,
         }
     }
@@ -718,6 +718,44 @@ impl Session {
             })
         }
     }
+    pub(crate) fn record_compute_event(&self) -> Result<Ticket> {
+        self.submit(
+            self.context.compute,
+            Retained {
+                _buffers: vec![],
+                _host: None,
+                _extra: None,
+            },
+            |_| Ok(()),
+        )
+    }
+    pub(crate) fn wait_on_transfer(&self, ticket: &Ticket) -> Result<Ticket> {
+        self.context.ready()?;
+        self.context
+            .owner
+            .require(ticket.completion.context.owner)?;
+        self.submit(
+            self.context.transfer,
+            Retained {
+                _buffers: vec![],
+                _host: None,
+                _extra: Some(Box::new(ticket.clone())),
+            },
+            |stream| {
+                check(
+                    // SAFETY: Both handles belong to this context; transfer retains source Ticket.
+                    unsafe {
+                        (self.context.api.wait_event)(
+                            stream,
+                            ticket.completion.event,
+                            self.context.limits.timeout_ms,
+                        )
+                    },
+                    "ACL transfer dependency",
+                )
+            },
+        )
+    }
     fn submit(
         &self,
         stream: Handle,
@@ -851,7 +889,20 @@ impl Session {
     }
     /// Upload borrowed regions in compute order, retaining only bounded pinned slabs.
     pub(crate) fn upload_regions(&self, inputs: &[(Buffer, usize, &[u8])]) -> Result<Ticket> {
-        let stream = self.context.compute;
+        self.upload_regions_on(self.context.compute, inputs)
+    }
+    /// Upload borrowed regions asynchronously on the transfer stream to overlap H2D with compute.
+    pub(crate) fn upload_regions_on_transfer(
+        &self,
+        inputs: &[(Buffer, usize, &[u8])],
+    ) -> Result<Ticket> {
+        self.upload_regions_on(self.context.transfer, inputs)
+    }
+    fn upload_regions_on(
+        &self,
+        stream: Handle,
+        inputs: &[(Buffer, usize, &[u8])],
+    ) -> Result<Ticket> {
         let mut bytes = 0usize;
         for (buffer, offset, data) in inputs {
             self.require(buffer)?;

@@ -12,6 +12,7 @@ struct LookupTarget<'a> {
     values: &'a Buffer,
     scales: &'a Buffer,
     mask: &'a Buffer,
+    sharded_ranks: usize,
 }
 
 pub(super) struct Inputs<'a> {
@@ -511,6 +512,15 @@ impl Worker {
         let mut embeddings = embeddings.into_iter();
         let mut device_embeddings = device_embeddings.iter();
         let mut lookup_cursor = 0usize;
+        let overlap_lookups = total_lookups > 0 && tokens.len() >= 128;
+        let pre_packet_event = if overlap_lookups {
+            Some(self.session.record_compute_event()?)
+        } else {
+            None
+        };
+        let mut lookup_released = pre_packet_event.clone();
+        let mut used_lookup_ptrs: Vec<usize> = Vec::with_capacity(total_lookups);
+        let mut waiting_for_release = false;
         // SAFETY: Execution owns the stable graphs and W4 plans; each graph
         // retains its kernels/collectives, and W4 retains tensors/workspace.
         // submit_compute fences partial submission on failure.
@@ -544,7 +554,13 @@ impl Worker {
                         match step {
                             Step::Graph(graph) => graph.execute_on_stream(stream)?,
                             Step::Segment(segment) => segment.execute_on_stream(stream)?,
-                            Step::W4(plan) => plan.execute_on_stream(stream)?,
+                            Step::W4(plan) => {
+                                plan.execute_on_stream(stream)?;
+                                if waiting_for_release {
+                                    lookup_released = Some(self.session.record_compute_event()?);
+                                    waiting_for_release = false;
+                                }
+                            }
                             Step::Embed { .. } => {
                                 if device.as_ref().is_some_and(|d| d.device_coordinates)
                                     && let Some(decoder) = &execution.packet.decoder_coordinates
@@ -588,19 +604,57 @@ impl Worker {
                                 values,
                                 scales,
                                 mask,
+                                sharded_ranks,
                             } => {
-                                self.upload_lookup(
-                                    LookupTarget {
-                                        layer: *layer,
-                                        values,
-                                        scales,
-                                        mask,
-                                    },
-                                    tokens.len(),
-                                    hashes,
-                                    valid,
-                                    first,
-                                )?;
+                                if overlap_lookups {
+                                    let ptr = values.pointer() as usize;
+                                    let disjoint = !used_lookup_ptrs.contains(&ptr);
+                                    if disjoint {
+                                        used_lookup_ptrs.push(ptr);
+                                        if let Some(ev) = &pre_packet_event {
+                                            self.session.wait_on_transfer(ev)?;
+                                        }
+                                    } else {
+                                        let release = match lookup_released.take() {
+                                            Some(ticket) => ticket,
+                                            None => self.session.record_compute_event()?,
+                                        };
+                                        self.session.wait_on_transfer(&release)?;
+                                    }
+                                    let uploaded = self.upload_lookup(
+                                        LookupTarget {
+                                            layer: *layer,
+                                            values,
+                                            scales,
+                                            mask,
+                                            sharded_ranks: *sharded_ranks,
+                                        },
+                                        tokens.len(),
+                                        hashes,
+                                        valid,
+                                        first,
+                                        true,
+                                    )?;
+                                    self.session.wait_on_compute(&uploaded)?;
+                                    if !disjoint {
+                                        waiting_for_release = true;
+                                    }
+                                } else {
+                                    self.upload_lookup(
+                                        LookupTarget {
+                                            layer: *layer,
+                                            values,
+                                            scales,
+                                            mask,
+                                            sharded_ranks: *sharded_ranks,
+                                        },
+                                        tokens.len(),
+                                        hashes,
+                                        valid,
+                                        first,
+                                        false,
+                                    )?;
+                                }
                                 lookup_cursor += 1;
                                 if lookup_cursor == total_lookups
                                     && let Some(windows) = next_windows.take()
@@ -863,6 +917,7 @@ impl Worker {
                 values,
                 scales,
                 mask,
+                sharded_ranks,
             } => {
                 let inputs = self.lookup_inputs(
                     LookupTarget {
@@ -870,6 +925,7 @@ impl Worker {
                         values,
                         scales,
                         mask,
+                        sharded_ranks: *sharded_ranks,
                     },
                     tokens.len(),
                     hashes,
@@ -951,13 +1007,29 @@ impl Worker {
         hashes: &[i64],
         valid: &[bool],
         first: Option<&super::host_inputs::First>,
+        on_transfer: bool,
     ) -> Result<Ticket> {
+        const VALUE_ROW_BYTES: usize = 24 * 256;
+        const SCALE_ROW_BYTES: usize = 24 * 32;
         let LookupTarget {
             layer,
             values,
             scales,
             mask,
+            sharded_ranks,
         } = target;
+        let submit = |regions: &[(Buffer, usize, &[u8])]| {
+            if on_transfer {
+                self.session.upload_regions_on_transfer(regions)
+            } else {
+                self.session.upload_regions(regions)
+            }
+        };
+        let shard_range = (sharded_ranks > 1).then(|| {
+            let local = rows.div_ceil(sharded_ranks);
+            let r = self.rank as usize;
+            (r * local, (r + 1) * local)
+        });
         if let Some(first) = first.filter(|f| f.handles_layer(layer)) {
             let table = self.tables.get(&layer).ok_or("Engram table missing")?;
             let data = first.get(
@@ -967,22 +1039,56 @@ impl Worker {
                 valid,
             )?;
             let buffers = [values, scales, mask];
-            let regions = data
-                .regions()
-                .map(|(plane, offset, bytes)| (Buffer::clone(buffers[plane]), offset, bytes))
-                .collect::<Vec<_>>();
-            return self.session.upload_regions(&regions);
+            let mut regions = Vec::new();
+            for (plane, offset, bytes) in data.regions() {
+                if let (Some((r_start, r_end)), true) = (shard_range, plane < 2) {
+                    let row_b = if plane == 0 {
+                        VALUE_ROW_BYTES
+                    } else {
+                        SCALE_ROW_BYTES
+                    };
+                    let b_start = r_start * row_b;
+                    let b_end = r_end * row_b;
+                    let lo = offset.max(b_start);
+                    let hi = (offset + bytes.len()).min(b_end);
+                    if lo < hi {
+                        regions.push((
+                            Buffer::clone(buffers[plane]),
+                            lo - b_start,
+                            &bytes[lo - offset..hi - offset],
+                        ));
+                    }
+                } else {
+                    regions.push((Buffer::clone(buffers[plane]), offset, bytes));
+                }
+            }
+            return submit(&regions);
         }
         let ids = self.lookup_ids(layer, rows, hashes, valid)?;
         let table = self.tables.get(&layer).ok_or("Engram table missing")?;
         let planes = table.gather_split(&ids, rows * 24 * 288)?;
         let mask_bytes: Vec<u8> = valid.iter().map(|&v| u8::from(v)).collect();
+        if let Some((r_start, r_end)) = shard_range {
+            let v_s = (r_start * VALUE_ROW_BYTES).min(planes.0.len());
+            let v_e = (r_end * VALUE_ROW_BYTES).min(planes.0.len());
+            let s_s = (r_start * SCALE_ROW_BYTES).min(planes.1.len());
+            let s_e = (r_end * SCALE_ROW_BYTES).min(planes.1.len());
+            let mut regions = Vec::with_capacity(3);
+            if v_s < v_e {
+                regions.push((values.clone(), 0usize, &planes.0[v_s..v_e]));
+            }
+            if s_s < s_e {
+                regions.push((scales.clone(), 0usize, &planes.1[s_s..s_e]));
+            }
+            regions.push((mask.clone(), 0usize, mask_bytes.as_slice()));
+            return submit(&regions);
+        }
         let regions = [
             (values.clone(), 0usize, planes.0.as_slice()),
             (scales.clone(), 0usize, planes.1.as_slice()),
             (mask.clone(), 0usize, mask_bytes.as_slice()),
         ];
-        self.session.upload_regions(&regions)
+        submit(&regions)
     }
     fn lookup_inputs(
         &self,
@@ -991,15 +1097,38 @@ impl Worker {
         hashes: &[i64],
         valid: &[bool],
     ) -> Result<Vec<(Buffer, Vec<u8>)>> {
+        const VALUE_ROW_BYTES: usize = 24 * 256;
+        const SCALE_ROW_BYTES: usize = 24 * 32;
         let LookupTarget {
             layer,
             values,
             scales,
             mask,
+            sharded_ranks,
         } = target;
         let ids = self.lookup_ids(layer, rows, hashes, valid)?;
         let table = self.tables.get(&layer).ok_or("Engram table missing")?;
         let planes = table.gather_split(&ids, rows * 24 * 288)?;
+        if sharded_ranks > 1 {
+            let local = rows.div_ceil(sharded_ranks);
+            let r = self.rank as usize;
+            let v_s = (r * local * VALUE_ROW_BYTES).min(planes.0.len());
+            let v_e = ((r + 1) * local * VALUE_ROW_BYTES).min(planes.0.len());
+            let s_s = (r * local * SCALE_ROW_BYTES).min(planes.1.len());
+            let s_e = ((r + 1) * local * SCALE_ROW_BYTES).min(planes.1.len());
+            let mut out = Vec::with_capacity(3);
+            if v_s < v_e {
+                out.push((values.slice(0, v_e - v_s)?, planes.0[v_s..v_e].to_vec()));
+            }
+            if s_s < s_e {
+                out.push((scales.slice(0, s_e - s_s)?, planes.1[s_s..s_e].to_vec()));
+            }
+            out.push((
+                mask.slice(0, valid.len())?,
+                valid.iter().map(|&v| u8::from(v)).collect(),
+            ));
+            return Ok(out);
+        }
         Ok(vec![
             (values.slice(0, planes.0.len())?, planes.0.clone()),
             (scales.slice(0, planes.1.len())?, planes.1.clone()),

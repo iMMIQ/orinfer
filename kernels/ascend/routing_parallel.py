@@ -293,8 +293,6 @@ def _vector_prefix(rows, experts, selected, chunk, pad_last, scan_rows):
 def pack(rows, experts=48, selected=6, chunk=32):
     chunks = T.ceildiv(rows, chunk)
     width = chunk * 8
-    group_size = 8
-    expert_groups = (experts + group_size - 1) // group_size
 
     @T.prim_func
     def main(
@@ -303,30 +301,63 @@ def pack(rows, experts=48, selected=6, chunk=32):
         offsets: T.Tensor((experts, chunks), "int32"),
         gather: T.Tensor((rows * selected,), "int32"),
     ):
-        with T.Kernel(T.ceildiv(expert_groups * chunks, 2), is_npu=True) as (cid, vid):
-            ids = T.alloc_ub((width,), "int32")
-            original = T.alloc_ub((width,), "float32")
-            row_f = T.alloc_ub((width,), "float32")
-            row_i = T.alloc_ub((width,), "int32")
-            task = cid * 2 + vid
-            group, part = task // chunks, task % chunks
-            if group < expert_groups:
-                T.tile.fill(ids, 0)
-                for offset in T.serial(group_size):
-                    expert = group * group_size + offset
-                    if expert < experts:
-                        count, start = counts[expert, part], offsets[expert, part]
-                        if count > 0:
-                            aligned = T.min(width, T.ceildiv(count, 8) * 8)
-                            T.copy(positions[expert, part, :aligned], ids[:aligned])
-                            T.tile.cast(original, ids, "CAST_NONE", width)
-                            T.tile.mul(row_f, original, 0.125)
-                            T.tile.cast(row_i, row_f, "CAST_FLOOR", width)
-                            T.copy(row_i[:count], gather[start : start + count])
-                            T.set_flag("MTE3", "V", 7)
-                            T.wait_flag("MTE3", "V", 7)
+        with T.Kernel(20, is_npu=True) as (cid, vid):
+            with T.Scope("V"):
+                ids = T.alloc_ub((width,), "int32")
+                original = T.alloc_ub((width,), "float32")
+                row_f = T.alloc_ub((width,), "float32")
+                row_i = T.alloc_ub((width,), "int32")
+                c_ub = T.alloc_ub((128,), "int32")
+                o_ub = T.alloc_ub((128,), "int32")
+                aiv = cid * 2 + vid
+                for step in T.serial(T.ceildiv(T.max(0, experts - aiv), 40)):
+                    expert = aiv + step * 40
+                    if chunks <= 128:
+                        T.copy(counts[expert, :chunks], c_ub[:chunks])
+                        T.copy(offsets[expert, :chunks], o_ub[:chunks])
+                        T.set_flag("MTE2", "S", 5)
+                        T.wait_flag("MTE2", "S", 5)
+                        for part in T.serial(chunks):
+                            count = c_ub[part]
+                            start = o_ub[part]
+                            if count > 0:
+                                aligned = T.min(width, T.ceildiv(count, 8) * 8)
+                                T.copy(positions[expert, part, :aligned], ids[:aligned])
+                                T.set_flag("MTE2", "V", 6)
+                                T.wait_flag("MTE2", "V", 6)
+                                T.tile.cast(original, ids, "CAST_NONE", aligned)
+                                T.set_flag("V", "MTE2", 7)
+                                T.wait_flag("V", "MTE2", 7)
+                                T.tile.mul(row_f, original, 0.125)
+                                T.tile.cast(row_i, row_f, "CAST_FLOOR", aligned)
+                                T.set_flag("V", "MTE3", 6)
+                                T.wait_flag("V", "MTE3", 6)
+                                T.copy(row_i[:count], gather[start : start + count])
+                                T.set_flag("MTE3", "V", 7)
+                                T.wait_flag("MTE3", "V", 7)
+                        T.set_flag("S", "MTE2", 5)
+                        T.wait_flag("S", "MTE2", 5)
+                    else:
+                        for part in T.serial(chunks):
+                            count = counts[expert, part]
+                            start = offsets[expert, part]
+                            if count > 0:
+                                aligned = T.min(width, T.ceildiv(count, 8) * 8)
+                                T.copy(positions[expert, part, :aligned], ids[:aligned])
+                                T.set_flag("MTE2", "V", 6)
+                                T.wait_flag("MTE2", "V", 6)
+                                T.tile.cast(original, ids, "CAST_NONE", aligned)
+                                T.set_flag("V", "MTE2", 7)
+                                T.wait_flag("V", "MTE2", 7)
+                                T.tile.mul(row_f, original, 0.125)
+                                T.tile.cast(row_i, row_f, "CAST_FLOOR", aligned)
+                                T.set_flag("V", "MTE3", 6)
+                                T.wait_flag("V", "MTE3", 6)
+                                T.copy(row_i[:count], gather[start : start + count])
+                                T.set_flag("MTE3", "V", 7)
+                                T.wait_flag("MTE3", "V", 7)
 
-    return main
+    return main.with_attr("orinfer.explicit_cross_sync", True)
 
 
 def restore(rows, base=0, experts=48, selected=6, chunk=32, scan_rows=2048):

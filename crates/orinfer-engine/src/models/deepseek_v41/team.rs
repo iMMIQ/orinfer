@@ -120,6 +120,7 @@ pub(super) enum Reply {
     BudgetStatus {
         fits: bool,
         device_free: usize,
+        session_free: usize,
     },
     Requirement(super::memory::Requirement),
 }
@@ -302,7 +303,6 @@ struct ResidentKey {
     outputs: usize,
     decoder_rows: usize,
     clipped: bool,
-    pad_slot: bool,
     work_rows: Vec<usize>,
     segments: Vec<(usize, super::replay::Role)>,
 }
@@ -325,6 +325,9 @@ pub(super) struct Team {
     pub(super) host_hasher: Option<Arc<orinfer_model_sdk::conditional_memory::Hasher>>,
     pub(super) host_prepare: Arc<std::sync::atomic::AtomicBool>,
     rank_free_range: std::cell::Cell<(usize, usize)>,
+    cached_budget: std::cell::Cell<Option<(usize, usize, bool)>>,
+    cached_owner_req:
+        std::cell::RefCell<BTreeMap<(usize, usize, usize), super::memory::Requirement>>,
     resident_graphs: std::cell::RefCell<BTreeSet<ResidentKey>>,
     /// Per-owner maximum verification rows already backed by a pooled journal slab.
     verified_journal_rows: std::cell::RefCell<BTreeMap<usize, usize>>,
@@ -481,6 +484,8 @@ impl Team {
             )),
             host_prepare: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             rank_free_range: std::cell::Cell::new((0, 0)),
+            cached_budget: std::cell::Cell::new(None),
+            cached_owner_req: std::cell::RefCell::new(BTreeMap::new()),
             resident_graphs: std::cell::RefCell::new(BTreeSet::new()),
             verified_journal_rows: std::cell::RefCell::new(BTreeMap::new()),
         };
@@ -644,8 +649,12 @@ impl Team {
                             }
                             Command::Budget(requirement) => {
                                 worker.check_budget(requirement).and_then(|fits| {
-                                    let (device_free, _) = worker.available_memory()?;
-                                    Ok(Reply::BudgetStatus { fits, device_free })
+                                    let (device_free, session_free) = worker.available_memory()?;
+                                    Ok(Reply::BudgetStatus {
+                                        fits,
+                                        device_free,
+                                        session_free,
+                                    })
                                 })
                             }
                             Command::Reclaim => {
@@ -1169,6 +1178,25 @@ impl Team {
             self.resident_graphs.borrow_mut().clear();
         }
         match &command {
+            Command::Budget(_)
+            | Command::OwnerRequirement(_, _, _)
+            | Command::PlanSnapshot { .. }
+            | Command::PlanHost { .. }
+            | Command::RoutingGroups(_) => {}
+            _ => {
+                self.cached_budget.set(None);
+            }
+        }
+        match &command {
+            Command::StartOwner { .. }
+            | Command::Release(_)
+            | Command::Reclaim
+            | Command::ReclaimForAdmission => {
+                self.cached_owner_req.borrow_mut().clear();
+            }
+            _ => {}
+        }
+        match &command {
             Command::Release(None) => self.verified_journal_rows.borrow_mut().clear(),
             Command::Release(Some(slot)) => {
                 self.verified_journal_rows.borrow_mut().remove(slot);
@@ -1215,6 +1243,16 @@ impl Team {
         Ok(())
     }
     pub fn exchange_heavy(&self, command: Command) -> Result<Vec<Reply>> {
+        self.cached_budget.set(None);
+        if matches!(
+            command,
+            Command::StartOwner { .. }
+                | Command::Release(_)
+                | Command::Reclaim
+                | Command::ReclaimForAdmission
+        ) {
+            self.cached_owner_req.borrow_mut().clear();
+        }
         let replies = self.peers.exchange_heavy(command)?;
         self.sync_resident_graphs();
         Ok(replies)
@@ -1295,6 +1333,7 @@ impl Team {
         tokens: Vec<Vec<u32>>,
         full: bool,
     ) -> Result<(Vec<Output>, f64, f64)> {
+        self.cached_budget.set(None);
         forward(&self.peers, layout, tokens, full, self.graphs_enabled)
     }
     #[cfg(test)]
@@ -1306,6 +1345,7 @@ impl Team {
         budget: Option<CaptureBudget>,
         maintenance: impl FnOnce(),
     ) -> Result<(Vec<Output>, Timing)> {
+        self.cached_budget.set(None);
         forward_with(
             &self.peers,
             layout,
@@ -1324,6 +1364,7 @@ impl Team {
         readout: Readout,
         graph: bool,
     ) -> Result<(Vec<Output>, Timing)> {
+        self.cached_budget.set(None);
         forward_with(&self.peers, layout, tokens, readout, None, || {}, graph)
     }
 
@@ -1413,7 +1454,6 @@ impl Team {
             outputs: layout.outputs.len(),
             decoder_rows,
             clipped,
-            pad_slot: layout.pad_slot.is_some(),
             work_rows,
             segments,
         })
@@ -1442,7 +1482,7 @@ impl Team {
         let started = Instant::now();
         let draft_block = self.draft_blocks.first().copied();
         let draft_owners = if draft_block.is_some() {
-            owners.min(14)
+            owners.min(16)
         } else {
             2
         };
@@ -1486,11 +1526,16 @@ impl Team {
                     .exchange_heavy(Command::PrepareParts(layout.clone(), plan))?;
                 self.sync_resident_graphs();
             }
+            if let Some(key) = self.resident_key(&layout) {
+                self.resident_graphs.borrow_mut().insert(key);
+            }
             Ok(true)
         };
         let mut captured = 0usize;
-        // 1. Pure prefill 2048- and 1024-row Trunks (also pays one-time ACLNN/TileLang load).
-        for pure_rows in [capacity, 1024usize] {
+        // 1. Pure prefill canonical Trunk buckets (also pays one-time ACLNN/TileLang load).
+        for pure_rows in [
+            capacity, 1536usize, 1024usize, 768usize, 512usize, 256usize, 128usize,
+        ] {
             if pure_rows > capacity {
                 continue;
             }
@@ -1533,7 +1578,7 @@ impl Team {
             }
         }
         if draft_owners >= 9 {
-            for rows in [64usize, 80, 96] {
+            for rows in [48usize, 64, 80, 96] {
                 if rows > capacity || rows > output_cap {
                     continue;
                 }
@@ -1553,7 +1598,7 @@ impl Team {
                 }
             }
         }
-        // 3. Mixed 2048/1024 Trunks + canonical Tail/Head buckets (both <=8 and >8 owners).
+        // 3. Mixed canonical Trunks + Tail/Head buckets (both <=8 and >8 owners).
         if let Some(replay) = contract.decoder_replay.as_ref() {
             for (total_rows, dec_rows) in [
                 (capacity, 12usize),
@@ -1561,10 +1606,28 @@ impl Team {
                 (capacity, 24usize),
                 (capacity, 32usize),
                 (capacity, 64usize),
+                (capacity, 96usize),
                 (capacity, 127usize),
+                (1536usize, 32usize),
+                (1536usize, 64usize),
+                (1536usize, 96usize),
+                (1536usize, 127usize),
                 (1024usize, 24usize),
                 (1024usize, 32usize),
                 (1024usize, 64usize),
+                (1024usize, 96usize),
+                (1024usize, 127usize),
+                (768usize, 32usize),
+                (768usize, 64usize),
+                (768usize, 96usize),
+                (768usize, 127usize),
+                (512usize, 32usize),
+                (512usize, 64usize),
+                (512usize, 96usize),
+                (512usize, 127usize),
+                (256usize, 32usize),
+                (256usize, 64usize),
+                (256usize, 96usize),
             ] {
                 if total_rows > capacity || dec_rows >= total_rows || dec_rows > output_cap {
                     continue;
@@ -1586,11 +1649,32 @@ impl Team {
                     captured += 1;
                 }
             }
-            // 9- and 10-owner mixed 2048 shapes capture WorkPad::Bucketed=1024 Trunk
+            // 9- and 10-owner mixed Trunks capture WorkPad::Bucketed=1024 graphs
             // (with both <=8 and >8 decoder Tail graphs) when >8 owners are active.
             if draft_owners >= 9 {
-                for dec_rows in [64usize, 127usize] {
-                    if dec_rows >= capacity || dec_rows > output_cap {
+                for (total_rows, dec_rows) in [
+                    (capacity, 32usize),
+                    (capacity, 64usize),
+                    (capacity, 96usize),
+                    (capacity, 127usize),
+                    (1536usize, 32usize),
+                    (1536usize, 64usize),
+                    (1536usize, 96usize),
+                    (1536usize, 127usize),
+                    (1024usize, 32usize),
+                    (1024usize, 64usize),
+                    (1024usize, 96usize),
+                    (1024usize, 127usize),
+                    (768usize, 64usize),
+                    (768usize, 96usize),
+                    (768usize, 127usize),
+                    (512usize, 64usize),
+                    (512usize, 96usize),
+                    (512usize, 127usize),
+                    (256usize, 64usize),
+                    (256usize, 96usize),
+                ] {
+                    if total_rows > capacity || dec_rows >= total_rows || dec_rows > output_cap {
                         continue;
                     }
                     for total_owners in [9usize, 10usize] {
@@ -1607,7 +1691,7 @@ impl Team {
                         let mut segs = Vec::with_capacity(real_dec + 1);
                         segs.push(orinfer_model_sdk::architecture::BatchSegment {
                             slot: 0,
-                            tokens: capacity - dec_rows,
+                            tokens: total_rows - dec_rows,
                         });
                         for slot in 1..=real_dec {
                             segs.push(orinfer_model_sdk::architecture::BatchSegment {
@@ -1638,135 +1722,260 @@ impl Team {
             // Final-window mixed buckets (1 Final prefill keeping `keep` decoder rows + decode/pad).
             let keep = replay.keep;
             if replay.final_prompt_only && keep > 0 && keep < capacity {
-                for (total_rows, target_dec, target_out) in [
-                    (capacity, 192usize, 32usize),
-                    (capacity, 192usize, 64usize),
-                    (capacity, 256usize, 127usize),
-                    (1024usize, 192usize, 32usize),
-                ] {
-                    if total_rows > capacity || target_out > output_cap || target_dec <= keep {
-                        continue;
-                    }
-                    let extra_dec = target_dec - keep;
-                    let dec_toks = target_out.saturating_sub(1).min(extra_dec);
-                    let pad_len = extra_dec - dec_toks;
-                    let pad_out = target_out.saturating_sub(1 + dec_toks);
-                    let prefill_toks = total_rows.saturating_sub(dec_toks + pad_len);
-                    if prefill_toks < keep {
-                        continue;
-                    }
-                    let mut segs = vec![orinfer_model_sdk::architecture::BatchSegment {
-                        slot: 0,
-                        tokens: prefill_toks,
-                    }];
-                    if dec_toks > 0 {
-                        segs.push(orinfer_model_sdk::architecture::BatchSegment {
-                            slot: 1,
-                            tokens: dec_toks,
-                        });
-                    }
-                    if let Ok(mut fin) = Layout::new(segs, vec![0], false, capacity, owners) {
-                        if dec_toks > 0 {
-                            fin.decoder_roles[1] = super::replay::Role::Continue;
-                            for pos in 0..dec_toks {
-                                fin.outputs.push(1);
-                                fin.output_positions.push(pos);
-                            }
-                        }
-                        let ready = if pad_len > 0 {
-                            fin.append_pad(2, pad_len, pad_out, None, capacity, owners)
-                                .is_ok()
-                        } else {
-                            fin.enable_bucketing();
-                            true
-                        };
-                        if ready && capture_one(fin).unwrap_or(false) {
-                            captured += 1;
-                        }
-                    }
-                }
-                // 9-owner Final-window mixed buckets capture the WorkPad::Bucketed=1024
-                // graphs used when >8 owners are active alongside a final prefill window.
-                if draft_owners >= 9 {
-                    for (target_dec, target_out) in [(192usize, 64usize), (256usize, 127usize)] {
-                        if target_out > output_cap || target_dec <= keep {
+                for total_rows in [capacity, 1536usize, 1024usize, 768usize, 512usize, 256usize] {
+                    for (target_dec, target_out) in [
+                        (192usize, 32usize),
+                        (192usize, 64usize),
+                        (256usize, 64usize),
+                        (256usize, 96usize),
+                        (256usize, 127usize),
+                    ] {
+                        if total_rows > capacity || target_out > output_cap || target_dec <= keep {
                             continue;
                         }
                         let extra_dec = target_dec - keep;
-                        let dec_total = target_out.saturating_sub(1).min(extra_dec);
-                        let per = (dec_total / 8).max(1);
-                        let rem = extra_dec.saturating_sub(per * 7);
-                        let pad_out = target_out.saturating_sub(1 + per * 7);
-                        let prefill_toks = capacity.saturating_sub(per * 7 + rem);
-                        if rem == 0 || prefill_toks < keep || pad_out > rem {
+                        let dec_toks = target_out.saturating_sub(1).min(extra_dec);
+                        let pad_len = extra_dec - dec_toks;
+                        let pad_out = target_out.saturating_sub(1 + dec_toks);
+                        let prefill_toks = total_rows.saturating_sub(dec_toks + pad_len);
+                        if prefill_toks < keep || pad_out > pad_len {
                             continue;
                         }
-                        let mut segs = Vec::with_capacity(8);
-                        segs.push(orinfer_model_sdk::architecture::BatchSegment {
+                        let mut segs = vec![orinfer_model_sdk::architecture::BatchSegment {
                             slot: 0,
                             tokens: prefill_toks,
-                        });
-                        for slot in 1..8 {
+                        }];
+                        if dec_toks > 0 {
                             segs.push(orinfer_model_sdk::architecture::BatchSegment {
-                                slot,
-                                tokens: per,
+                                slot: 1,
+                                tokens: dec_toks,
                             });
                         }
-                        if let Ok(mut fin9) = Layout::new(segs, vec![0], false, capacity, owners) {
-                            for lane in 1..8 {
-                                fin9.decoder_roles[lane] = super::replay::Role::Continue;
-                                for pos in 0..per {
-                                    fin9.outputs.push(lane);
-                                    fin9.output_positions.push(pos);
+                        if let Ok(mut fin) = Layout::new(segs, vec![0], false, capacity, owners) {
+                            if dec_toks > 0 {
+                                fin.decoder_roles[1] = super::replay::Role::Continue;
+                                for pos in 0..dec_toks {
+                                    fin.outputs.push(1);
+                                    fin.output_positions.push(pos);
                                 }
                             }
-                            if fin9
-                                .append_pad(8, rem, pad_out, None, capacity, owners)
-                                .is_ok()
-                                && capture_one(fin9).unwrap_or(false)
-                            {
+                            let ready = if pad_len > 0 {
+                                fin.append_pad(2, pad_len, pad_out, None, capacity, owners)
+                                    .is_ok()
+                            } else {
+                                fin.enable_bucketing();
+                                true
+                            };
+                            if ready && capture_one(fin).unwrap_or(false) {
                                 captured += 1;
                             }
                         }
                     }
                 }
-                // Two-final-window mixed bucket (384 decoder rows = 2x128 Final + 128 decode/pad,
-                // 64 outputs) removes Direct fallbacks when two short final prefills pack together.
-                // Place the large producer chunk on slot 0 (which has full `capacity` token budget).
-                if capacity >= 2048 && keep * 3 <= capacity && 64 <= output_cap {
-                    let dec_toks = 62usize;
-                    let pad_len = keep.saturating_sub(dec_toks);
-                    let prod_toks = capacity - keep * 2 - dec_toks - pad_len;
-                    let segs = vec![
-                        orinfer_model_sdk::architecture::BatchSegment {
-                            slot: 0,
-                            tokens: prod_toks,
-                        },
-                        orinfer_model_sdk::architecture::BatchSegment {
-                            slot: 1,
-                            tokens: keep,
-                        },
-                        orinfer_model_sdk::architecture::BatchSegment {
-                            slot: 2,
-                            tokens: keep,
-                        },
-                        orinfer_model_sdk::architecture::BatchSegment {
-                            slot: 3,
-                            tokens: dec_toks,
-                        },
-                    ];
-                    if let Ok(mut fin2) = Layout::new(segs, vec![1, 2], false, capacity, owners) {
-                        fin2.decoder_roles[3] = super::replay::Role::Continue;
-                        for pos in 0..dec_toks {
-                            fin2.outputs.push(3);
-                            fin2.output_positions.push(pos);
+                // 9-owner Final-window mixed buckets capture WorkPad::Bucketed=1024
+                // graphs (both >8 decoder owners and Producer+>8 total/<=8 decoder owners).
+                if draft_owners >= 9 {
+                    for total_rows in [capacity, 1536usize, 1024usize, 768usize, 512usize, 256usize]
+                    {
+                        for (target_dec, target_out) in [
+                            (192usize, 32usize),
+                            (192usize, 64usize),
+                            (256usize, 64usize),
+                            (256usize, 96usize),
+                            (256usize, 127usize),
+                        ] {
+                            if total_rows > capacity
+                                || target_out > output_cap
+                                || target_dec <= keep
+                            {
+                                continue;
+                            }
+                            let extra_dec = target_dec - keep;
+                            let dec_total = target_out.saturating_sub(1).min(extra_dec);
+                            let per = (dec_total / 8).max(1);
+                            let rem = extra_dec.saturating_sub(per * 7);
+                            let pad_out = target_out.saturating_sub(1 + per * 7);
+                            let prefill_toks = total_rows.saturating_sub(per * 7 + rem);
+                            if rem > 0 && prefill_toks >= keep && pad_out <= rem {
+                                let mut segs = Vec::with_capacity(8);
+                                segs.push(orinfer_model_sdk::architecture::BatchSegment {
+                                    slot: 0,
+                                    tokens: prefill_toks,
+                                });
+                                for slot in 1..8 {
+                                    segs.push(orinfer_model_sdk::architecture::BatchSegment {
+                                        slot,
+                                        tokens: per,
+                                    });
+                                }
+                                if let Ok(mut fin9) =
+                                    Layout::new(segs, vec![0], false, capacity, owners)
+                                {
+                                    for lane in 1..8 {
+                                        fin9.decoder_roles[lane] = super::replay::Role::Continue;
+                                        for pos in 0..per {
+                                            fin9.outputs.push(lane);
+                                            fin9.output_positions.push(pos);
+                                        }
+                                    }
+                                    if fin9
+                                        .append_pad(8, rem, pad_out, None, capacity, owners)
+                                        .is_ok()
+                                        && capture_one(fin9).unwrap_or(false)
+                                    {
+                                        captured += 1;
+                                    }
+                                }
+                            }
+                            // Also cover (Trunk >8, Tail <=8): 1 Producer + 1 Final + 6 Continue + 1 Pad = 9 total, 8 decoder owners.
+                            if total_rows >= 1024 {
+                                let per6 = (dec_total / 7).max(1);
+                                let rem6 = extra_dec.saturating_sub(per6 * 6);
+                                let pad_out6 = target_out.saturating_sub(1 + per6 * 6);
+                                let prod_toks = total_rows.saturating_sub(keep + per6 * 6 + rem6);
+                                if rem6 > 0 && prod_toks > 0 && pad_out6 <= rem6 {
+                                    let mut segs = Vec::with_capacity(8);
+                                    segs.push(orinfer_model_sdk::architecture::BatchSegment {
+                                        slot: 0,
+                                        tokens: prod_toks,
+                                    });
+                                    segs.push(orinfer_model_sdk::architecture::BatchSegment {
+                                        slot: 1,
+                                        tokens: keep,
+                                    });
+                                    for slot in 2..8 {
+                                        segs.push(orinfer_model_sdk::architecture::BatchSegment {
+                                            slot,
+                                            tokens: per6,
+                                        });
+                                    }
+                                    if let Ok(mut fin_p9) =
+                                        Layout::new(segs, vec![1], false, capacity, owners)
+                                    {
+                                        for lane in 2..8 {
+                                            fin_p9.decoder_roles[lane] =
+                                                super::replay::Role::Continue;
+                                            for pos in 0..per6 {
+                                                fin_p9.outputs.push(lane);
+                                                fin_p9.output_positions.push(pos);
+                                            }
+                                        }
+                                        if fin_p9
+                                            .append_pad(8, rem6, pad_out6, None, capacity, owners)
+                                            .is_ok()
+                                            && capture_one(fin_p9).unwrap_or(false)
+                                        {
+                                            captured += 1;
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        if fin2
-                            .append_pad(4, pad_len, 0, None, capacity, owners)
-                            .is_ok()
-                            && capture_one(fin2).unwrap_or(false)
-                        {
-                            captured += 1;
+                    }
+                }
+                // Two-final-window mixed buckets (384 decoder rows = 2x128 Final + 128 decode/pad)
+                // for both <=8 and >8 owners remove Direct fallbacks when two short final prefills pack together.
+                if capacity >= 2048 && keep * 3 <= capacity {
+                    for (total_rows, target_out) in [
+                        (capacity, 64usize),
+                        (capacity, 96usize),
+                        (capacity, 127usize),
+                        (1536usize, 64usize),
+                        (1536usize, 96usize),
+                        (1024usize, 64usize),
+                        (1024usize, 96usize),
+                    ] {
+                        if total_rows > capacity || target_out > output_cap {
+                            continue;
+                        }
+                        let dec_toks = target_out.saturating_sub(2).min(keep);
+                        let pad_len = keep.saturating_sub(dec_toks);
+                        let pad_out = target_out.saturating_sub(2 + dec_toks);
+                        let prod_toks = total_rows.saturating_sub(keep * 2 + dec_toks + pad_len);
+                        if prod_toks > 0 && pad_out <= pad_len {
+                            let segs = vec![
+                                orinfer_model_sdk::architecture::BatchSegment {
+                                    slot: 0,
+                                    tokens: prod_toks,
+                                },
+                                orinfer_model_sdk::architecture::BatchSegment {
+                                    slot: 1,
+                                    tokens: keep,
+                                },
+                                orinfer_model_sdk::architecture::BatchSegment {
+                                    slot: 2,
+                                    tokens: keep,
+                                },
+                                orinfer_model_sdk::architecture::BatchSegment {
+                                    slot: 3,
+                                    tokens: dec_toks,
+                                },
+                            ];
+                            if let Ok(mut fin2) =
+                                Layout::new(segs, vec![1, 2], false, capacity, owners)
+                            {
+                                fin2.decoder_roles[3] = super::replay::Role::Continue;
+                                for pos in 0..dec_toks {
+                                    fin2.outputs.push(3);
+                                    fin2.output_positions.push(pos);
+                                }
+                                let ready = if pad_len > 0 {
+                                    fin2.append_pad(4, pad_len, pad_out, None, capacity, owners)
+                                        .is_ok()
+                                } else {
+                                    fin2.enable_bucketing();
+                                    true
+                                };
+                                if ready && capture_one(fin2).unwrap_or(false) {
+                                    captured += 1;
+                                }
+                            }
+                        }
+                        // >8-owner Two-Final (1 Producer + 2 Final + 6 Continue + 1 Pad = 10 total, 9 decoder owners).
+                        if draft_owners >= 10 {
+                            let per = (dec_toks / 7).max(1);
+                            let rem = keep.saturating_sub(per * 6);
+                            let pad_out9 = target_out.saturating_sub(2 + per * 6);
+                            let prod_toks9 = total_rows.saturating_sub(keep * 2 + per * 6 + rem);
+                            if rem > 0 && prod_toks9 > 0 && pad_out9 <= rem {
+                                let mut segs = Vec::with_capacity(9);
+                                segs.push(orinfer_model_sdk::architecture::BatchSegment {
+                                    slot: 0,
+                                    tokens: prod_toks9,
+                                });
+                                segs.push(orinfer_model_sdk::architecture::BatchSegment {
+                                    slot: 1,
+                                    tokens: keep,
+                                });
+                                segs.push(orinfer_model_sdk::architecture::BatchSegment {
+                                    slot: 2,
+                                    tokens: keep,
+                                });
+                                for slot in 3..9 {
+                                    segs.push(orinfer_model_sdk::architecture::BatchSegment {
+                                        slot,
+                                        tokens: per,
+                                    });
+                                }
+                                if let Ok(mut fin2_9) =
+                                    Layout::new(segs, vec![1, 2], false, capacity, owners)
+                                {
+                                    for lane in 3..9 {
+                                        fin2_9.decoder_roles[lane] = super::replay::Role::Continue;
+                                        for pos in 0..per {
+                                            fin2_9.outputs.push(lane);
+                                            fin2_9.output_positions.push(pos);
+                                        }
+                                    }
+                                    if fin2_9
+                                        .append_pad(9, rem, pad_out9, None, capacity, owners)
+                                        .is_ok()
+                                        && capture_one(fin2_9).unwrap_or(false)
+                                    {
+                                        captured += 1;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1798,8 +2007,9 @@ impl Team {
             self.exchange(Command::Release(None))?;
         }
         eprintln!(
-            "A2 PREWARM READY after {:.3}s; graphs={captured}",
-            started.elapsed().as_secs_f64()
+            "A2 PREWARM READY after {:.3}s; graphs={captured}; resident={}",
+            started.elapsed().as_secs_f64(),
+            self.resident_graphs.borrow().len(),
         );
         Ok(())
     }
@@ -1810,6 +2020,7 @@ impl Team {
         readout: impl Into<Readout>,
         maintenance: impl FnOnce(),
     ) -> Result<(Vec<Output>, Timing)> {
+        self.cached_budget.set(None);
         let started = Instant::now();
         let readout = readout.into();
         let replicated = layout.role == super::PacketRole::Draft;
@@ -1849,6 +2060,7 @@ impl Team {
         tokens: Vec<Vec<u32>>,
         readout: impl Into<Readout>,
     ) -> Result<(Vec<Output>, Timing)> {
+        self.cached_budget.set(None);
         let started = Instant::now();
         let readout = readout.into();
         let sampled = !readout.draws.is_empty();
@@ -1880,6 +2092,7 @@ impl Team {
         )
     }
     pub fn begin_forward(&self, layout: &Layout) -> Result<PreparedForward> {
+        self.cached_budget.set(None);
         let prepared = begin_forward(&self.peers, layout)?;
         self.sync_resident_graphs();
         if prepared.all_graphs()
@@ -1894,6 +2107,7 @@ impl Team {
         layout: &Layout,
         journal: Vec<(usize, usize)>,
     ) -> Result<Instant> {
+        self.cached_budget.set(None);
         let started = Instant::now();
         self.peers.send(Command::GrowCachedAndBeginVerification(
             layout.clone(),
@@ -1990,6 +2204,7 @@ impl Team {
         budget: Option<CaptureBudget>,
         maintenance: impl FnOnce(),
     ) -> Result<(Vec<Output>, Timing)> {
+        self.cached_budget.set(None);
         let key = self.resident_key(&layout);
         let (outputs, timing) = finish_forward(
             &self.peers,
@@ -2004,8 +2219,7 @@ impl Team {
             self.graphs_enabled,
         )?;
         let evicted = self.peers.take_programs_evicted();
-        if evicted || timing.invalidated || timing.captured || (!timing.replay && timing.setup > 0.)
-        {
+        if evicted || timing.invalidated {
             let mut resident = self.resident_graphs.borrow_mut();
             resident.clear();
             if timing.replay
@@ -2075,19 +2289,39 @@ impl Team {
         ))
     }
     pub fn has_budget(&self, requirement: super::memory::Requirement) -> Result<bool> {
+        if let Some((min_dev, min_sess, exhausted_idle)) = self.cached_budget.get() {
+            if requirement.fits(min_dev, min_sess) {
+                return Ok(true);
+            }
+            if exhausted_idle {
+                return Ok(false);
+            }
+        }
         let mut all_fit = true;
         let mut min_free = usize::MAX;
         let mut max_free = 0usize;
+        let mut min_sess = usize::MAX;
         for reply in self.exchange(Command::Budget(requirement))? {
-            let Reply::BudgetStatus { fits, device_free } = reply else {
+            let Reply::BudgetStatus {
+                fits,
+                device_free,
+                session_free,
+            } = reply
+            else {
                 return Err("Invalid A2 budget reply".into());
             };
             all_fit &= fits;
             min_free = min_free.min(device_free);
             max_free = max_free.max(device_free);
+            min_sess = min_sess.min(session_free);
         }
         if min_free != usize::MAX {
             self.rank_free_range.set((min_free, max_free));
+            self.cached_budget.set(Some((min_free, min_sess, !all_fit)));
+            if !all_fit {
+                // check_budget may have dropped excess pooled idle owners.
+                self.cached_owner_req.borrow_mut().clear();
+            }
         }
         Ok(all_fit)
     }
@@ -2097,6 +2331,10 @@ impl Team {
         shared_tokens: usize,
         reserve: usize,
     ) -> Result<super::memory::Requirement> {
+        let key = (tokens, shared_tokens, reserve);
+        if let Some(&req) = self.cached_owner_req.borrow().get(&key) {
+            return Ok(req);
+        }
         let mut maximum = super::memory::Requirement {
             device: 0,
             session: 0,
@@ -2108,6 +2346,11 @@ impl Team {
             maximum.device = maximum.device.max(required.device);
             maximum.session = maximum.session.max(required.session);
         }
+        let mut cache = self.cached_owner_req.borrow_mut();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(key, maximum);
         Ok(maximum)
     }
     pub fn reclaim_programs(&self) -> Result<bool> {

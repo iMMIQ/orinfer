@@ -54,6 +54,49 @@ def quantize_routed(rows, width, routes=8, ranks=8):
     return main.with_attr("orinfer.component_sources", COMPONENT_SOURCES)
 
 
+def pack_routed_quantized(rows, width, routes=8, ranks=8):
+    """Pack already-quantized local A8 rows, scales, and route metadata for one AllGather."""
+    words, pitch = routed_layout(width, routes, ranks)
+    count = T.ceildiv(rows, ranks)
+
+    @T.prim_func
+    def main(
+        x: T.Tensor((count, width), "int8"),
+        scales: T.Tensor((count,), "float32"),
+        indices: T.Tensor((count, routes), "int32"),
+        weights: T.Tensor((count, routes), "float32"),
+        out: T.Tensor((count, pitch), "int32"),
+    ):
+        with T.Kernel(20, is_npu=True) as (cid, vid):
+            packed = T.alloc_ub((pitch,), "int32")
+            xb = T.alloc_ub((width,), "int8")
+            wb = T.alloc_ub((routes,), "float32")
+            wi = T.alloc_ub((routes,), "int32")
+            sb = T.alloc_ub((8,), "float32")
+            si = T.alloc_ub((8,), "int32")
+            T.reinterpretcast(xb, packed, "int8_t")
+            T.reinterpretcast(wi, wb, "int32_t")
+            T.reinterpretcast(si, sb, "int32_t")
+            aiv = cid * 2 + vid
+            if aiv < count:
+                T.tile.fill(packed, 0)
+                T.pipe_barrier("ALL")
+                for step in T.serial(T.ceildiv(count - aiv, 40)):
+                    row = aiv + step * 40
+                    T.copy(x[row, :], xb)
+                    T.copy(indices[row, :], packed[words : words + routes])
+                    T.copy(weights[row, :], wb)
+                    T.copy(scales[row : row + 1], sb[:1])
+                    T.pipe_barrier("ALL")
+                    T.copy(wi, packed[words + routes : words + 2 * routes])
+                    packed[words + 2 * routes] = si[0]
+                    T.pipe_barrier("ALL")
+                    T.copy(packed, out[row, :])
+                    T.pipe_barrier("ALL")
+
+    return main
+
+
 def unpack_routed_metadata(rows, width, routes=8, ranks=8):
     words, pitch = routed_layout(width, routes, ranks)
     count = T.ceildiv(rows, ranks)
@@ -65,7 +108,7 @@ def unpack_routed_metadata(rows, width, routes=8, ranks=8):
         indices: T.Tensor((rows, routes), "int32"),
         weights: T.Tensor((rows, routes), "float32"),
     ):
-        with T.Kernel(T.ceildiv(rows, 2), is_npu=True) as (cid, vid):
+        with T.Kernel(20, is_npu=True) as (cid, vid):
             ib = T.alloc_ub((routes,), "int32")
             wb = T.alloc_ub((routes,), "float32")
             wi = T.alloc_ub((routes,), "int32")
@@ -73,15 +116,226 @@ def unpack_routed_metadata(rows, width, routes=8, ranks=8):
             si = T.alloc_ub((8,), "int32")
             T.reinterpretcast(wb, wi, "float")
             T.reinterpretcast(sb, si, "float")
-            row = cid * 2 + vid
-            if row < rows:
-                T.copy(source[row, words : words + routes], ib)
-                T.copy(source[row, words + routes : words + 2 * routes], wi)
-                si[0] = source[row, words + 2 * routes]
+            aiv = cid * 2 + vid
+            if aiv < rows:
+                for step in T.serial(T.ceildiv(rows - aiv, 40)):
+                    row = aiv + step * 40
+                    T.copy(source[row, words : words + routes], ib)
+                    T.copy(source[row, words + routes : words + 2 * routes], wi)
+                    T.copy(source[row, words + 2 * routes : words + 2 * routes + 1], si[:1])
+                    T.pipe_barrier("ALL")
+                    T.copy(ib, indices[row, :])
+                    T.copy(wb, weights[row, :])
+                    T.copy(sb[:1], scales[row : row + 1])
+                    T.pipe_barrier("ALL")
+
+    return main
+
+
+def attn_shared_layout(kv_width=512, q_width=1280, ranks=8):
+    if kv_width < 32 or kv_width % 32 or q_width < 32 or q_width % 32 or ranks < 1:
+        raise ValueError("Attention shared transport requires aligned KV and Q widths")
+    kv_words = kv_width // 2
+    q_words = q_width // 4
+    pitch = ((kv_words + q_words + 1 + 7) // 8) * 8
+    return kv_words, q_words, pitch
+
+
+def pack_attn_shared(rows, kv_width=512, q_width=1280, ranks=8):
+    """Pack local kv.rope (bf16), q.norm.quant (i8), and q.scale (f32) into one AllGather."""
+    kv_words, q_words, pitch = attn_shared_layout(kv_width, q_width, ranks)
+    count = T.ceildiv(rows, ranks)
+
+    @T.prim_func
+    def main(
+        kv: T.Tensor((count, kv_width), "bfloat16"),
+        q: T.Tensor((count, q_width), "int8"),
+        scales: T.Tensor((count,), "float32"),
+        out: T.Tensor((count, pitch), "int32"),
+    ):
+        with T.Kernel(20, is_npu=True) as (cid, vid):
+            packed = T.alloc_ub((pitch,), "int32")
+            kvi = T.alloc_ub((kv_words,), "int32")
+            kvb = T.alloc_ub((kv_width,), "bfloat16")
+            qi = T.alloc_ub((q_words,), "int32")
+            qb = T.alloc_ub((q_width,), "int8")
+            sb = T.alloc_ub((8,), "float32")
+            si = T.alloc_ub((8,), "int32")
+            T.reinterpretcast(kvb, kvi, "bfloat16_t")
+            T.reinterpretcast(qb, qi, "int8_t")
+            T.reinterpretcast(si, sb, "int32_t")
+            aiv = cid * 2 + vid
+            if aiv < count:
+                T.tile.fill(packed, 0)
                 T.pipe_barrier("ALL")
-                T.copy(ib, indices[row, :])
-                T.copy(wb, weights[row, :])
-                T.copy(sb[:1], scales[row : row + 1])
-                T.pipe_barrier("ALL")
+                for step in T.serial(T.ceildiv(count - aiv, 40)):
+                    row = aiv + step * 40
+                    T.copy(kv[row, :], kvb)
+                    T.copy(q[row, :], qb)
+                    T.copy(scales[row : row + 1], sb[:1])
+                    T.pipe_barrier("ALL")
+                    T.copy(kvi, packed[:kv_words])
+                    T.copy(qi, packed[kv_words : kv_words + q_words])
+                    packed[kv_words + q_words] = si[0]
+                    T.pipe_barrier("ALL")
+                    T.copy(packed, out[row, :])
+                    T.pipe_barrier("ALL")
+
+    return main
+
+
+def unpack_attn_shared(rows, kv_width=512, q_width=1280, ranks=8):
+    """Unpack gathered kv.rope (bf16), q.norm.quant (i8), and q.scale (f32)."""
+    kv_words, q_words, pitch = attn_shared_layout(kv_width, q_width, ranks)
+    count = T.ceildiv(rows, ranks)
+
+    @T.prim_func
+    def main(
+        source: T.Tensor((ranks * count, pitch), "int32"),
+        kv: T.Tensor((rows, kv_width), "bfloat16"),
+        q: T.Tensor((rows, q_width), "int8"),
+        scales: T.Tensor((rows,), "float32"),
+    ):
+        with T.Kernel(20, is_npu=True) as (cid, vid):
+            packed = T.alloc_ub((pitch,), "int32")
+            kvi = T.alloc_ub((kv_words,), "int32")
+            kvb = T.alloc_ub((kv_width,), "bfloat16")
+            qi = T.alloc_ub((q_words,), "int32")
+            qb = T.alloc_ub((q_width,), "int8")
+            sb = T.alloc_ub((8,), "float32")
+            si = T.alloc_ub((8,), "int32")
+            T.reinterpretcast(kvb, kvi, "bfloat16_t")
+            T.reinterpretcast(qb, qi, "int8_t")
+            T.reinterpretcast(sb, si, "float")
+            aiv = cid * 2 + vid
+            if aiv < rows:
+                for step in T.serial(T.ceildiv(rows - aiv, 40)):
+                    row = aiv + step * 40
+                    T.copy(source[row, :], packed)
+                    T.pipe_barrier("ALL")
+                    T.copy(packed[:kv_words], kvi)
+                    T.copy(packed[kv_words : kv_words + q_words], qi)
+                    si[0] = packed[kv_words + q_words]
+                    T.pipe_barrier("ALL")
+                    T.copy(kvb, kv[row, :])
+                    T.copy(qb, q[row, :])
+                    T.copy(sb[:1], scales[row : row + 1])
+                    T.pipe_barrier("ALL")
+
+    return main
+
+
+def pack_pair_fp32(rows, width=512, ranks=8):
+    """Pack two local FP32 row tensors into one buffer for a single AllGather."""
+    if width < 16 or width % 16 or ranks < 1:
+        raise ValueError("Paired FP32 transport requires aligned width")
+    count = T.ceildiv(rows, ranks)
+
+    @T.prim_func
+    def main(
+        first: T.Tensor((count, width), "float32"),
+        second: T.Tensor((count, width), "float32"),
+        out: T.Tensor((count, width * 2), "float32"),
+    ):
+        with T.Kernel(20, is_npu=True) as (cid, vid):
+            a = T.alloc_ub((width,), "float32")
+            b = T.alloc_ub((width,), "float32")
+            aiv = cid * 2 + vid
+            if aiv < count:
+                for step in T.serial(T.ceildiv(count - aiv, 40)):
+                    row = aiv + step * 40
+                    T.copy(first[row, :], a)
+                    T.copy(second[row, :], b)
+                    T.pipe_barrier("ALL")
+                    T.copy(a, out[row, :width])
+                    T.copy(b, out[row, width:])
+                    T.pipe_barrier("ALL")
+
+    return main
+
+
+def unpack_pair_fp32(rows, width=512, ranks=8):
+    """Unpack two gathered FP32 row tensors from one combined buffer."""
+    if width < 16 or width % 16 or ranks < 1:
+        raise ValueError("Paired FP32 transport requires aligned width")
+    count = T.ceildiv(rows, ranks)
+
+    @T.prim_func
+    def main(
+        source: T.Tensor((ranks * count, width * 2), "float32"),
+        first: T.Tensor((rows, width), "float32"),
+        second: T.Tensor((rows, width), "float32"),
+    ):
+        with T.Kernel(20, is_npu=True) as (cid, vid):
+            a = T.alloc_ub((width,), "float32")
+            b = T.alloc_ub((width,), "float32")
+            aiv = cid * 2 + vid
+            if aiv < rows:
+                for step in T.serial(T.ceildiv(rows - aiv, 40)):
+                    row = aiv + step * 40
+                    T.copy(source[row, :width], a)
+                    T.copy(source[row, width:], b)
+                    T.pipe_barrier("ALL")
+                    T.copy(a, first[row, :])
+                    T.copy(b, second[row, :])
+                    T.pipe_barrier("ALL")
+
+    return main
+
+
+def pack_pair_bf16(rows, width=512, ranks=8):
+    """Pack two local BF16 row tensors into one buffer for a single AllGather."""
+    if width < 32 or width % 32 or ranks < 1:
+        raise ValueError("Paired BF16 transport requires aligned width")
+    count = T.ceildiv(rows, ranks)
+
+    @T.prim_func
+    def main(
+        first: T.Tensor((count, width), "bfloat16"),
+        second: T.Tensor((count, width), "bfloat16"),
+        out: T.Tensor((count, width * 2), "bfloat16"),
+    ):
+        with T.Kernel(20, is_npu=True) as (cid, vid):
+            a = T.alloc_ub((width,), "bfloat16")
+            b = T.alloc_ub((width,), "bfloat16")
+            aiv = cid * 2 + vid
+            if aiv < count:
+                for step in T.serial(T.ceildiv(count - aiv, 40)):
+                    row = aiv + step * 40
+                    T.copy(first[row, :], a)
+                    T.copy(second[row, :], b)
+                    T.pipe_barrier("ALL")
+                    T.copy(a, out[row, :width])
+                    T.copy(b, out[row, width:])
+                    T.pipe_barrier("ALL")
+
+    return main
+
+
+def unpack_pair_bf16(rows, width=512, ranks=8):
+    """Unpack two gathered BF16 row tensors from one combined buffer."""
+    if width < 32 or width % 32 or ranks < 1:
+        raise ValueError("Paired BF16 transport requires aligned width")
+    count = T.ceildiv(rows, ranks)
+
+    @T.prim_func
+    def main(
+        source: T.Tensor((ranks * count, width * 2), "bfloat16"),
+        first: T.Tensor((rows, width), "bfloat16"),
+        second: T.Tensor((rows, width), "bfloat16"),
+    ):
+        with T.Kernel(20, is_npu=True) as (cid, vid):
+            a = T.alloc_ub((width,), "bfloat16")
+            b = T.alloc_ub((width,), "bfloat16")
+            aiv = cid * 2 + vid
+            if aiv < rows:
+                for step in T.serial(T.ceildiv(rows - aiv, 40)):
+                    row = aiv + step * 40
+                    T.copy(source[row, :width], a)
+                    T.copy(source[row, width:], b)
+                    T.pipe_barrier("ALL")
+                    T.copy(a, first[row, :])
+                    T.copy(b, second[row, :])
+                    T.pipe_barrier("ALL")
 
     return main

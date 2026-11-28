@@ -143,6 +143,7 @@ pub(crate) struct Runtime {
     active: BTreeSet<usize>,
     resident: BTreeSet<usize>,
     pad_slot: Option<usize>,
+    producer_pad_slot: Option<usize>,
     abandoned: Arc<Mutex<Vec<usize>>>,
     owner: u64,
     next_snapshot: u64,
@@ -412,6 +413,7 @@ impl Runtime {
             active: Default::default(),
             resident: Default::default(),
             pad_slot: None,
+            producer_pad_slot: None,
             abandoned: Default::default(),
             owner: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             next_snapshot: 0,
@@ -624,7 +626,7 @@ impl Runtime {
         Ok(())
     }
     pub(super) fn ensure_pad_slot(&mut self) -> Result<Option<usize>> {
-        const MAX_PAD_TOKENS: usize = 128;
+        const MAX_PAD_TOKENS: usize = 512;
         if let Some(slot) = self.pad_slot {
             if !self.active.contains(&slot) {
                 return Ok(Some(slot));
@@ -647,11 +649,33 @@ impl Runtime {
         self.pad_slot = Some(0);
         Ok(Some(0))
     }
-    fn release_pad_slot(&mut self) -> Result<()> {
-        if let Some(slot) = self.pad_slot.take() {
-            self.team.exchange(Command::Release(Some(slot)))?;
+    pub(super) fn ensure_producer_pad_slot(&mut self) -> Result<Option<usize>> {
+        const MAX_PAD_TOKENS: usize = 512;
+        if let Some(slot) = self.producer_pad_slot {
+            if !self.active.contains(&slot) {
+                return Ok(Some(slot));
+            }
+            self.producer_pad_slot = None;
         }
-        Ok(())
+        let owners = self.team.model.batch.as_ref().map_or(0, |b| b.owners);
+        if owners < 3 {
+            return Ok(None);
+        }
+        let slot = owners - 1;
+        if self.active.contains(&slot) || self.pad_slot == Some(slot) {
+            return Ok(None);
+        }
+        let needed = self.team.owner_requirement(MAX_PAD_TOKENS, 0, 0)?;
+        if !self.team.has_budget(needed)? {
+            return Ok(None);
+        }
+        self.team.exchange(Command::StartOwner {
+            slot,
+            limit: MAX_PAD_TOKENS,
+            snapshot: None,
+        })?;
+        self.producer_pad_slot = Some(slot);
+        Ok(Some(slot))
     }
     fn head_only(&self, input: &GenerationInput) -> bool {
         input.max_new_tokens == 1
@@ -784,7 +808,23 @@ impl Runtime {
         // Prefer pooled non-zero slots in round-robin order so short requests
         // reuse idle owner arenas without slot-0 full-session syncs or hotspots.
         let owners = self.team.model.batch.as_ref().unwrap().owners;
-        let slot = if owners > 1 {
+        let slot = if owners > 2 {
+            let max_normal = owners - 1;
+            let start = self.next_slot.clamp(1, max_normal - 1);
+            if let Some(slot) = (start..max_normal)
+                .chain(1..start)
+                .find(|slot| !self.active.contains(slot))
+            {
+                self.next_slot = if slot + 1 < max_normal { slot + 1 } else { 1 };
+                slot
+            } else if !self.active.contains(&max_normal) {
+                max_normal
+            } else if !self.active.contains(&0) {
+                0
+            } else {
+                return Err("A2 owner capacity exhausted".into());
+            }
+        } else if owners > 1 {
             let start = self.next_slot.clamp(1, owners - 1);
             if let Some(slot) = (start..owners)
                 .chain(1..start)
@@ -803,7 +843,12 @@ impl Runtime {
             return Err("A2 owner capacity exhausted".into());
         };
         if self.pad_slot == Some(slot) {
-            self.release_pad_slot()?;
+            self.pad_slot = None;
+            self.team.exchange(Command::Release(Some(slot)))?;
+        }
+        if self.producer_pad_slot == Some(slot) {
+            self.producer_pad_slot = None;
+            self.team.exchange(Command::Release(Some(slot)))?;
         }
         let resident = !self.head_only(&input);
         let setup_s = started.elapsed().as_secs_f64() - reap_s;
@@ -1228,12 +1273,12 @@ impl Runtime {
         if result.is_ok() && self.statistics.iterations > before_iterations {
             let seconds = started.elapsed().as_secs_f64();
             if self.statistics.prefill_tokens > before_prefill {
-                // Keep DecodeBurst active for healthy decoder cohorts (>= 5) or
+                // Keep DecodeBurst active for large decoder cohorts (>= 8) or
                 // when decoders were held back by a pure-prefill step or an
-                // over-budget mixed step, while prioritizing prefill completion
-                // for tiny 1..4 decoder tails so new requests join decode sooner.
+                // over-budget mixed step, while prioritizing full mixed prefill
+                // for smaller cohorts (1..7) so cold waves drain quickly.
                 if self.statistics.mixed_iterations == before_mixed
-                    || decoding.len() >= 5
+                    || decoding.len() >= 8
                     || seconds > options.target_tpot_ms / 1000.
                 {
                     self.decode_burst.after_prefill(

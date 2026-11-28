@@ -571,8 +571,50 @@ def swiglu_packed_quant(rows, width, limit=10.0):
 
     Bit-exact with the separate swiglu_packed -> quantize pair: the gated FP32
     row rounds through BF16 exactly as the standalone kernels do. Uses a 20-slot
-    (40-AIV) 1-wave persistent loop to avoid per-row wave launch overhead.
+    (40-AIV) 1-wave persistent loop with 8-row UB batching for large batches
+    (`width <= 512` and `rows >= 80`) and 1-row fast path for small decode batches.
     """
+    from kernels.ascend.vector_math import div_127_fp32, div_fp32_rows
+
+    if width > 512:
+
+        @T.prim_func
+        def main_wide(
+            packed: T.Tensor((rows, 2 * width), "bfloat16"),
+            out: T.Tensor((rows, width), "int8"),
+            scales: T.Tensor((rows,), "float32"),
+        ):
+            with T.Kernel(20, is_npu=True) as (cid, vid):
+                gb = T.alloc_ub((1, width), "bfloat16")
+                ub = T.alloc_ub((1, width), "bfloat16")
+                g = T.alloc_ub((1, width), "float32")
+                u = T.alloc_ub((1, width), "float32")
+                exp = T.alloc_ub((1, width), "float32")
+                yb = T.alloc_ub((1, width), "bfloat16")
+                aiv = cid * 2 + vid
+                if aiv < rows:
+                    for step in T.serial(T.ceildiv(rows - aiv, 40)):
+                        row = aiv + step * 40
+                        T.copy(packed[row : row + 1, :width], gb)
+                        T.copy(packed[row : row + 1, width:], ub)
+                        T.tile.cast(g, gb, "CAST_NONE", width)
+                        T.tile.cast(u, ub, "CAST_NONE", width)
+                        T.tile.min(g, g, limit)
+                        T.tile.min(u, u, limit)
+                        T.tile.max(u, u, -limit)
+                        T.tile.mul(exp, g, -1.0)
+                        T.tile.exp(exp, exp)
+                        T.tile.add(exp, exp, 1.0)
+                        T.tile.div(g, g, exp)
+                        T.tile.mul(u, u, g)
+                        T.tile.cast(yb, u, "CAST_RINT", width)
+                        quantize_bf16_row(yb, out, scales, row, width)
+                        T.set_flag("MTE3", "V", 7)
+                        T.wait_flag("MTE3", "V", 7)
+
+        return main_wide.with_attr("orinfer.component_sources", COMPONENT_SOURCES)
+
+    row_tile = 8
 
     @T.prim_func
     def main(
@@ -581,30 +623,110 @@ def swiglu_packed_quant(rows, width, limit=10.0):
         scales: T.Tensor((rows,), "float32"),
     ):
         with T.Kernel(20, is_npu=True) as (cid, vid):
-            gb = T.alloc_ub((1, width), "bfloat16")
-            ub = T.alloc_ub((1, width), "bfloat16")
-            g = T.alloc_ub((1, width), "float32")
-            u = T.alloc_ub((1, width), "float32")
-            exp = T.alloc_ub((1, width), "float32")
-            yb = T.alloc_ub((1, width), "bfloat16")
             aiv = cid * 2 + vid
-            if aiv < rows:
-                for step in T.serial(T.ceildiv(rows - aiv, 40)):
-                    row = aiv + step * 40
-                    T.copy(packed[row : row + 1, :width], gb)
-                    T.copy(packed[row : row + 1, width:], ub)
-                    T.tile.cast(g, gb, "CAST_NONE", width)
-                    T.tile.cast(u, ub, "CAST_NONE", width)
-                    T.tile.min(g, g, limit)
-                    T.tile.min(u, u, limit)
-                    T.tile.max(u, u, -limit)
-                    T.tile.mul(exp, g, -1.0)
-                    T.tile.exp(exp, exp)
-                    T.tile.add(exp, exp, 1.0)
-                    T.tile.div(g, g, exp)
-                    T.tile.mul(u, u, g)
-                    T.tile.cast(yb, u, "CAST_RINT", width)
-                    quantize_bf16_row(yb, out, scales, row, width)
+            if rows < 80:
+                gb1 = T.alloc_ub((1, width), "bfloat16")
+                ub1 = T.alloc_ub((1, width), "bfloat16")
+                g1 = T.alloc_ub((1, width), "float32")
+                u1 = T.alloc_ub((1, width), "float32")
+                exp1 = T.alloc_ub((1, width), "float32")
+                yb1 = T.alloc_ub((1, width), "bfloat16")
+                if aiv < rows:
+                    for step in T.serial(T.ceildiv(rows - aiv, 40)):
+                        row = aiv + step * 40
+                        T.copy(packed[row : row + 1, :width], gb1)
+                        T.copy(packed[row : row + 1, width:], ub1)
+                        T.tile.cast(g1, gb1, "CAST_NONE", width)
+                        T.tile.cast(u1, ub1, "CAST_NONE", width)
+                        T.tile.min(g1, g1, limit)
+                        T.tile.min(u1, u1, limit)
+                        T.tile.max(u1, u1, -limit)
+                        T.tile.mul(exp1, g1, -1.0)
+                        T.tile.exp(exp1, exp1)
+                        T.tile.add(exp1, exp1, 1.0)
+                        T.tile.div(g1, g1, exp1)
+                        T.tile.mul(u1, u1, g1)
+                        T.tile.cast(yb1, u1, "CAST_RINT", width)
+                        quantize_bf16_row(yb1, out, scales, row, width)
+                        T.set_flag("MTE3", "V", 7)
+                        T.wait_flag("MTE3", "V", 7)
+            else:
+                b_gb = T.alloc_ub((row_tile, width), "bfloat16")
+                b_ub = T.alloc_ub((row_tile, width), "bfloat16")
+                b_g = T.alloc_ub((row_tile, width), "float32")
+                b_u = T.alloc_ub((row_tile, width), "float32")
+                b_exp = T.alloc_ub((row_tile, width), "float32")
+                b_yb = T.alloc_ub((row_tile, width), "bfloat16")
+                b_maximum = T.alloc_ub((row_tile, 1), "float32")
+                b_divisor = T.alloc_ub((row_tile, 1), "float32")
+                b_scale_residual = T.alloc_ub((row_tile, 1), "float32")
+                b_scale_negative = T.alloc_ub((row_tile, 1), "float32")
+                b_scale_high = T.alloc_ub((row_tile, 1), "float32")
+                b_scale_low = T.alloc_ub((row_tile, 1), "float32")
+                b_scale = T.alloc_ub((row_tile, 1), "float32")
+                b_scale_tile = T.alloc_ub((row_tile, width), "float32")
+                b_scale_high_tile = T.alloc_ub((row_tile, width), "float32")
+                b_scale_low_tile = T.alloc_ub((row_tile, width), "float32")
+                b_residual = T.alloc_ub((row_tile, width), "float32")
+                b_quotient_low = T.alloc_ub((row_tile, width), "float32")
+                b_product = T.alloc_ub((row_tile, width), "float32")
+                b_rounded = T.alloc_ub((row_tile, width), "float16")
+                b_yq = T.alloc_ub((row_tile, width), "int8")
+                blocks = T.ceildiv(rows, row_tile)
+                T.tile.fill(b_divisor, 127.0)
+                for step in T.serial(T.ceildiv(T.max(0, blocks - aiv), 40)):
+                    base = (aiv + step * 40) * row_tile
+                    valid = T.min(row_tile, rows - base)
+                    if valid < row_tile:
+                        T.tile.fill(b_gb, 0.0)
+                        T.tile.fill(b_ub, 0.0)
+                    T.copy(packed[base : base + valid, :width], b_gb[:valid, :])
+                    T.copy(packed[base : base + valid, width:], b_ub[:valid, :])
+                    T.tile.cast(b_g, b_gb, "CAST_NONE", row_tile * width)
+                    T.tile.cast(b_u, b_ub, "CAST_NONE", row_tile * width)
+                    T.tile.min(b_g, b_g, limit)
+                    T.tile.min(b_u, b_u, limit)
+                    T.tile.max(b_u, b_u, -limit)
+                    T.tile.mul(b_exp, b_g, -1.0)
+                    T.tile.exp(b_exp, b_exp)
+                    T.tile.add(b_exp, b_exp, 1.0)
+                    T.tile.div(b_g, b_g, b_exp)
+                    T.tile.mul(b_u, b_u, b_g)
+                    T.tile.cast(b_yb, b_u, "CAST_RINT", row_tile * width)
+                    T.tile.cast(b_g, b_yb, "CAST_NONE", row_tile * width)
+                    T.tile.abs(b_u, b_g)
+                    T.reduce_max(b_u, b_maximum, dim=1)
+                    T.tile.max(b_maximum, b_maximum, 1e-12)
+                    div_127_fp32(b_maximum, b_divisor, b_scale, b_scale_negative, b_scale_residual)
+                    for r in T.serial(row_tile):
+                        b_scale_high[r, 0] = T.reinterpret(
+                            "float32",
+                            T.bitwise_and(
+                                T.reinterpret("uint32", b_scale[r, 0]), T.uint32(4294963200)
+                            ),
+                        )
+                    T.tile.sub(b_scale_low, b_scale, b_scale_high)
+                    T.tile.broadcast(b_scale_tile, b_scale)
+                    T.tile.broadcast(b_scale_high_tile, b_scale_high)
+                    T.tile.broadcast(b_scale_low_tile, b_scale_low)
+                    div_fp32_rows(
+                        b_g,
+                        b_scale_tile,
+                        b_scale_high_tile,
+                        b_scale_low_tile,
+                        b_g,
+                        b_residual,
+                        b_u,
+                        b_quotient_low,
+                        b_product,
+                    )
+                    T.tile.min(b_g, b_g, 127.0)
+                    T.tile.max(b_g, b_g, -127.0)
+                    T.tile.round(b_g, b_g, row_tile * width)
+                    T.tile.cast(b_rounded, b_g, "CAST_RINT", row_tile * width)
+                    T.tile.cast(b_yq, b_rounded, "CAST_RINT", row_tile * width)
+                    T.copy(b_yq[:valid, :], out[base : base + valid, :])
+                    T.copy(b_scale[:valid, 0], scales[base : base + valid])
                     T.set_flag("MTE3", "V", 7)
                     T.wait_flag("MTE3", "V", 7)
 

@@ -376,9 +376,12 @@ const VERIFY_BUCKETS: &[usize] = &[1, 6, 8, 9, 12, 16, 20, 24, 32, 48, 64, 80, 9
 /// Canonical Mixed decoder-row buckets (max gap 64 <= keep = 128 for <=256,
 /// and 128 <= keep for 257..384 when two final prefills share a mixed packet;
 /// buckets <= 127 trigger cross-family Tail downgrade from SP P[3] to non-SP P[2]).
-/// Includes 12, 20 and 24 so low-load Mixed Tail+Head steps downgrade to P_low/P1
-/// instead of padding up to 32 rows.
-const MIXED_DECODER_BUCKETS: &[usize] = &[12, 20, 24, 32, 64, 127, 192, 256, 384];
+/// Includes 12, 20, 24 and 96 so 11..16-decoder cohorts avoid jumping from 64 to 127.
+const MIXED_DECODER_BUCKETS: &[usize] = &[12, 20, 24, 32, 64, 96, 127, 192, 256, 384];
+
+/// Canonical pure-prefill Trunk row buckets to prevent odd prompt chunk sizes
+/// from missing prewarmed ACL Graphs and falling back to direct execution.
+const PURE_PREFILL_BUCKETS: &[usize] = &[128, 256, 512, 768, 1024, 1536, 2048];
 
 pub(super) fn bucket_verify_rows(rows: usize) -> usize {
     VERIFY_BUCKETS
@@ -390,6 +393,14 @@ pub(super) fn bucket_verify_rows(rows: usize) -> usize {
 
 pub(super) fn bucket_mixed_decoder_rows(rows: usize) -> usize {
     MIXED_DECODER_BUCKETS
+        .iter()
+        .copied()
+        .find(|&b| b >= rows)
+        .unwrap_or(rows)
+}
+
+pub(super) fn bucket_pure_prefill_rows(rows: usize) -> usize {
+    PURE_PREFILL_BUCKETS
         .iter()
         .copied()
         .find(|&b| b >= rows)
@@ -457,7 +468,22 @@ impl Runtime {
             })
             .sum();
         if decoder_rows == 0 {
-            if selection.layout.rows.total == capacity || selection.layout.rows.total == 1024 {
+            let actual = selection.layout.rows.total;
+            if actual >= 64 && actual <= capacity {
+                let target = bucket_pure_prefill_rows(actual).min(capacity);
+                let pad_len = target.saturating_sub(actual);
+                selection.layout.enable_bucketing();
+                if pad_len > 0
+                    && pad_len <= 512
+                    && actual + pad_len <= capacity
+                    && let Some(slot) = self.ensure_producer_pad_slot()?
+                {
+                    selection
+                        .layout
+                        .append_producer_pad(slot, pad_len, capacity, owners)?;
+                    selection.tokens.push(vec![0u32; pad_len]);
+                }
+            } else if actual == capacity || actual == 1024 {
                 selection.layout.enable_bucketing();
             }
             return Ok(());
@@ -474,44 +500,61 @@ impl Runtime {
         let pad_out = target_out.saturating_sub(cur_out);
         selection.layout.enable_bucketing();
         let max_pad = if target_dec > 256 { 128 } else { 64 };
-        if pad_len == 0 || pad_len > max_pad {
-            return Ok(());
-        }
-        let at_budget = selection.layout.rows.total == selection.budget
-            || selection.layout.rows.total + pad_len > capacity;
-        let shrink_producer = if at_budget {
-            selection
-                .layout
-                .segments
-                .iter()
-                .zip(&selection.layout.decoder_roles)
-                .enumerate()
-                .rev()
-                .find_map(|(lane, (seg, role))| {
-                    (*role == super::super::replay::Role::Producer && seg.tokens > pad_len)
-                        .then_some(lane)
-                })
-        } else {
-            None
-        };
-        if shrink_producer.is_none() && selection.layout.rows.total + pad_len > capacity {
-            return Ok(());
-        }
-        if let Some(slot) = self.ensure_pad_slot()? {
-            if let Some(p_lane) = shrink_producer {
-                selection.selected[p_lane].1 -= pad_len;
-                selection.tokens[p_lane].truncate(selection.selected[p_lane].1);
-                selection.prefill_rows -= pad_len;
+        if pad_len > 0 && pad_len <= max_pad {
+            let at_budget = selection.layout.rows.total == selection.budget
+                || selection.layout.rows.total + pad_len > capacity;
+            let shrink_producer = if at_budget {
+                selection
+                    .layout
+                    .segments
+                    .iter()
+                    .zip(&selection.layout.decoder_roles)
+                    .enumerate()
+                    .rev()
+                    .find_map(|(lane, (seg, role))| {
+                        (*role == super::super::replay::Role::Producer && seg.tokens > pad_len)
+                            .then_some(lane)
+                    })
+            } else {
+                None
+            };
+            if (shrink_producer.is_some() || selection.layout.rows.total + pad_len <= capacity)
+                && let Some(slot) = self.ensure_pad_slot()?
+            {
+                if let Some(p_lane) = shrink_producer {
+                    selection.selected[p_lane].1 -= pad_len;
+                    selection.tokens[p_lane].truncate(selection.selected[p_lane].1);
+                    selection.prefill_rows -= pad_len;
+                }
+                selection.layout.append_pad(
+                    slot,
+                    pad_len,
+                    pad_out,
+                    shrink_producer,
+                    capacity,
+                    owners,
+                )?;
+                selection.tokens.push(vec![0u32; pad_len]);
             }
-            selection.layout.append_pad(
-                slot,
-                pad_len,
-                pad_out,
-                shrink_producer,
-                capacity,
-                owners,
-            )?;
-            selection.tokens.push(vec![0u32; pad_len]);
+        }
+        // Also snap mixed packet total rows onto the prewarmed canonical Trunk
+        // buckets ([256, 512, 768, 1024, 1536, 2048]) so short cached suffixes
+        // paired with active decoders reuse canonical ACL Graphs instead of
+        // falling back to direct execution.
+        let total_now = selection.layout.rows.total;
+        if total_now >= 128 && total_now < capacity && selection.layout.segments.len() < owners {
+            let target_total = bucket_pure_prefill_rows(total_now).min(capacity);
+            let total_pad = target_total.saturating_sub(total_now);
+            if total_pad > 0
+                && total_pad <= 512
+                && total_now + total_pad <= capacity
+                && let Some(pslot) = self.ensure_producer_pad_slot()?
+            {
+                selection
+                    .layout
+                    .append_producer_pad(pslot, total_pad, capacity, owners)?;
+                selection.tokens.push(vec![0u32; total_pad]);
+            }
         }
         Ok(())
     }

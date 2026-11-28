@@ -253,18 +253,24 @@ def gather_quantized_rows(rows, table_rows, width, table_stride=0):
     return main
 
 
-def gather_quantized_active(rows, table_rows, width, selected=6):
+def gather_quantized_active(rows, table_rows, width, selected=6, table_stride=0):
     """20-AIC persistent active-bounded INT8 gather for direct W4 MoE routing.
 
     Reads only the active routed prefix indicated by active_counts[rows // selected]
     and zeroes error flags across the remaining row span.
     """
-    if width % 32 or (isinstance(table_rows, int) and not 0 < table_rows <= 2147483647):
+    stride = table_stride or width
+    if (
+        width % 32
+        or stride < width
+        or stride % 32
+        or (isinstance(table_rows, int) and not 0 < table_rows <= 2147483647)
+    ):
         raise ValueError("Active quantized gather requires aligned width and positive table rows")
 
     @T.prim_func
     def main(
-        table: T.Tensor((table_rows, width), "int8"),
+        table: T.Tensor((table_rows, stride), "int8"),
         scales: T.Tensor((table_rows,), "float32"),
         indices: T.Tensor((rows,), "int32"),
         active_counts: T.Tensor((rows // selected + 1,), "int32"),

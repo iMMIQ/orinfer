@@ -79,9 +79,10 @@ def _dequant_swiglu_row(
 def gather_split(rows, table_rows, width, experts, table_stride=0, slots=20):
     """Gather live rows directly into paired signed INT4 planes and counts.
 
-    Persistent 20-slot (40-AIV) 1-wave schedule loads 64 indices per block and
-    skips dead (-1) rows without zeroing the 5 KB activation buffer or issuing
-    per-row scalar GM writes.
+    Persistent 20-slot (40-AIV) 1-wave schedule sums active rows from `groups`,
+    balances `[0..active)` evenly across all 40 AIVs with targeted pipe flags,
+    and vector-zeros trailing `[active..rows)` metadata without touching dead
+    5 KB activation rows.
     """
     stride = table_stride or width
     if width % 64 or stride < width or stride % 32 or experts < 1 or experts % 4:
@@ -105,53 +106,114 @@ def gather_split(rows, table_rows, width, experts, table_stride=0, slots=20):
             with T.Scope("V"):
                 x = T.alloc_ub((width,), "int8")
                 zeros = T.alloc_ub((width // 2,), "int16")
+                xf = T.alloc_ub((width,), "float16")
+                high = T.alloc_ub((width,), "float16")
+                high4 = T.alloc_ub((width,), "int4")
+                low4 = T.alloc_ub((width,), "int4")
+                hi_b = T.alloc_ub((width // 2,), "int8")
+                lo_b = T.alloc_ub((width // 2,), "int8")
                 scale = T.alloc_ub((8,), "float32")
                 idx_ub = T.alloc_ub((block,), "int32")
                 scale_ub = T.alloc_ub((block,), "float32")
                 err_ub = T.alloc_ub((block,), "int32")
+                zero_f = T.alloc_ub((block,), "float32")
+                zero_i = T.alloc_ub((block,), "int32")
                 counts64 = T.alloc_ub((experts,), "int64")
                 counts32 = T.alloc_ub((experts * 2,), "int32")
                 doubled64 = T.alloc_ub((experts,), "int64")
+                total_buf = T.alloc_ub((8,), "int32")
                 T.reinterpretcast(x, zeros, "int8_t")
                 T.reinterpretcast(counts32, counts64, "int32_t")
                 T.reinterpretcast(doubled64, counts32, "int64_t")
                 lane = cid * 2 + vid
                 lanes = slots * 2
+
+                T.copy(groups, counts64)
+                T.set_flag("MTE2", "S", 5)
+                T.wait_flag("MTE2", "S", 5)
+                total_buf[0] = 0
+                for e in T.serial(experts):
+                    total_buf[0] = total_buf[0] + T.cast(counts64[e], "int32")
+                active = T.max(0, T.min(rows, total_buf[0]))
                 if lane == 0:
-                    T.copy(groups, counts64)
-                    T.set_flag("MTE2", "V", 7)
-                    T.wait_flag("MTE2", "V", 7)
+                    T.set_flag("S", "V", 5)
+                    T.wait_flag("S", "V", 5)
                     T.tile.mul(counts32, counts32, 2)
                     T.set_flag("V", "MTE3", 7)
                     T.wait_flag("V", "MTE3", 7)
                     T.copy(doubled64, split_groups)
-                step_size = T.min(block, T.max(8, T.ceildiv(rows, lanes)))
-                chunks = T.ceildiv(rows, step_size)
-                for step in T.serial(T.ceildiv(T.max(0, chunks - lane), lanes)):
-                    part = lane + step * lanes
-                    base = part * step_size
-                    valid = T.min(step_size, rows - base)
+
+                per_aiv = T.ceildiv(active, lanes)
+                my_start = lane * per_aiv
+                my_end = T.min(active, my_start + per_aiv)
+                my_count = T.max(0, my_end - my_start)
+                n_chunks = T.ceildiv(my_count, block)
+                for ch in T.serial(n_chunks):
+                    base = my_start + ch * block
+                    valid = T.min(block, my_end - base)
                     T.tile.fill(scale_ub, 0.0)
                     T.tile.fill(err_ub, 0)
                     T.copy(indices[base : base + valid], idx_ub[:valid])
-                    T.pipe_barrier("ALL")
+                    T.set_flag("MTE2", "S", 4)
+                    T.wait_flag("MTE2", "S", 4)
+                    T.set_flag("V", "S", 4)
+                    T.wait_flag("V", "S", 4)
                     for j in T.serial(valid):
                         index = idx_ub[j]
                         if index != -1:
                             if index >= 0 and index < table_rows:
                                 T.copy(table[index, :width], x)
                                 T.copy(scales[index : index + 1], scale[:1])
-                                T.pipe_barrier("ALL")
+                                T.set_flag("MTE2", "V", 3)
+                                T.wait_flag("MTE2", "V", 3)
+                                T.set_flag("MTE2", "S", 3)
+                                T.wait_flag("MTE2", "S", 3)
                                 scale_ub[j] = scale[0]
+                                T.set_flag("S", "MTE2", 1)
+                                T.wait_flag("S", "MTE2", 1)
                             else:
                                 T.tile.fill(zeros, 0)
                                 err_ub[j] = 1
-                                T.pipe_barrier("ALL")
-                            split_row(x, packed, base + j, width)
-                    T.pipe_barrier("ALL")
+                                T.pipe_barrier("V")
+                            T.tile.cast(xf, x, "CAST_NONE", width)
+                            T.set_flag("V", "MTE2", 1)
+                            T.wait_flag("V", "MTE2", 1)
+                            T.tile.mul(high, xf, 0.0625)
+                            T.tile.cast(high4, high, "CAST_FLOOR", width)
+                            T.tile.cast(high, high4, "CAST_NONE", width)
+                            T.tile.mul(high, high, 16.0)
+                            T.tile.sub(xf, xf, high)
+                            T.tile.add(xf, xf, -8.0)
+                            T.tile.cast(low4, xf, "CAST_NONE", width)
+                            T.set_flag("V", "MTE3", 7)
+                            T.wait_flag("V", "MTE3", 7)
+                            T.reinterpretcast(hi_b, high4, "int8_t")
+                            T.reinterpretcast(lo_b, low4, "int8_t")
+                            T.copy(hi_b, packed[(base + j) * 2, :])
+                            T.copy(lo_b, packed[(base + j) * 2 + 1, :])
+                            T.set_flag("MTE3", "V", 6)
+                            T.wait_flag("MTE3", "V", 6)
+                    T.set_flag("S", "MTE3", 4)
+                    T.wait_flag("S", "MTE3", 4)
+                    T.set_flag("S", "MTE2", 2)
+                    T.wait_flag("S", "MTE2", 2)
                     T.copy(scale_ub[:valid], out_scales[base : base + valid])
                     T.copy(err_ub[:valid], errors[base : base + valid])
-                    T.pipe_barrier("ALL")
+                    T.set_flag("MTE3", "V", 5)
+                    T.wait_flag("MTE3", "V", 5)
+
+                tail = rows - active
+                if tail > 0:
+                    T.tile.fill(zero_f, 0.0)
+                    T.tile.fill(zero_i, 0)
+                    T.set_flag("V", "MTE3", 2)
+                    T.wait_flag("V", "MTE3", 2)
+                    tail_chunks = T.ceildiv(tail, block)
+                    for step in T.serial(T.ceildiv(T.max(0, tail_chunks - lane), lanes)):
+                        tb = active + (lane + step * lanes) * block
+                        tv = T.min(block, rows - tb)
+                        T.copy(zero_f[:tv], out_scales[tb : tb + tv])
+                        T.copy(zero_i[:tv], errors[tb : tb + tv])
 
     return main.with_attr("orinfer.explicit_cross_sync", True).with_attr(
         "orinfer.component_sources", COMPONENT_SOURCES

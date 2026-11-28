@@ -119,7 +119,7 @@ struct Model {
     graph_launches: std::collections::BTreeSet<batch::WorkLaunch>,
 }
 fn default_packet_cache_capacity() -> usize {
-    64
+    256
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -357,6 +357,8 @@ enum Instruction {
         values: String,
         scales: String,
         mask: String,
+        #[serde(default)]
+        sharded_ranks: usize,
     },
     Snapshot {
         name: String,
@@ -391,6 +393,7 @@ enum Step {
         values: Buffer,
         scales: Buffer,
         mask: Buffer,
+        sharded_ranks: usize,
     },
     Snapshot {
         name: String,
@@ -1263,11 +1266,13 @@ impl Worker {
                     values,
                     scales,
                     mask,
+                    sharded_ranks,
                 } => Step::Lookup {
                     layer: *layer,
                     values: get(&self.buffers, values)?,
                     scales: get(&self.buffers, scales)?,
                     mask: get(&self.buffers, mask)?,
+                    sharded_ranks: *sharded_ranks,
                 },
                 Instruction::Snapshot { .. }
                 | Instruction::LimitRows { .. }

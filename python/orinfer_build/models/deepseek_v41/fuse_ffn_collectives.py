@@ -140,7 +140,13 @@ def activation_readers(steps, start, activation, local_outputs, definitions, des
             if (
                 step["op"] != "kernel"
                 or name != step["buffers"][0]
-                or describe(step)["op"] not in ("dense.projection", "memory.gather_quantized_rows")
+                or describe(step)["op"]
+                not in (
+                    "dense.projection",
+                    "memory.gather_quantized_rows",
+                    "memory.gather_quantized_active",
+                    "expert.gather_split",
+                )
             ):
                 raise ValueError("Unsupported reader of gathered routed activation")
             if zero_view(name, definitions) != activation:
@@ -172,7 +178,11 @@ def strided_task(spec, stride):
     if spec["op"] == "dense.projection" and args["integer"]:
         args["activation_stride"] = stride
         dynamic = {"rows": 1}
-    elif spec["op"] == "memory.gather_quantized_rows":
+    elif spec["op"] in (
+        "memory.gather_quantized_rows",
+        "memory.gather_quantized_active",
+        "expert.gather_split",
+    ):
         args["table_stride"] = stride
         if args["rows"] % capacity or args["table_rows"] != capacity:
             raise ValueError("Expert gather must preserve its original row multipliers")
@@ -228,7 +238,7 @@ def build(plan, output, workers=2, model_dir=None):
     def stride_manifest(old, stride):
         key = (old, stride)
         if key not in strided:
-            spec = describe(dict(manifest=old))
+            spec = describe(dict(op="kernel", manifest=old))
             replacement = register(strided_task(spec, stride))
             strided[key] = replacement
             variants = []
@@ -387,7 +397,7 @@ def build(plan, output, workers=2, model_dir=None):
         identities.setdefault(spec["op"], set()).add(spec["source_sha256"])
     mixed = {op for op, values in identities.items() if len(values) > 1}
     if mixed:
-        if mixed - {"dense.projection", "memory.gather_quantized_rows"}:
+        if mixed - {"dense.projection", "memory.gather_quantized_rows", "expert.gather_split"}:
             raise ValueError("Input contains unrelated mixed operator sources")
         from orinfer_build.models.deepseek_v41.build import rebuild_kernels
 
