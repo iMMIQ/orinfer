@@ -201,6 +201,7 @@ pub(super) fn request(output: Arc<Output>, sampling: crate::sampling::Options) -
         draft_feedback: Default::default(),
         prefix: Default::default(),
         ready_output: Some(output),
+        shared_prefix_wanted: false,
     }
 }
 #[test]
@@ -643,4 +644,51 @@ fn speculative_future_grammar_dead_end_preserves_valid_prefix_when_draft_rejecte
     assert!(req.verify_device(&[1], &refs).is_err());
     assert_eq!(req.decoder.failure(), Some("Grammar permits no tokens"));
     assert!(req.is_finished());
+}
+
+#[test]
+fn windows_are_strictly_ascending_and_mixed_budget_prefers_4096_over_3584() {
+    for cap in [2048usize, 4096, 6144, 8192] {
+        let w: Vec<usize> = packet::windows(cap).collect();
+        assert_eq!(w.last().copied(), Some(cap));
+        for pair in w.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "windows({cap}) must be strictly ascending: {w:?}"
+            );
+        }
+    }
+    assert_eq!(
+        packet::windows(6144).collect::<Vec<_>>(),
+        vec![128, 256, 512, 1024, 2048, 2560, 3072, 3584, 4096, 6144]
+    );
+
+    let mut prefill = request(output(), Default::default());
+    prefill.slot = 0;
+    prefill.input = vec![1; 16384];
+    prefill.offset = 0;
+    prefill.prefilling = true;
+    prefill.ready_output = None;
+    let mut decode = request(output(), Default::default());
+    decode.slot = 1;
+    decode.prefilling = false;
+    decode.ready_output = None;
+
+    let mut refs = [&mut prefill, &mut decode];
+    let order = [0usize, 1];
+    // Simulate a spike where 6144 exceeds ceiling_s=0.60s while 4096 and 3584 fit.
+    let chosen = packet::mixed_budget(&refs, &order, None, 128, 6144, 0.60, |sel| {
+        let total: usize = sel.iter().map(|&(_, n)| n).sum();
+        if total > 4096 { 0.65 } else { 0.30 }
+    });
+    assert_eq!(chosen, 4096);
+
+    // Pure prefill snapping covers 512-spaced buckets up to 8192 without oversized gaps.
+    assert_eq!(packet::bucket_pure_prefill_rows(4100), 4608);
+    assert_eq!(packet::bucket_pure_prefill_rows(4609), 5120);
+    assert_eq!(packet::bucket_pure_prefill_rows(5121), 5632);
+    assert_eq!(packet::bucket_pure_prefill_rows(5633), 6144);
+    assert_eq!(packet::bucket_pure_prefill_rows(6145), 6656);
+    assert_eq!(packet::bucket_pure_prefill_rows(7681), 8192);
+    let _ = &mut refs;
 }

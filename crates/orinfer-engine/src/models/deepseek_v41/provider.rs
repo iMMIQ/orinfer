@@ -15,7 +15,7 @@ impl memory::Pressure for Runtime {
         self.team.has_budget(requirement)
     }
     fn evict_prefix(&mut self) -> Result<bool> {
-        self.evict_fast_except(None, 16)
+        self.evict_fast_except(None, 16, 64 << 20)
     }
     fn evict_program(&mut self) -> Result<bool> {
         let reclaimed = self.team.reclaim_programs()?;
@@ -37,7 +37,7 @@ impl memory::Pressure for AdmissionPressure<'_> {
         self.runtime.team.has_budget(requirement)
     }
     fn evict_prefix(&mut self) -> Result<bool> {
-        self.runtime.evict_fast_except(self.protected, 16)
+        self.runtime.evict_fast_except(self.protected, 16, 64 << 20)
     }
     fn evict_program(&mut self) -> Result<bool> {
         let reclaimed = self.runtime.team.reclaim_programs_for_admission()?;
@@ -192,6 +192,7 @@ pub(crate) struct Request {
     prefix: crate::prefix::Statistics,
     draft_feedback: dspark::Feedback,
     ready_output: Option<Arc<Output>>,
+    shared_prefix_wanted: bool,
 }
 impl std::ops::Deref for Request {
     type Target = RequestCore;
@@ -617,16 +618,15 @@ impl Runtime {
         for slot in abandoned {
             if self.active.remove(&slot) {
                 self.active_prefixes.remove(&slot);
-                self.release_resident(slot)?;
+                self.defer_release_resident(slot);
             }
         }
         Ok(())
     }
-    fn release_resident(&mut self, slot: usize) -> Result<()> {
+    fn defer_release_resident(&mut self, slot: usize) {
         if self.resident.remove(&slot) {
-            self.team.exchange(Command::Release(Some(slot)))?;
+            self.team.defer_release(slot);
         }
-        Ok(())
     }
     pub(super) fn ensure_pad_slot(&mut self) -> Result<Option<usize>> {
         const MAX_PAD_TOKENS: usize = 512;
@@ -640,15 +640,11 @@ impl Runtime {
         if owners < 2 || self.active.contains(&0) {
             return Ok(None);
         }
-        let needed = self.team.owner_requirement(MAX_PAD_TOKENS, 0, 0)?;
-        if !self.team.has_budget(needed)? {
+        let (_, fits) = self.team.check_owner_budget(MAX_PAD_TOKENS, 0, 0)?;
+        if !fits {
             return Ok(None);
         }
-        self.team.exchange(Command::StartOwner {
-            slot: 0,
-            limit: MAX_PAD_TOKENS,
-            snapshot: None,
-        })?;
+        self.team.start_owner(0, MAX_PAD_TOKENS, None, false)?;
         self.pad_slot = Some(0);
         Ok(Some(0))
     }
@@ -668,27 +664,13 @@ impl Runtime {
         if self.active.contains(&slot) || self.pad_slot == Some(slot) {
             return Ok(None);
         }
-        let needed = self.team.owner_requirement(MAX_PAD_TOKENS, 0, 0)?;
-        if !self.team.has_budget(needed)? {
+        let (_, fits) = self.team.check_owner_budget(MAX_PAD_TOKENS, 0, 0)?;
+        if !fits {
             return Ok(None);
         }
-        self.team.exchange(Command::StartOwner {
-            slot,
-            limit: MAX_PAD_TOKENS,
-            snapshot: None,
-        })?;
+        self.team.start_owner(slot, MAX_PAD_TOKENS, None, false)?;
         self.producer_pad_slot = Some(slot);
         Ok(Some(slot))
-    }
-    fn head_only(&self, input: &GenerationInput) -> bool {
-        input.max_new_tokens == 1
-            && Media::images(&input.input_tokens, &input.images, self.vision())
-                .ok()
-                .and_then(|media| self.matched(&input.input_tokens, &media))
-                .is_some_and(|id| {
-                    self.entry(id).tokens.len() == input.input_tokens.len()
-                        && self.entry(id).snapshot.output.is_some()
-                })
     }
     pub fn can_admit_borrowed(
         &mut self,
@@ -743,11 +725,14 @@ impl Runtime {
             Some((false, key)) => (self.cache.device.entries[&key].tokens.len(), Some(key)),
             _ => (0, None),
         };
-        let needed = self.team.owner_requirement(
+        let (needed, fits) = self.team.check_owner_budget(
             total_tokens,
             shared_tokens,
             options.memory_reserve_bytes,
         )?;
+        if fits {
+            return Ok(true);
+        }
         let capacity = self.prefill_packet_capacity();
         if options.policy != scheduler::Policy::Latency
             || self.active.is_empty()
@@ -759,9 +744,6 @@ impl Runtime {
             };
             return memory::ensure_budget(&mut pressure, needed);
         }
-        if self.team.has_budget(needed)? {
-            return Ok(true);
-        }
         let cached = matched.map_or(0, |hit| self.entry(hit).tokens.len());
         if input.input_tokens.len().saturating_sub(cached) > capacity {
             // Reclaim stale device prefixes directly on device (without
@@ -770,8 +752,13 @@ impl Runtime {
             if self.cache.device.bytes > 0 {
                 let spill_start = Instant::now();
                 for _ in 0..16 {
+                    let target = self
+                        .team
+                        .cached_deficit(needed)
+                        .saturating_add(32 << 20)
+                        .max(64 << 20);
                     if spill_start.elapsed().as_secs_f64() >= 0.02
-                        || !self.evict_fast_except(protected, 16)?
+                        || !self.evict_fast_except(protected, 64, target)?
                     {
                         break;
                     }
@@ -847,13 +834,12 @@ impl Runtime {
         };
         if self.pad_slot == Some(slot) {
             self.pad_slot = None;
-            self.team.exchange(Command::Release(Some(slot)))?;
+            self.team.defer_release(slot);
         }
         if self.producer_pad_slot == Some(slot) {
             self.producer_pad_slot = None;
-            self.team.exchange(Command::Release(Some(slot)))?;
+            self.team.defer_release(slot);
         }
-        let resident = !self.head_only(&input);
         let setup_s = started.elapsed().as_secs_f64() - reap_s;
         let mut prefix = crate::prefix::Statistics::default();
         let mut offset = 0;
@@ -861,6 +847,11 @@ impl Runtime {
         let at = Instant::now();
         let matched = self.matched(&input.input_tokens, &media);
         let lookup_s = at.elapsed().as_secs_f64();
+        let resident = !(input.max_new_tokens == 1
+            && matched.is_some_and(|id| {
+                let entry = self.entry(id);
+                entry.tokens.len() == input.input_tokens.len() && entry.snapshot.output.is_some()
+            }));
         let snapshot_id = if let Some(id) = matched {
             let entry = if id.0 {
                 self.cache.host.touch(id.1)
@@ -888,16 +879,12 @@ impl Runtime {
                 .checked_add(input.max_new_tokens)
                 .ok_or("Owner token budget overflow")?;
             let at = Instant::now();
-            let start_cmd = Command::StartOwner {
+            self.team.start_owner(
                 slot,
                 limit,
-                snapshot: snapshot_id.map(|(_, sid)| sid),
-            };
-            if snapshot_id.is_some_and(|(host_tier, _)| host_tier) {
-                self.team.exchange_heavy(start_cmd)?;
-            } else {
-                self.team.exchange(start_cmd)?;
-            }
+                snapshot_id.map(|(_, sid)| sid),
+                snapshot_id.is_some_and(|(host_tier, _)| host_tier),
+            )?;
             let elapsed = at.elapsed().as_secs_f64();
             if let Some((host_tier, _)) = snapshot_id {
                 prefix.restore_s = elapsed;
@@ -970,6 +957,7 @@ impl Runtime {
             prefix,
             draft_feedback: Default::default(),
             ready_output,
+            shared_prefix_wanted: false,
         })
     }
     fn store(&mut self, request: &mut Request, output: Option<&Output>) -> Result<()> {
@@ -1230,7 +1218,7 @@ impl Runtime {
                 .take_while(|(a, b)| a == b)
                 .count();
             let common = request.media.common_tokens(&hint.media, common);
-            Ok(request.cache_prompt
+            let pending = request.cache_prompt
                 && (request.pending_images.is_empty()
                     || common == request.input.len() && hint.tokens.len() == request.input.len())
                 && offload::pending_endpoint(
@@ -1241,7 +1229,11 @@ impl Runtime {
                     cached,
                     self.final_decoder_window(),
                     self.complete_prompt_cache(),
-                ))
+                );
+            if pending {
+                request.shared_prefix_wanted = true;
+            }
+            Ok(pending)
         }
     }
     pub fn advance_requests(
@@ -1545,10 +1537,13 @@ impl Runtime {
                     Err(error) => return Err(error),
                 }
             }
+            let stride = self.team.rows.max(4096);
+            let period = if stride > 4096 { stride * 4 } else { 16384 };
             if request.prefilling
                 && request.cache_prompt
-                && (request.offset == 4096
-                    || request.offset.is_multiple_of(16384)
+                && (request.offset == stride
+                    || request.offset.is_multiple_of(period)
+                    || (request.shared_prefix_wanted && request.offset.is_multiple_of(4096))
                     || keep > 0
                         && request.offset >= 512
                         && request.input.len() - request.offset == keep)
@@ -1568,7 +1563,7 @@ impl Runtime {
         if cache && request.cache_generated {
             self.store(request, None)?;
         }
-        self.release_resident(request.slot)?;
+        self.defer_release_resident(request.slot);
         self.active.remove(&request.slot);
         self.active_prefixes.remove(&request.slot);
         self.input_windows.retain(|w| w.owner != request.slot);

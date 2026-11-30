@@ -49,40 +49,91 @@ def _ensure_buffer(rank: dict, defs: dict, name: str, size: int, view: dict | No
     return name
 
 
-def _resize_kernel_task(spec: dict, old_rows: int, new_rows: int, ranks: int):
-    """Build a resized compiler task for a dynamic target prefill kernel."""
+def _scale_exact(value: int, old_rows: int, new_rows: int) -> int:
+    if (value * new_rows) % old_rows != 0:
+        raise ValueError(f"Value {value} does not scale cleanly from {old_rows} to {new_rows}")
+    return (value * new_rows) // old_rows
+
+
+def _resize_kernel_task(
+    spec: dict,
+    old_rows: int,
+    new_rows: int,
+    ranks: int,
+    *,
+    old_swa: int | None = None,
+    new_swa: int | None = None,
+    decode_swa_only: bool = False,
+):
+    """Build a resized compiler task for a dynamic target prefill (or SWA-storage) kernel."""
     from kernels.ascend.private_rows import indirect
     from kernels.shared.rows import row_count
     from orinfer_build.models.deepseek_v41.build import kernel_rebuild_task
 
-    scale = new_rows // old_rows
     old_local = old_rows // ranks
     task = kernel_rebuild_task(spec, "@pending")
     old_cap = task["row_capacity"]
-    if old_cap in (old_rows, old_local):
-        new_cap = old_cap * scale
-    elif (
-        task["operator"] == "memory.gather_rows" and task["arguments"].get("table_rows") == old_rows
-    ):
+    op = task["operator"]
+    args = deepcopy(task["arguments"])
+    is_swa_scatter = (
+        op == "private_rows.kv_int8_scatter"
+        and bool(args.get("logical_capacity"))
+        and not args.get("retain_tail", False)
+        and old_swa is not None
+        and args.get("table_rows") == old_swa
+    )
+    is_swa_attn = (
+        op
+        in (
+            "private_rows.attention_fused_selected_int8",
+            "private_rows.kv_int8_gather_attention",
+        )
+        and old_swa is not None
+        and args.get("swa_storage_rows") == old_swa
+    )
+    swa_changed = (
+        old_swa is not None
+        and new_swa is not None
+        and new_swa != old_swa
+        and (is_swa_scatter or is_swa_attn)
+    )
+    if decode_swa_only:
+        if not swa_changed:
+            return None, None, None
+        new_cap = old_cap
+    elif new_rows != old_rows and old_cap in (old_rows, old_local):
+        new_cap = _scale_exact(old_cap, old_rows, new_rows)
+    elif new_rows != old_rows and op == "memory.gather_rows" and args.get("table_rows") == old_rows:
+        new_cap = old_cap
+    elif swa_changed:
         new_cap = old_cap
     else:
         return None, None, None
-    args = deepcopy(task["arguments"])
     dynamic = dict(task["dynamic_arguments"])
     for key, factor in dynamic.items():
         args[key] = new_cap * factor
+    if swa_changed:
+        if is_swa_scatter:
+            args["table_rows"] = new_swa
+        if is_swa_attn:
+            args["swa_storage_rows"] = new_swa
     # Resize secondary row-capacity parameters without touching private KV cache capacities
     # (e.g. kv_int8_scatter retain_tail has fixed owner-private table_rows=256).
-    if not task.get("private"):
+    if not task.get("private") and not decode_swa_only:
         for key in ("table_rows", "scan_rows", "count"):
             if key in args and key not in dynamic:
                 if args[key] in (old_rows, old_local, old_rows * 6, old_rows * 12):
-                    args[key] = args[key] * scale
-    if task["operator"] == "memory.zero_row_tail" and args.get("capacity") in (old_rows, old_local):
-        args["capacity"] = args["capacity"] * scale
+                    args[key] = _scale_exact(args[key], old_rows, new_rows)
     if (
-        task["operator"] == "private_rows.attention_fused_selected_int8"
-        and new_cap == 512
+        not decode_swa_only
+        and op == "memory.zero_row_tail"
+        and args.get("capacity") in (old_rows, old_local)
+    ):
+        args["capacity"] = _scale_exact(args["capacity"], old_rows, new_rows)
+    if (
+        not decode_swa_only
+        and op == "private_rows.attention_fused_selected_int8"
+        and new_cap >= 512
         and args.get("rows_per_cta") == 13
     ):
         args["rows_per_cta"] = 1
@@ -688,11 +739,23 @@ def build(
         if p.get("role", "target") == "target" and not p.get("batch_decode")
     ]
     old_rows = prefill_packets[0]["rows"]
-    if rows < old_rows or rows % old_rows != 0 or rows > 4096:
-        raise ValueError(f"Target rows {rows} must be a multiple of {old_rows} in {old_rows}..4096")
-    scale = rows // old_rows
+    if rows < old_rows or rows % 1024 != 0 or rows % ranks != 0 or rows > 8192:
+        raise ValueError(
+            f"Target rows {rows} must be a multiple of 1024 and {ranks} in {old_rows}..8192"
+        )
     new_local = rows // ranks
     contract = model["batch"]
+    # Circular SWA KV storage must hold at least rows + 127 tokens (aligned to 256)
+    # so scattering a full chunk never overwrites the 127-token lookback window of
+    # the chunk's first token before attention reads it. Prefer power-of-2 8192 for
+    # M in (3968, 8064] so modulo compiles to bitwise AND.
+    r0_defs = {b["name"]: b for b in model["ranks"][0]["buffers"]}
+    old_swa = r0_defs["cache.swa.0"]["bytes"] // 512 if "cache.swa.0" in r0_defs else None
+    if old_swa is not None:
+        need_swa = ((rows + 127 + 255) // 256) * 256
+        new_swa = max(old_swa, need_swa)
+    else:
+        new_swa = None
 
     # 1. Update target prefill packet capacities & work_ranges.
     for rank in model["ranks"]:
@@ -736,8 +799,8 @@ def build(
                 ".attention.cube.workspace",
             )
         ):
-            col["max_rows"] = 2048  # Matches SP8 64-head query_attention.view byte size at M=4096
-            shrunk_columns[buf] = 2048 * col["row_bytes"]
+            col["max_rows"] = rows // 2  # Matches SP8 64-head query_attention.view byte size
+            shrunk_columns[buf] = (rows // 2) * col["row_bytes"]
 
     # 3. Write resized row-dependent constant data files.
     ones_full = _write_constant(base, f"data/ones{rows}.bin", struct.pack("<f", 1.0) * rows)
@@ -766,27 +829,50 @@ def build(
                 raise ValueError(f"Conflicting exact size for {buf}: {cur_exact} != {size}")
             required_bytes[buf] = (size, cur_scratch)
 
-    def ensure_resized_manifest(manifest_path: str):
-        if manifest_path in resized_tasks:
-            return resized_tasks[manifest_path]
+    def ensure_resized_manifest(manifest_path: str, *, decode_swa_only: bool = False):
+        cache_key = (manifest_path, decode_swa_only)
+        if cache_key in resized_tasks:
+            return resized_tasks[cache_key]
         spec = json.loads((base / manifest_path).read_text())
-        task, new_specs, new_grid = _resize_kernel_task(spec, old_rows, rows, ranks)
+        task, new_specs, new_grid = _resize_kernel_task(
+            spec,
+            old_rows,
+            rows,
+            ranks,
+            old_swa=old_swa,
+            new_swa=new_swa,
+            decode_swa_only=decode_swa_only,
+        )
         if task is None:
-            resized_tasks[manifest_path] = (manifest_path, None, spec["operands"], None)
-            return resized_tasks[manifest_path]
+            resized_tasks[cache_key] = (manifest_path, None, spec["operands"], None)
+            return resized_tasks[cache_key]
         placeholder = f"@resize_{len(resized_tasks)}"
         task["placeholder"] = placeholder
         if task.get("private"):
             task["key"] = placeholder
-        resized_tasks[manifest_path] = (placeholder, task, new_specs, new_grid)
-        return resized_tasks[manifest_path]
+        resized_tasks[cache_key] = (placeholder, task, new_specs, new_grid)
+        return resized_tasks[cache_key]
 
     work_grid_updates = {}
     new_work_buffers = {}  # new_work_name -> (grid, bytes, old_work_name)
     replay_tables = set((contract.get("decoder_replay") or {}).get("tables", ()))
     for rank in model["ranks"]:
         for packet in rank["packets"]:
-            if packet.get("role", "target") != "target" or packet.get("batch_decode"):
+            if packet.get("role", "target") != "target":
+                continue
+            if packet.get("batch_decode"):
+                if old_swa is not None and new_swa is not None and new_swa != old_swa:
+                    for step in packet["body"] + packet["head"]:
+                        if step.get("op") == "kernel":
+                            ph, _, _, _ = ensure_resized_manifest(
+                                step["manifest"], decode_swa_only=True
+                            )
+                            step["manifest"] = ph
+                            if step.get("uncompacted_manifest"):
+                                uph, _, _, _ = ensure_resized_manifest(
+                                    step["uncompacted_manifest"], decode_swa_only=True
+                                )
+                                step["uncompacted_manifest"] = uph
                 continue
             for step in packet["body"] + packet["head"]:
                 op = step["op"]
@@ -834,7 +920,7 @@ def build(
                         uph, _, _, _ = ensure_resized_manifest(step["uncompacted_manifest"])
                         step["uncompacted_manifest"] = uph
                 elif op in ("w4", "w4_a4", "w8"):
-                    step["rows"] = step["rows"] * scale
+                    step["rows"] = _scale_exact(step["rows"], old_rows, rows)
                     if op == "w4_a4":
                         note_bytes(step["buffers"][0], step["rows"] * step["input"] // 2)
                         note_bytes(step["buffers"][4], step["rows"] * 4)
@@ -853,7 +939,7 @@ def build(
                     if "elements_expression" in step:
                         step["elements"] = resolve(step["elements_expression"], rows)
                     elif not step.get("fixed_rows"):
-                        step["elements"] = step["elements"] * scale
+                        step["elements"] = _scale_exact(step["elements"], old_rows, rows)
                     el_bytes = 4 if (step.get("fp32") or step.get("int32")) else 2
                     rb = (
                         step["elements"]
@@ -902,8 +988,9 @@ def build(
                 slot_buffers.setdefault(step["manifest"], []).append(step["buffers"])
     new_selections = {}
     for slot, variants in model.get("row_selections", {}).items():
-        if slot in resized_tasks and resized_tasks[slot][1] is not None:
-            new_slot = resized_tasks[slot][0]
+        slot_entry = resized_tasks.get((slot, False))
+        if slot_entry is not None and slot_entry[1] is not None:
+            new_slot = slot_entry[0]
             new_vars = []
             for v in variants:
                 v2 = deepcopy(v)
@@ -1003,6 +1090,16 @@ def build(
                 b["bytes"] = new_local * 32 * 2
                 continue
             if name in contract["private"]:
+                if (
+                    old_swa is not None
+                    and new_swa is not None
+                    and new_swa != old_swa
+                    and name.startswith("cache.swa.")
+                ):
+                    if name.endswith(".scale") and b["bytes"] == old_swa * 16:
+                        b["bytes"] = new_swa * 16
+                    elif not name.endswith(".scale") and b["bytes"] == old_swa * 512:
+                        b["bytes"] = new_swa * 512
                 continue
             # Update dynamic row_capacity views.
             view = b.get("view")
@@ -1041,13 +1138,14 @@ def build(
                 if defs[v["parent"]]["bytes"] < need:
                     defs[v["parent"]]["bytes"] = need
 
-        # Size ACLNN grouped-matmul workspace for expanded M (595.6 MB at M=4096 -> 608 MiB).
+        # Size ACLNN grouped-matmul workspace for expanded M (608 MiB at M=4096, 912 MiB at M=6144).
         if rows > old_rows and "batch.prefill.w4.workspace" in defs:
+            target_ws = ((608 * rows + 4095) // 4096) << 20
             defs["batch.prefill.w4.workspace"]["bytes"] = max(
-                defs["batch.prefill.w4.workspace"]["bytes"], (608 << 20)
+                defs["batch.prefill.w4.workspace"]["bytes"], target_ws
             )
 
-        # 6. Apply disjoint workspace aliasing (saves ~2.4 GiB/card -> net HBM < baseline!).
+        # 6. Apply disjoint workspace aliasing (saves ~2.4-3.2 GiB/card -> net HBM stays bounded).
         def alias(child: str, parent: str, offset: int = 0):
             if child not in defs or parent not in defs:
                 return
@@ -1057,23 +1155,56 @@ def build(
                 )
             defs[child]["view"] = dict(parent=parent, offset=offset)
 
-        # Single-kernel attention cube scratch (disjoint from MoE w4_a4) packs inside w4.workspace (608 MiB).
+        # Single-kernel attention cube scratch (disjoint from MoE w4_a4) packs inside w4.workspace.
         # NOTE: attention.gathered.640 MUST stay standalone because Tail layers 21..39 use reuse_long=True
         # and read Long-KV from attention.gathered.640 across intervening MoE w4_a4 layers!
-        if "batch.prefill.w4.workspace" in defs and defs["batch.prefill.w4.workspace"]["bytes"] >= (
-            184 << 20
-        ):
-            alias("batch.prefill.m2048.attention.cube.score.640", "batch.prefill.w4.workspace", 0)
-            alias(
-                "batch.prefill.m2048.attention.cube.prob.640",
-                "batch.prefill.w4.workspace",
-                80 << 20,
-            )
-            alias(
-                "batch.prefill.m2048.attention.cube.workspace",
-                "batch.prefill.w4.workspace",
-                120 << 20,
-            )
+        if "batch.prefill.w4.workspace" in defs:
+            ws_bytes = defs["batch.prefill.w4.workspace"]["bytes"]
+            sc_name = "batch.prefill.m2048.attention.cube.score.640"
+            pr_name = "batch.prefill.m2048.attention.cube.prob.640"
+            cw_name = "batch.prefill.m2048.attention.cube.workspace"
+            if sc_name in defs and pr_name in defs and cw_name in defs:
+                off1 = (defs[sc_name]["bytes"] + 255) & ~255
+                off2 = (off1 + defs[pr_name]["bytes"] + 255) & ~255
+                if off2 + defs[cw_name]["bytes"] <= ws_bytes:
+                    alias(sc_name, "batch.prefill.w4.workspace", 0)
+                    alias(pr_name, "batch.prefill.w4.workspace", off1)
+                    alias(cw_name, "batch.prefill.w4.workspace", off2)
+            # Final head & warm-draft scratch never execute concurrently with body MoE w4_a4 or expert.split partials.
+            if (
+                "batch.prefill.m2048.fp32.partial.logits" in defs
+                and defs["batch.prefill.m2048.fp32.partial.logits"]["bytes"] <= ws_bytes
+            ):
+                alias("batch.prefill.m2048.fp32.partial.logits", "batch.prefill.w4.workspace", 0)
+        if "dspark.warm.batch.prefill.m2048.features" in defs:
+            # Ensure incremental runs from older expanded plans drop any legacy alias.
+            defs["dspark.warm.batch.prefill.m2048.features"].pop("view", None)
+        if "expert.split.m2048.down.partial" in defs:
+            dp_bytes = defs["expert.split.m2048.down.partial"]["bytes"]
+            # NOTE: Do NOT alias dspark.warm.batch.prefill.m2048.features here!
+            # In Packet[1..2], vector.mean_sections writes its 3 slices across L36/L37/L38
+            # while L37/L38 MoE w4_a4 overwrites expert.split.m2048.down.partial.
+            if (
+                "batch.prefill.m2048.final.norm.fp32" in defs
+                and defs["batch.prefill.m2048.final.norm.fp32"]["bytes"] <= dp_bytes
+            ):
+                alias(
+                    "batch.prefill.m2048.final.norm.fp32",
+                    "expert.split.m2048.down.partial",
+                    0,
+                )
+        if "expert.split.m2048.k5120.n2304.e48.partial" in defs:
+            up_bytes = defs["expert.split.m2048.k5120.n2304.e48.partial"]["bytes"]
+            if (
+                "dspark.warm.batch.prefill.m2048.cube.False.5120.2048" in defs
+                and defs["dspark.warm.batch.prefill.m2048.cube.False.5120.2048"]["bytes"]
+                <= up_bytes
+            ):
+                alias(
+                    "dspark.warm.batch.prefill.m2048.cube.False.5120.2048",
+                    "expert.split.m2048.k5120.n2304.e48.partial",
+                    0,
+                )
         # SWA attention workspaces alias Long+SWA attention workspaces (disjoint layers, L0..19 only).
         alias(
             "batch.prefill.m2048.attention.gathered.128",
@@ -1218,6 +1349,8 @@ def build(
     report = dict(
         old_rows=old_rows,
         new_rows=rows,
+        old_swa_storage_rows=old_swa,
+        new_swa_storage_rows=new_swa,
         resized_kernels=len(dedup_tasks),
         fused_kernels=len(extra_tasks),
         standalone_mutable_mib=round(standalone_mut / 1048576, 1),

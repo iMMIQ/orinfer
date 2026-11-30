@@ -2,7 +2,7 @@
 use super::{SharedTables, team::Team};
 use crate::{
     artifact::Result,
-    host_rows::SharedInt8Rows,
+    host_rows::{SharedInt8Rows, SplitPlanes},
     sampling::{BackgroundLane, Prepared, prepare_lane},
 };
 use orinfer_model_sdk::conditional_memory::Hasher;
@@ -37,7 +37,7 @@ const SCALES: usize = 32;
 const RECORD: usize = VALUES + SCALES;
 
 struct Payload {
-    planes: Arc<(Vec<u8>, Vec<u8>)>,
+    planes: Arc<SplitPlanes>,
     mask: Vec<u8>,
 }
 struct Part {

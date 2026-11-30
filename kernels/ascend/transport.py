@@ -417,3 +417,40 @@ def unpack_router_pair(rows, routes=8, ranks=8):
                     T.pipe_barrier("ALL")
 
     return main
+
+
+def unpack_packed_scale(rows, width, stride=0):
+    """Extract per-row FP32 scales embedded at byte offset ``width`` in a packed int32/int8 table."""
+    actual_stride = stride or (width + 32)
+    if width % 32 or actual_stride < width + 32 or actual_stride % 32:
+        raise ValueError("Packed scale unpack requires 32-byte aligned width and stride")
+    words = actual_stride // 4
+    scale_word = width // 4
+    tile = 16
+
+    @T.prim_func
+    def main(
+        source: T.Tensor((rows, words), "int32"),
+        scales: T.Tensor((rows,), "float32"),
+    ):
+        with T.Kernel(20, is_npu=True) as (cid, vid):
+            si = T.alloc_ub((8,), "int32")
+            sf = T.alloc_ub((8,), "float32")
+            out_tile = T.alloc_ub((tile,), "float32")
+            T.reinterpretcast(sf, si, "float")
+            aiv = cid * 2 + vid
+            chunks = T.ceildiv(rows, tile)
+            if aiv < chunks:
+                for step in T.serial(T.ceildiv(chunks - aiv, 40)):
+                    ch = aiv + step * 40
+                    base = ch * tile
+                    valid = T.min(tile, rows - base)
+                    for r in T.serial(valid):
+                        T.copy(source[base + r, scale_word : scale_word + 8], si)
+                        T.pipe_barrier("ALL")
+                        out_tile[r] = sf[0]
+                    T.pipe_barrier("ALL")
+                    T.copy(out_tile[:valid], scales[base : base + valid])
+                    T.pipe_barrier("ALL")
+
+    return main

@@ -263,6 +263,18 @@ impl Model {
     /// established hot calibration, so a single local observation suffices to
     /// confirm this batch's ordinary cost without repeating full warmup.
     pub fn has_calibrated_neighbor(&self, stage: Stage, full: bool, work: Work) -> bool {
+        self.has_calibrated_neighbor_mode(stage, full, work, false)
+    }
+    pub fn has_calibrated_replay_neighbor(&self, stage: Stage, full: bool, work: Work) -> bool {
+        self.has_calibrated_neighbor_mode(stage, full, work, true)
+    }
+    fn has_calibrated_neighbor_mode(
+        &self,
+        stage: Stage,
+        full: bool,
+        work: Work,
+        replay_only: bool,
+    ) -> bool {
         let requested = family(stage, 0, full, work);
         let is_mixed_target = stage == Stage::Target && requested.3 && work.rows >= 128;
         let max_ctx_diff = if is_mixed_target {
@@ -273,16 +285,22 @@ impl Model {
             1
         };
         let max_prefill_diff = if is_mixed_target { 32 } else { 2 };
-        self.cells.iter().any(|(Key(f, rows, _, _), cell)| {
-            f.0 == stage
+        let max_row_factor = if replay_only && stage == Stage::Decode {
+            4
+        } else {
+            2
+        };
+        self.cells.iter().any(|(Key(f, rows, replay, _), cell)| {
+            (!replay_only || *replay)
+                && f.0 == stage
                 && f.1 == 0
                 && (is_mixed_target || f.2 == full)
                 && f.3 == requested.3
                 && cell.time.samples() >= crate::mtp::adaptive::HOT_SAMPLES
                 && (*rows >= 128) == (work.rows >= 128)
                 && (is_mixed_target
-                    || (work.rows <= rows.saturating_mul(2)
-                        && *rows <= work.rows.saturating_mul(2)))
+                    || (work.rows <= rows.saturating_mul(max_row_factor)
+                        && *rows <= work.rows.saturating_mul(max_row_factor)))
                 && f.4.ilog2().abs_diff(requested.4.ilog2()) <= max_ctx_diff
                 && f.5.abs_diff(requested.5) <= max_prefill_diff
         })

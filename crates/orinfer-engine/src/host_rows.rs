@@ -5,8 +5,9 @@ use safetensors::{Dtype, SafeTensors};
 use std::{
     collections::HashMap,
     fs::File,
+    ops::Deref,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex, Weak},
 };
 mod cache;
 mod resident;
@@ -263,6 +264,56 @@ enum RowStorage {
     Records(Plane),
 }
 
+type SplitBufferPool = Mutex<Vec<(Vec<u8>, Vec<u8>)>>;
+
+/// Separated INT8 value and FP32 scale planes with automatic reuse of large
+/// (>=16 MiB) pre-faulted allocations to avoid kernel mmap/munmap page-fault
+/// and cross-core TLB-shootdown stalls on large prefill chunks (e.g. M=6144/8192).
+#[derive(Debug)]
+pub struct SplitPlanes {
+    planes: (Vec<u8>, Vec<u8>),
+    pool: Option<Weak<SplitBufferPool>>,
+}
+impl SplitPlanes {
+    fn new(values: Vec<u8>, scales: Vec<u8>, pool: Option<Weak<SplitBufferPool>>) -> Self {
+        Self {
+            planes: (values, scales),
+            pool,
+        }
+    }
+}
+impl PartialEq for SplitPlanes {
+    fn eq(&self, other: &Self) -> bool {
+        self.planes == other.planes
+    }
+}
+impl Eq for SplitPlanes {}
+impl Deref for SplitPlanes {
+    type Target = (Vec<u8>, Vec<u8>);
+    fn deref(&self) -> &Self::Target {
+        &self.planes
+    }
+}
+impl Drop for SplitPlanes {
+    fn drop(&mut self) {
+        const POOL_MIN_BYTES: usize = 16 << 20;
+        const POOL_MAX_ENTRIES: usize = 6;
+        if self.planes.0.capacity() < POOL_MIN_BYTES {
+            return;
+        }
+        if let Some(pool) = self.pool.as_ref().and_then(Weak::upgrade)
+            && let Ok(mut guard) = pool.lock()
+            && guard.len() < POOL_MAX_ENTRIES
+        {
+            let mut values = std::mem::take(&mut self.planes.0);
+            let mut scales = std::mem::take(&mut self.planes.1);
+            values.clear();
+            scales.clear();
+            guard.push((values, scales));
+        }
+    }
+}
+
 /// Replicated device workers share one immutable row packet. Keep only the
 /// latest query per store; changing query order, repetitions or owner rows
 /// replaces the cache without invalidating packets still held by consumers.
@@ -270,6 +321,7 @@ enum RowStorage {
 pub struct SharedInt8Rows {
     store: Int8Rows,
     state: Mutex<SharedState>,
+    pool: Arc<SplitBufferPool>,
     report: bool,
 }
 #[derive(Clone, Default, serde::Serialize)]
@@ -282,9 +334,17 @@ pub struct HostRowCacheStatistics {
     pub reserved_bytes: usize,
     pub resident_bytes: usize,
 }
+type InflightSlot = Arc<(Mutex<Option<Result<Arc<SplitPlanes>>>>, Condvar)>;
+struct InflightSplit {
+    id: u64,
+    ids: Vec<u64>,
+    slot: InflightSlot,
+}
 struct SharedState {
     last: Option<RowBatch>,
     last_split: Option<SplitBatch>,
+    inflight_split: Vec<InflightSplit>,
+    next_inflight_id: u64,
     cache: Option<RowCache>,
     statistics: HostRowCacheStatistics,
 }
@@ -294,7 +354,27 @@ struct RowBatch {
 }
 struct SplitBatch {
     ids: Vec<u64>,
-    planes: Arc<(Vec<u8>, Vec<u8>)>,
+    planes: Arc<SplitPlanes>,
+}
+struct InflightGuard<'a> {
+    owner: &'a SharedInt8Rows,
+    id: u64,
+    slot: InflightSlot,
+    armed: bool,
+}
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut state) = self.owner.state.lock() {
+            state.inflight_split.retain(|entry| entry.id != self.id);
+        }
+        if let Ok(mut done) = self.slot.0.lock() {
+            *done = Some(Err("Host-row split gather aborted".into()));
+            self.slot.1.notify_all();
+        }
+    }
 }
 impl SharedInt8Rows {
     pub fn new(store: Int8Rows) -> Self {
@@ -303,9 +383,12 @@ impl SharedInt8Rows {
             state: Mutex::new(SharedState {
                 last: None,
                 last_split: None,
+                inflight_split: Vec::new(),
+                next_inflight_id: 1,
                 cache: None,
                 statistics: HostRowCacheStatistics::default(),
             }),
+            pool: Arc::new(Mutex::new(Vec::new())),
             report: std::env::var_os("ORINFER_HOST_ROW_CACHE_REPORT").is_some(),
         }
     }
@@ -366,14 +449,64 @@ impl SharedInt8Rows {
         });
         Ok(bytes)
     }
+    fn take_pooled(&self, val_bytes: usize, scale_bytes: usize) -> (Vec<u8>, Vec<u8>) {
+        const POOL_MIN_BYTES: usize = 16 << 20;
+        if val_bytes < POOL_MIN_BYTES {
+            return (
+                Vec::with_capacity(val_bytes),
+                Vec::with_capacity(scale_bytes),
+            );
+        }
+        if let Ok(mut guard) = self.pool.lock()
+            && !guard.is_empty()
+        {
+            // Prefer the smallest pre-faulted pair that already satisfies both capacities,
+            // falling back to the largest pooled pair to minimize future reallocations.
+            let chosen = guard
+                .iter()
+                .enumerate()
+                .filter(|(_, (v, s))| v.capacity() >= val_bytes && s.capacity() >= scale_bytes)
+                .min_by_key(|(_, (v, _))| v.capacity())
+                .map(|(i, _)| i)
+                .or_else(|| {
+                    guard
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, (v, _))| v.capacity())
+                        .map(|(i, _)| i)
+                });
+            if let Some(idx) = chosen {
+                let (mut values, mut scales) = guard.swap_remove(idx);
+                values.clear();
+                scales.clear();
+                if values.capacity() < val_bytes {
+                    values.reserve(val_bytes);
+                }
+                if scales.capacity() < scale_bytes {
+                    scales.reserve(scale_bytes);
+                }
+                return (values, scales);
+            }
+        }
+        (
+            Vec::with_capacity(val_bytes),
+            Vec::with_capacity(scale_bytes),
+        )
+    }
     /// Gather separate INT8 values and FP32 scales directly, reusing the latest
     /// query packet across replicated TP workers without an intermediate record copy.
-    pub fn gather_split(&self, ids: &[u64], max_bytes: usize) -> Result<Arc<(Vec<u8>, Vec<u8>)>> {
+    pub fn gather_split(&self, ids: &[u64], max_bytes: usize) -> Result<Arc<SplitPlanes>> {
         ids.len()
             .checked_mul(self.store.row_bytes())
             .filter(|&n| n <= max_bytes)
             .ok_or("Host-row staging budget exceeded")?;
-        let use_lockfree_resident = {
+        enum Action {
+            Hit(Arc<SplitPlanes>),
+            Wait(InflightSlot),
+            GatherResident(u64, InflightSlot),
+            GatherCached,
+        }
+        let action = {
             let mut state = self
                 .state
                 .lock()
@@ -386,26 +519,93 @@ impl SharedInt8Rows {
             {
                 state.statistics.gathers += 1;
                 state.statistics.packet_hits += 1;
-                return Ok(planes);
+                Action::Hit(planes)
+            } else if self.store.is_resident() && state.cache.is_none() {
+                if let Some(slot) = state
+                    .inflight_split
+                    .iter()
+                    .find(|e| e.ids == ids)
+                    .map(|e| Arc::clone(&e.slot))
+                {
+                    state.statistics.gathers += 1;
+                    state.statistics.packet_hits += 1;
+                    Action::Wait(slot)
+                } else {
+                    let id = state.next_inflight_id;
+                    state.next_inflight_id = state.next_inflight_id.wrapping_add(1).max(1);
+                    let slot: InflightSlot = Arc::new((Mutex::new(None), Condvar::new()));
+                    state.inflight_split.push(InflightSplit {
+                        id,
+                        ids: ids.to_vec(),
+                        slot: Arc::clone(&slot),
+                    });
+                    Action::GatherResident(id, slot)
+                }
+            } else {
+                Action::GatherCached
             }
-            self.store.is_resident() && state.cache.is_none()
         };
-        if use_lockfree_resident {
-            // Resident tables are immutable; release the mutex during parallel
-            // gather so forecast prefetches never block live rank gathers.
-            let (values, scales) = self.store.gather_split_resident(ids, max_bytes)?;
-            let planes = Arc::new((values, scales));
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| "Shared host-row reader poisoned")?;
-            state.statistics.gathers += 1;
-            state.statistics.unique_row_reads += ids.len() as u64;
-            state.last_split = Some(SplitBatch {
-                ids: ids.to_vec(),
-                planes: Arc::clone(&planes),
-            });
-            return Ok(planes);
+        match action {
+            Action::Hit(planes) => return Ok(planes),
+            Action::Wait(slot) => {
+                let mut done = slot
+                    .0
+                    .lock()
+                    .map_err(|_| "Shared host-row inflight slot poisoned")?;
+                while done.is_none() {
+                    done = slot
+                        .1
+                        .wait(done)
+                        .map_err(|_| "Shared host-row inflight slot poisoned")?;
+                }
+                return done.as_ref().unwrap().clone();
+            }
+            Action::GatherResident(id, slot) => {
+                // Resident tables are immutable; release the mutex during parallel
+                // gather so forecast prefetches for distinct IDs run concurrently
+                // while identical concurrent rank gathers coalesce onto one read.
+                let mut guard = InflightGuard {
+                    owner: self,
+                    id,
+                    slot: Arc::clone(&slot),
+                    armed: true,
+                };
+                let (val_width, scale_width) = self.store.split_widths();
+                let (mut values, mut scales) =
+                    self.take_pooled(ids.len() * val_width, ids.len() * scale_width);
+                let result = self
+                    .store
+                    .gather_split_resident_into(ids, max_bytes, &mut values, &mut scales)
+                    .map(|()| {
+                        Arc::new(SplitPlanes::new(
+                            values,
+                            scales,
+                            Some(Arc::downgrade(&self.pool)),
+                        ))
+                    });
+                {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .map_err(|_| "Shared host-row reader poisoned")?;
+                    state.inflight_split.retain(|entry| entry.id != id);
+                    if let Ok(planes) = &result {
+                        state.statistics.gathers += 1;
+                        state.statistics.unique_row_reads += ids.len() as u64;
+                        state.last_split = Some(SplitBatch {
+                            ids: ids.to_vec(),
+                            planes: Arc::clone(planes),
+                        });
+                    }
+                }
+                if let Ok(mut done) = slot.0.lock() {
+                    *done = Some(result.clone());
+                    slot.1.notify_all();
+                }
+                guard.armed = false;
+                return result;
+            }
+            Action::GatherCached => {}
         }
         let mut state = self
             .state
@@ -436,7 +636,7 @@ impl SharedInt8Rows {
         state.statistics.gathers += 1;
         state.statistics.unique_row_hits += hits as u64;
         state.statistics.unique_row_reads += reads as u64;
-        let planes = Arc::new((values, scales));
+        let planes = Arc::new(SplitPlanes::new(values, scales, None));
         state.last_split = Some(SplitBatch {
             ids: ids.to_vec(),
             planes: Arc::clone(&planes),
@@ -541,7 +741,13 @@ impl Int8Rows {
     }
     /// Direct parallel gather from RAM-resident tables straight into separated
     /// INT8 values and FP32 scales, bypassing HashMap dedup and intermediate staging.
-    fn gather_split_resident(&self, ids: &[u64], max_bytes: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+    fn gather_split_resident_into(
+        &self,
+        ids: &[u64],
+        max_bytes: usize,
+        values: &mut Vec<u8>,
+        scales: &mut Vec<u8>,
+    ) -> Result<()> {
         use rayon::prelude::*;
         use std::mem::MaybeUninit;
         ids.len()
@@ -551,8 +757,10 @@ impl Int8Rows {
         let (val_width, scale_width) = self.split_widths();
         let val_bytes = ids.len() * val_width;
         let scale_bytes = ids.len() * scale_width;
+        values.clear();
+        scales.clear();
         if ids.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(());
         }
         for &row in ids {
             self.shard.local(row)?;
@@ -573,8 +781,12 @@ impl Int8Rows {
         #[inline(always)]
         unsafe fn prefetch_read(_ptr: *const u8) {}
 
-        let mut values = Vec::<u8>::with_capacity(val_bytes);
-        let mut scales = Vec::<u8>::with_capacity(scale_bytes);
+        if values.capacity() < val_bytes {
+            values.reserve(val_bytes);
+        }
+        if scales.capacity() < scale_bytes {
+            scales.reserve(scale_bytes);
+        }
         let val_spare = &mut values.spare_capacity_mut()[..val_bytes];
         let scale_spare = &mut scales.spare_capacity_mut()[..scale_bytes];
         const PREFETCH_DIST: usize = 8;
@@ -728,7 +940,7 @@ impl Int8Rows {
             values.set_len(val_bytes);
             scales.set_len(scale_bytes);
         }
-        Ok((values, scales))
+        Ok(())
     }
     /// Payload and bounded allocation overhead for this shard, without staging.
     pub fn required_resident_bytes(&self) -> Result<usize> {

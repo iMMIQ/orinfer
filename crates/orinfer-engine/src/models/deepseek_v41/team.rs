@@ -29,6 +29,9 @@ pub(super) enum Command {
         slot: usize,
         limit: usize,
         snapshot: Option<u64>,
+        rollback: Option<Vec<(usize, usize)>>,
+        evictions: Vec<u64>,
+        releases: Vec<usize>,
     },
     BeginImages(Arc<Vec<crate::vision::ImageInput>>),
     AdvanceImages(usize, super::vision::CapturePolicy),
@@ -36,9 +39,16 @@ pub(super) enum Command {
     InstallImages(usize, Arc<Vec<super::vision::Span>>),
     GrowCached(Layout),
     GrowCachedAndBeginVerification(Layout, Vec<(usize, usize)>),
-    OwnerRequirement(usize, usize, usize),
+    CheckOwnerBudget {
+        tokens: usize,
+        shared_tokens: usize,
+        reserve: usize,
+        evictions: Vec<u64>,
+        releases: Vec<usize>,
+    },
     Reset(Vec<usize>),
     Release(Option<usize>),
+    ReleaseMany(Vec<usize>),
     #[cfg(test)]
     Cached(Layout),
     #[cfg(test)]
@@ -56,6 +66,7 @@ pub(super) enum Command {
         Readout,
         Option<Vec<(usize, usize)>>,
         Vec<u64>,
+        Vec<usize>,
     ),
     FastVerifyForward(
         Layout,
@@ -64,6 +75,7 @@ pub(super) enum Command {
         Readout,
         Option<Vec<(usize, usize)>>,
         Vec<u64>,
+        Vec<usize>,
     ),
     BeginVerification(Vec<(usize, usize)>),
     FinishVerification(Vec<(usize, usize)>),
@@ -108,6 +120,9 @@ pub(super) enum Command {
         snapshot: u64,
         complete: bool,
         max_incoming_bytes: usize,
+        rollback: Option<Vec<(usize, usize)>>,
+        evictions: Vec<u64>,
+        releases: Vec<usize>,
     },
     RoutingGroups(bool),
     Stop,
@@ -135,7 +150,12 @@ pub(super) enum Reply {
         device_free: usize,
         session_free: usize,
     },
-    Requirement(super::memory::Requirement),
+    OwnerBudgetStatus {
+        requirement: super::memory::Requirement,
+        fits: bool,
+        device_free: usize,
+        session_free: usize,
+    },
 }
 #[derive(serde::Serialize)]
 pub(super) struct RoutingGroup {
@@ -352,6 +372,7 @@ pub(super) struct Team {
     /// synchronous 8-rank IPC round-trip after every speculative round.
     pending_finish_verification: std::cell::RefCell<Option<Vec<(usize, usize)>>>,
     pending_evictions: std::cell::RefCell<Vec<u64>>,
+    pending_releases: std::cell::RefCell<Vec<usize>>,
 }
 
 /// Execution mode and preparation are measured separately; direct is a valid steady path.
@@ -512,6 +533,7 @@ impl Team {
             idle_journal_rows: std::cell::RefCell::new(Vec::new()),
             pending_finish_verification: std::cell::RefCell::new(None),
             pending_evictions: std::cell::RefCell::new(Vec::new()),
+            pending_releases: std::cell::RefCell::new(Vec::new()),
         };
         // One shared CPU load owns no ACL handles. Join it with rank workers
         // on every startup/teardown path, including partial rank failures.
@@ -564,7 +586,7 @@ impl Team {
                             index,
                             Limits {
                                 device_bytes: 58 << 30,
-                                pinned_bytes: 64 << 20,
+                                pinned_bytes: 128 << 20,
                                 timeout_ms: heavy_timeout.as_millis() as i32,
                             },
                         )?;
@@ -600,6 +622,62 @@ impl Team {
                             if pool.len() < MAX_IDLE_JOURNALS {
                                 pool.push(j.bank);
                             }
+                        };
+                    #[allow(clippy::too_many_arguments)]
+                    let apply_piggybacked =
+                        |worker: &mut Worker,
+                         rollback: Option<Vec<(usize, usize)>>,
+                         evictions: Vec<u64>,
+                         releases: Vec<usize>,
+                         snapshots: &mut BTreeMap<u64, super::state::Snapshot>,
+                         host_snapshots: &mut BTreeMap<u64, super::state::HostSnapshot>,
+                         lineage: &mut BTreeMap<usize, u64>,
+                         journal: &mut BTreeMap<usize, super::state::Journal>,
+                         journal_pool: &mut BTreeMap<usize, super::state::Journal>,
+                         idle_journals: &mut Vec<super::Buffer>|
+                         -> Result<()> {
+                            if let Some(rb) = rollback {
+                                let mut copies = vec![];
+                                let r = rb
+                                    .into_iter()
+                                    .try_for_each(|(id, keep)| {
+                                        worker.restore_mutable(
+                                            id,
+                                            journal
+                                                .get(&id)
+                                                .ok_or("Missing DSpark state journal")?,
+                                            keep,
+                                            &mut copies,
+                                        )
+                                    })
+                                    .and_then(|_| {
+                                        if !copies.is_empty() {
+                                            worker.copy_many(&copies)?;
+                                        }
+                                        Ok(())
+                                    });
+                                journal_pool.append(journal);
+                                r?;
+                            }
+                            if !evictions.is_empty() {
+                                let removed: BTreeSet<u64> = evictions.into_iter().collect();
+                                for id in &removed {
+                                    snapshots.remove(id);
+                                    host_snapshots.remove(id);
+                                }
+                                lineage.retain(|_, id| !removed.contains(id));
+                            }
+                            for owner in releases {
+                                if let Some(j) = journal_pool.remove(&owner) {
+                                    recycle_journal(j, idle_journals);
+                                }
+                                if let Some(j) = journal.remove(&owner) {
+                                    recycle_journal(j, idle_journals);
+                                }
+                                lineage.remove(&owner);
+                                worker.release_owner(owner)?;
+                            }
+                            Ok(())
                         };
                     while let Ok(command) = commands.recv() {
                         let result = match command {
@@ -729,37 +807,58 @@ impl Team {
                                 snapshot,
                                 complete,
                                 max_incoming_bytes,
+                                rollback,
+                                evictions,
+                                releases,
                             } => {
-                                let outcome = {
-                                    let parent =
-                                        lineage.get(&owner).and_then(|id| snapshots.get(id));
-                                    worker.plan_and_save_owner(
-                                        owner,
-                                        complete,
-                                        snapshot,
-                                        parent,
-                                        max_incoming_bytes,
-                                    )
-                                };
-                                match outcome {
+                                let prep = apply_piggybacked(
+                                    &mut worker,
+                                    rollback,
+                                    evictions,
+                                    releases,
+                                    &mut snapshots,
+                                    &mut host_snapshots,
+                                    &mut lineage,
+                                    &mut journal,
+                                    &mut journal_pool,
+                                    &mut idle_journals,
+                                );
+                                match prep {
                                     Err(error) => Err(error),
-                                    Ok(super::state::PlanAndSaveOutcome::PlanOnly {
-                                        allocations,
-                                        device_free,
-                                        session_free,
-                                    }) => Ok(Reply::SnapshotPlan {
-                                        allocations,
-                                        device_free,
-                                        session_free,
-                                    }),
-                                    Ok(super::state::PlanAndSaveOutcome::Saved(saved)) => {
-                                        let saved_allocs = saved.allocations();
-                                        snapshots.insert(snapshot, saved);
-                                        lineage.insert(owner, snapshot);
-                                        Ok(Reply::Allocations(saved_allocs))
-                                    }
-                                    Ok(super::state::PlanAndSaveOutcome::Skipped(error)) => {
-                                        Ok(Reply::SaveSkipped(error))
+                                    Ok(()) => {
+                                        let outcome = {
+                                            let parent = lineage
+                                                .get(&owner)
+                                                .and_then(|id| snapshots.get(id));
+                                            worker.plan_and_save_owner(
+                                                owner,
+                                                complete,
+                                                snapshot,
+                                                parent,
+                                                max_incoming_bytes,
+                                            )
+                                        };
+                                        match outcome {
+                                            Err(error) => Err(error),
+                                            Ok(super::state::PlanAndSaveOutcome::PlanOnly {
+                                                allocations,
+                                                device_free,
+                                                session_free,
+                                            }) => Ok(Reply::SnapshotPlan {
+                                                allocations,
+                                                device_free,
+                                                session_free,
+                                            }),
+                                            Ok(super::state::PlanAndSaveOutcome::Saved(saved)) => {
+                                                let saved_allocs = saved.allocations();
+                                                snapshots.insert(snapshot, saved);
+                                                lineage.insert(owner, snapshot);
+                                                Ok(Reply::Allocations(saved_allocs))
+                                            }
+                                            Ok(super::state::PlanAndSaveOutcome::Skipped(
+                                                error,
+                                            )) => Ok(Reply::SaveSkipped(error)),
+                                        }
                                     }
                                 }
                             }
@@ -883,7 +982,23 @@ impl Team {
                                 slot,
                                 limit,
                                 snapshot,
-                            } => worker.admit(&[slot]).and_then(|()| {
+                                rollback,
+                                evictions,
+                                releases,
+                            } => apply_piggybacked(
+                                &mut worker,
+                                rollback,
+                                evictions,
+                                releases,
+                                &mut snapshots,
+                                &mut host_snapshots,
+                                &mut lineage,
+                                &mut journal,
+                                &mut journal_pool,
+                                &mut idle_journals,
+                            )
+                            .and_then(|()| worker.admit(&[slot]))
+                            .and_then(|()| {
                                 // Restore shared prefix pages before reserving future KV budget
                                 // so zero-copy device prefix hits are not double-charged.
                                 let step = if let Some(snapshot) = snapshot {
@@ -985,9 +1100,36 @@ impl Team {
                                     }
                                 })
                             }
-                            Command::OwnerRequirement(tokens, shared_tokens, reserve) => worker
-                                .owner_requirement(tokens, shared_tokens, reserve)
-                                .map(Reply::Requirement),
+                            Command::CheckOwnerBudget {
+                                tokens,
+                                shared_tokens,
+                                reserve,
+                                evictions,
+                                releases,
+                            } => apply_piggybacked(
+                                &mut worker,
+                                None,
+                                evictions,
+                                releases,
+                                &mut snapshots,
+                                &mut host_snapshots,
+                                &mut lineage,
+                                &mut journal,
+                                &mut journal_pool,
+                                &mut idle_journals,
+                            )
+                            .and_then(|()| {
+                                let requirement =
+                                    worker.owner_requirement(tokens, shared_tokens, reserve)?;
+                                let fits = worker.check_budget(requirement)?;
+                                let (device_free, session_free) = worker.available_memory()?;
+                                Ok(Reply::OwnerBudgetStatus {
+                                    requirement,
+                                    fits,
+                                    device_free,
+                                    session_free,
+                                })
+                            }),
                             Command::Reset(ids) => ids
                                 .into_iter()
                                 .try_for_each(|id| {
@@ -1018,6 +1160,19 @@ impl Team {
                                 lineage.remove(&owner);
                                 worker.release_owner(owner).map(|_| Reply::Ready)
                             }
+                            Command::ReleaseMany(owners) => owners
+                                .into_iter()
+                                .try_for_each(|owner| {
+                                    if let Some(j) = journal_pool.remove(&owner) {
+                                        recycle_journal(j, &mut idle_journals);
+                                    }
+                                    if let Some(j) = journal.remove(&owner) {
+                                        recycle_journal(j, &mut idle_journals);
+                                    }
+                                    lineage.remove(&owner);
+                                    worker.release_owner(owner)
+                                })
+                                .map(|_| Reply::Ready),
                             #[cfg(test)]
                             Command::Cached(layout) => {
                                 worker.batch_cached(&layout).map(Reply::Cached)
@@ -1046,52 +1201,35 @@ impl Team {
                                 .select_shared(&layout, &shared)
                                 .and_then(|()| worker.forward_batch(&layout, &tokens, &readout))
                                 .map(|values| Reply::Outputs(values, !shared.is_empty())),
-                            Command::FastForward(layout, tokens, readout, rollback, evictions) => {
-                                if !evictions.is_empty() {
-                                    let removed: BTreeSet<u64> = evictions.into_iter().collect();
-                                    for id in &removed {
-                                        snapshots.remove(id);
-                                        host_snapshots.remove(id);
-                                    }
-                                    lineage.retain(|_, id| !removed.contains(id));
-                                }
-                                let rb_res = if let Some(rb) = rollback {
-                                    let mut copies = vec![];
-                                    let r = rb
-                                        .into_iter()
-                                        .try_for_each(|(id, keep)| {
-                                            worker.restore_mutable(
-                                                id,
-                                                journal
-                                                    .get(&id)
-                                                    .ok_or("Missing DSpark state journal")?,
-                                                keep,
-                                                &mut copies,
-                                            )
-                                        })
-                                        .and_then(|_| {
-                                            if !copies.is_empty() {
-                                                worker.copy_many(&copies)?;
-                                            }
-                                            Ok(())
-                                        });
-                                    journal_pool.append(&mut journal);
-                                    r
-                                } else {
-                                    Ok(())
-                                };
-                                rb_res
-                                    .and_then(|()| worker.layout_protection(&layout))
-                                    .and_then(|(mono, split)| {
-                                        let protected = super::batch::ProtectedKeys::for_layout(
-                                            mono.as_ref(),
-                                            split.as_ref(),
-                                        );
-                                        worker.grow_batch_protected(&layout, &protected)?;
-                                        worker.forward_batch(&layout, &tokens, &readout)
-                                    })
-                                    .map(|values| Reply::Outputs(values, false))
-                            }
+                            Command::FastForward(
+                                layout,
+                                tokens,
+                                readout,
+                                rollback,
+                                evictions,
+                                releases,
+                            ) => apply_piggybacked(
+                                &mut worker,
+                                rollback,
+                                evictions,
+                                releases,
+                                &mut snapshots,
+                                &mut host_snapshots,
+                                &mut lineage,
+                                &mut journal,
+                                &mut journal_pool,
+                                &mut idle_journals,
+                            )
+                            .and_then(|()| worker.layout_protection(&layout))
+                            .and_then(|(mono, split)| {
+                                let protected = super::batch::ProtectedKeys::for_layout(
+                                    mono.as_ref(),
+                                    split.as_ref(),
+                                );
+                                worker.grow_batch_protected(&layout, &protected)?;
+                                worker.forward_batch(&layout, &tokens, &readout)
+                            })
+                            .map(|values| Reply::Outputs(values, false)),
                             Command::FastVerifyForward(
                                 layout,
                                 owners,
@@ -1099,68 +1237,45 @@ impl Team {
                                 readout,
                                 rollback,
                                 evictions,
-                            ) => {
-                                if !evictions.is_empty() {
-                                    let removed: BTreeSet<u64> = evictions.into_iter().collect();
-                                    for id in &removed {
-                                        snapshots.remove(id);
-                                        host_snapshots.remove(id);
-                                    }
-                                    lineage.retain(|_, id| !removed.contains(id));
+                                releases,
+                            ) => apply_piggybacked(
+                                &mut worker,
+                                rollback,
+                                evictions,
+                                releases,
+                                &mut snapshots,
+                                &mut host_snapshots,
+                                &mut lineage,
+                                &mut journal,
+                                &mut journal_pool,
+                                &mut idle_journals,
+                            )
+                            .and_then(|()| worker.layout_protection(&layout))
+                            .and_then(|(mono, split)| {
+                                let protected = super::batch::ProtectedKeys::for_layout(
+                                    mono.as_ref(),
+                                    split.as_ref(),
+                                );
+                                worker.grow_batch_protected(&layout, &protected)?;
+                                journal.clear();
+                                let mut copies = vec![];
+                                for (id, rows) in owners {
+                                    let saved = worker.save_mutable_protected(
+                                        id,
+                                        rows,
+                                        journal_pool.remove(&id),
+                                        &mut idle_journals,
+                                        &mut copies,
+                                        &protected,
+                                    )?;
+                                    journal.insert(id, saved);
                                 }
-                                let rb_res = if let Some(rb) = rollback {
-                                    let mut copies = vec![];
-                                    let r = rb
-                                        .into_iter()
-                                        .try_for_each(|(id, keep)| {
-                                            worker.restore_mutable(
-                                                id,
-                                                journal
-                                                    .get(&id)
-                                                    .ok_or("Missing DSpark state journal")?,
-                                                keep,
-                                                &mut copies,
-                                            )
-                                        })
-                                        .and_then(|_| {
-                                            if !copies.is_empty() {
-                                                worker.copy_many(&copies)?;
-                                            }
-                                            Ok(())
-                                        });
-                                    journal_pool.append(&mut journal);
-                                    r
-                                } else {
-                                    Ok(())
-                                };
-                                rb_res
-                                    .and_then(|()| worker.layout_protection(&layout))
-                                    .and_then(|(mono, split)| {
-                                        let protected = super::batch::ProtectedKeys::for_layout(
-                                            mono.as_ref(),
-                                            split.as_ref(),
-                                        );
-                                        worker.grow_batch_protected(&layout, &protected)?;
-                                        journal.clear();
-                                        let mut copies = vec![];
-                                        for (id, rows) in owners {
-                                            let saved = worker.save_mutable_protected(
-                                                id,
-                                                rows,
-                                                journal_pool.remove(&id),
-                                                &mut idle_journals,
-                                                &mut copies,
-                                                &protected,
-                                            )?;
-                                            journal.insert(id, saved);
-                                        }
-                                        if !copies.is_empty() {
-                                            worker.copy_many(&copies)?;
-                                        }
-                                        worker.forward_batch(&layout, &tokens, &readout)
-                                    })
-                                    .map(|values| Reply::Outputs(values, false))
-                            }
+                                if !copies.is_empty() {
+                                    worker.copy_many(&copies)?;
+                                }
+                                worker.forward_batch(&layout, &tokens, &readout)
+                            })
+                            .map(|values| Reply::Outputs(values, false)),
                             Command::Save {
                                 owner,
                                 snapshot,
@@ -1263,6 +1378,23 @@ impl Team {
             self.pending_evictions.borrow_mut().extend(ids);
         }
     }
+    pub fn defer_release(&self, slot: usize) {
+        self.cached_budget.set(None);
+        self.cached_owner_req.borrow_mut().clear();
+        self.track_journal_command(&Command::Release(Some(slot)));
+        let mut pending = self.pending_releases.borrow_mut();
+        if !pending.contains(&slot) {
+            pending.push(slot);
+        }
+    }
+    fn flush_pending_releases(&self) -> Result<()> {
+        let slots = std::mem::take(&mut *self.pending_releases.borrow_mut());
+        if !slots.is_empty() {
+            exchange(&self.peers, Command::ReleaseMany(slots))?;
+            self.sync_resident_graphs();
+        }
+        Ok(())
+    }
     fn flush_pending_evictions(&self) -> Result<()> {
         let ids = std::mem::take(&mut *self.pending_evictions.borrow_mut());
         if !ids.is_empty() {
@@ -1279,6 +1411,9 @@ impl Team {
         Ok(())
     }
     pub fn exchange(&self, mut command: Command) -> Result<Vec<Reply>> {
+        if !matches!(command, Command::Budget(_) | Command::RoutingGroups(_)) {
+            self.flush_pending_verification()?;
+        }
         if let Command::EvictMany(ids) = &mut command {
             let pending = std::mem::take(&mut *self.pending_evictions.borrow_mut());
             if !pending.is_empty() {
@@ -1287,11 +1422,18 @@ impl Team {
         } else if !matches!(command, Command::RoutingGroups(_)) {
             self.flush_pending_evictions()?;
         }
-        if !matches!(
-            command,
-            Command::Budget(_) | Command::OwnerRequirement(_, _, _) | Command::RoutingGroups(_)
-        ) {
-            self.flush_pending_verification()?;
+        if matches!(command, Command::Release(None)) {
+            self.pending_releases.borrow_mut().clear();
+        } else if let Command::Release(Some(slot)) = command {
+            let mut pending = std::mem::take(&mut *self.pending_releases.borrow_mut());
+            if !pending.is_empty() {
+                if !pending.contains(&slot) {
+                    pending.push(slot);
+                }
+                command = Command::ReleaseMany(pending);
+            }
+        } else if !matches!(command, Command::RoutingGroups(_)) {
+            self.flush_pending_releases()?;
         }
         #[cfg(test)]
         if matches!(command, Command::Prepare(_, _) | Command::Invalidate(_)) {
@@ -1299,7 +1441,6 @@ impl Team {
         }
         match &command {
             Command::Budget(_)
-            | Command::OwnerRequirement(_, _, _)
             | Command::PlanSnapshot { .. }
             | Command::PlanHost { .. }
             | Command::RoutingGroups(_) => {}
@@ -1310,6 +1451,7 @@ impl Team {
         match &command {
             Command::StartOwner { .. }
             | Command::Release(_)
+            | Command::ReleaseMany(_)
             | Command::Reclaim
             | Command::ReclaimForAdmission => {
                 self.cached_owner_req.borrow_mut().clear();
@@ -1332,6 +1474,17 @@ impl Team {
                 if let Some(cap) = self.verified_journal_rows.borrow_mut().remove(slot) {
                     let mut idle = self.idle_journal_rows.borrow_mut();
                     if idle.len() < MAX_IDLE_JOURNALS {
+                        idle.push(cap);
+                    }
+                }
+            }
+            Command::ReleaseMany(slots) => {
+                let mut rows = self.verified_journal_rows.borrow_mut();
+                let mut idle = self.idle_journal_rows.borrow_mut();
+                for slot in slots {
+                    if let Some(cap) = rows.remove(slot)
+                        && idle.len() < MAX_IDLE_JOURNALS
+                    {
                         idle.push(cap);
                     }
                 }
@@ -1404,13 +1557,15 @@ impl Team {
         Ok(())
     }
     pub fn exchange_heavy(&self, command: Command) -> Result<Vec<Reply>> {
-        self.flush_pending_evictions()?;
         self.flush_pending_verification()?;
+        self.flush_pending_evictions()?;
+        self.flush_pending_releases()?;
         self.cached_budget.set(None);
         if matches!(
             command,
             Command::StartOwner { .. }
                 | Command::Release(_)
+                | Command::ReleaseMany(_)
                 | Command::Reclaim
                 | Command::ReclaimForAdmission
         ) {
@@ -1420,6 +1575,34 @@ impl Team {
         let replies = self.peers.exchange_heavy(command)?;
         self.sync_resident_graphs();
         Ok(replies)
+    }
+    pub fn start_owner(
+        &self,
+        slot: usize,
+        limit: usize,
+        snapshot: Option<u64>,
+        heavy: bool,
+    ) -> Result<()> {
+        let rollback = self.pending_finish_verification.borrow_mut().take();
+        let evictions = std::mem::take(&mut *self.pending_evictions.borrow_mut());
+        let releases = std::mem::take(&mut *self.pending_releases.borrow_mut());
+        self.cached_budget.set(None);
+        self.cached_owner_req.borrow_mut().clear();
+        let cmd = Command::StartOwner {
+            slot,
+            limit,
+            snapshot,
+            rollback,
+            evictions,
+            releases,
+        };
+        if heavy {
+            self.peers.exchange_heavy(cmd)?;
+        } else {
+            exchange(&self.peers, cmd)?;
+        }
+        self.sync_resident_graphs();
+        Ok(())
     }
     pub fn rank_free_range(&self) -> (usize, usize) {
         self.rank_free_range.get()
@@ -1653,11 +1836,7 @@ impl Team {
         let mut started_slots = Vec::with_capacity(draft_owners);
         for slot in 0..draft_owners {
             let limit = if slot < 3 { capacity } else { 128 };
-            self.exchange(Command::StartOwner {
-                slot,
-                limit,
-                snapshot: None,
-            })?;
+            self.start_owner(slot, limit, None, false)?;
             started_slots.push(slot);
         }
         let capture_one = |layout: Layout| -> Result<bool> {
@@ -1698,7 +1877,8 @@ impl Team {
         let mut captured = 0usize;
         // 1. Pure prefill canonical Trunk buckets (also pays one-time ACLNN/TileLang load).
         let mut pure_list = vec![
-            capacity, 3584usize, 3072usize, 2560usize, 2048usize, 1536usize, 1024usize, 768usize,
+            capacity, 7680usize, 7168usize, 6656usize, 6144usize, 5632usize, 5120usize, 4608usize,
+            4096usize, 3584usize, 3072usize, 2560usize, 2048usize, 1536usize, 1024usize, 768usize,
             512usize, 256usize, 128usize,
         ];
         pure_list.retain(|&r| r <= capacity);
@@ -1768,10 +1948,17 @@ impl Team {
         }
         // 3. Mixed canonical Trunks + Tail/Head buckets (both <=8 and >8 owners).
         if let Some(replay) = contract.decoder_replay.as_ref() {
-            let mut mixed_totals = vec![
-                capacity, 3584usize, 3072usize, 2560usize, 2048usize, 1536usize, 1024usize,
-                768usize, 512usize, 256usize,
-            ];
+            let mut mixed_totals = if capacity >= 6144 {
+                vec![
+                    capacity, 4096usize, 2048usize, 1536usize, 1024usize, 768usize, 512usize,
+                    256usize,
+                ]
+            } else {
+                vec![
+                    capacity, 4096usize, 3584usize, 3072usize, 2560usize, 2048usize, 1536usize,
+                    1024usize, 768usize, 512usize, 256usize,
+                ]
+            };
             mixed_totals.retain(|&r| r <= capacity);
             mixed_totals.sort_unstable_by(|a, b| b.cmp(a));
             mixed_totals.dedup();
@@ -1806,58 +1993,70 @@ impl Team {
             // 9- and 10-owner mixed Trunks capture WorkPad::Bucketed=1024 graphs
             // (with both <=8 and >8 decoder Tail graphs) when >8 owners are active.
             if draft_owners >= 9 {
+                let mut capture_large_mixed =
+                    |total_rows: usize, dec_rows: usize, total_owners: usize| {
+                        if total_rows > capacity
+                            || dec_rows >= total_rows
+                            || dec_rows > output_cap
+                            || total_owners > draft_owners
+                        {
+                            return;
+                        }
+                        let dec_owners = total_owners - 1;
+                        let real_dec = dec_owners - 1;
+                        let per = (dec_rows / dec_owners).max(1);
+                        let rem = dec_rows.saturating_sub(per * real_dec);
+                        if rem == 0 {
+                            return;
+                        }
+                        let mut segs = Vec::with_capacity(real_dec + 1);
+                        segs.push(orinfer_model_sdk::architecture::BatchSegment {
+                            slot: 0,
+                            tokens: total_rows - dec_rows,
+                        });
+                        for slot in 1..=real_dec {
+                            segs.push(orinfer_model_sdk::architecture::BatchSegment {
+                                slot,
+                                tokens: per,
+                            });
+                        }
+                        if let Ok(mut mixed_n) = Layout::new(segs, vec![], false, capacity, owners)
+                        {
+                            for lane in 1..=real_dec {
+                                mixed_n.decoder_roles[lane] = super::replay::Role::Continue;
+                                for pos in 0..per {
+                                    mixed_n.outputs.push(lane);
+                                    mixed_n.output_positions.push(pos);
+                                }
+                            }
+                            if mixed_n
+                                .append_pad(real_dec + 1, rem, rem, None, capacity, owners)
+                                .is_ok()
+                                && capture_one(mixed_n).unwrap_or(false)
+                            {
+                                captured += 1;
+                            }
+                        }
+                    };
                 for &total_rows in &mixed_totals {
-                    let decs: &[usize] = if total_rows >= 512 {
+                    let decs: &[usize] = if total_rows == capacity {
+                        &[12, 20, 24, 32, 64, 96, 127]
+                    } else if total_rows >= 512 {
                         &[20, 24, 32, 64, 96, 127]
                     } else {
                         &[24, 32, 64, 96]
                     };
                     for &dec_rows in decs {
-                        if total_rows > capacity || dec_rows >= total_rows || dec_rows > output_cap
-                        {
-                            continue;
-                        }
                         for total_owners in [9usize, 10usize] {
-                            if total_owners > draft_owners {
-                                continue;
-                            }
-                            let dec_owners = total_owners - 1;
-                            let real_dec = dec_owners - 1;
-                            let per = (dec_rows / dec_owners).max(1);
-                            let rem = dec_rows.saturating_sub(per * real_dec);
-                            if rem == 0 {
-                                continue;
-                            }
-                            let mut segs = Vec::with_capacity(real_dec + 1);
-                            segs.push(orinfer_model_sdk::architecture::BatchSegment {
-                                slot: 0,
-                                tokens: total_rows - dec_rows,
-                            });
-                            for slot in 1..=real_dec {
-                                segs.push(orinfer_model_sdk::architecture::BatchSegment {
-                                    slot,
-                                    tokens: per,
-                                });
-                            }
-                            if let Ok(mut mixed_n) =
-                                Layout::new(segs, vec![], false, capacity, owners)
-                            {
-                                for lane in 1..=real_dec {
-                                    mixed_n.decoder_roles[lane] = super::replay::Role::Continue;
-                                    for pos in 0..per {
-                                        mixed_n.outputs.push(lane);
-                                        mixed_n.output_positions.push(pos);
-                                    }
-                                }
-                                if mixed_n
-                                    .append_pad(real_dec + 1, rem, rem, None, capacity, owners)
-                                    .is_ok()
-                                    && capture_one(mixed_n).unwrap_or(false)
-                                {
-                                    captured += 1;
-                                }
-                            }
+                            capture_large_mixed(total_rows, dec_rows, total_owners);
                         }
+                    }
+                }
+                // Intermediate PURE_PREFILL_BUCKETS Trunks (>8 owners) for mixed packets
+                // snapped to 2560..7680; Tail/Head graphs are already shared from mixed_totals.
+                for total_rows in [7680usize, 7168, 6656, 5632, 5120, 4608, 3584, 3072, 2560] {
+                    if total_rows < capacity && !mixed_totals.contains(&total_rows) {
+                        capture_large_mixed(total_rows, 64, 9);
                     }
                 }
             }
@@ -1922,9 +2121,12 @@ impl Team {
                 if draft_owners >= 9 {
                     for &total_rows in &mixed_totals {
                         for (target_dec, target_out) in [
+                            (192usize, 12usize),
+                            (192usize, 20usize),
                             (192usize, 24usize),
                             (192usize, 32usize),
                             (192usize, 64usize),
+                            (256usize, 32usize),
                             (256usize, 64usize),
                             (256usize, 96usize),
                             (256usize, 127usize),
@@ -2022,12 +2224,10 @@ impl Team {
                 // for both <=8 and >8 owners remove Direct fallbacks when two short final prefills pack together.
                 if capacity >= 2048 && keep * 3 <= capacity {
                     let mut two_final = vec![
+                        (capacity, 32usize),
                         (capacity, 64usize),
                         (capacity, 96usize),
                         (capacity, 127usize),
-                        (3072usize, 64usize),
-                        (3072usize, 96usize),
-                        (3072usize, 127usize),
                         (2048usize, 64usize),
                         (2048usize, 96usize),
                         (2048usize, 127usize),
@@ -2036,6 +2236,25 @@ impl Team {
                         (1024usize, 64usize),
                         (1024usize, 96usize),
                     ];
+                    if capacity < 6144 {
+                        two_final.extend([
+                            (3584usize, 64usize),
+                            (3584usize, 96usize),
+                            (3584usize, 127usize),
+                            (3072usize, 64usize),
+                            (3072usize, 96usize),
+                            (3072usize, 127usize),
+                            (2560usize, 64usize),
+                            (2560usize, 96usize),
+                            (2560usize, 127usize),
+                        ]);
+                    } else {
+                        two_final.extend([
+                            (4096usize, 64usize),
+                            (4096usize, 96usize),
+                            (4096usize, 127usize),
+                        ]);
+                    }
                     two_final.retain(|&(r, _)| r <= capacity);
                     two_final.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
                     two_final.dedup();
@@ -2185,8 +2404,9 @@ impl Team {
         let first_input = readout.first_input.clone();
         let rollback = self.pending_finish_verification.borrow_mut().take();
         let evictions = std::mem::take(&mut *self.pending_evictions.borrow_mut());
+        let releases = std::mem::take(&mut *self.pending_releases.borrow_mut());
         self.peers.send(Command::FastForward(
-            layout, tokens, readout, rollback, evictions,
+            layout, tokens, readout, rollback, evictions, releases,
         ))?;
         maintenance();
         let results = self.peers.collect()?;
@@ -2227,8 +2447,9 @@ impl Team {
         let first_input = readout.first_input.clone();
         let rollback = self.pending_finish_verification.borrow_mut().take();
         let evictions = std::mem::take(&mut *self.pending_evictions.borrow_mut());
+        let releases = std::mem::take(&mut *self.pending_releases.borrow_mut());
         self.peers.send(Command::FastVerifyForward(
-            layout, journal, tokens, readout, rollback, evictions,
+            layout, journal, tokens, readout, rollback, evictions, releases,
         ))?;
         let results = self.peers.collect()?;
         self.sync_resident_graphs();
@@ -2253,8 +2474,9 @@ impl Team {
         )
     }
     pub fn begin_forward(&self, layout: &Layout) -> Result<PreparedForward> {
-        self.flush_pending_evictions()?;
         self.flush_pending_verification()?;
+        self.flush_pending_evictions()?;
+        self.flush_pending_releases()?;
         self.cached_budget.set(None);
         let prepared = begin_forward(&self.peers, layout)?;
         self.sync_resident_graphs();
@@ -2270,8 +2492,9 @@ impl Team {
         layout: &Layout,
         journal: Vec<(usize, usize)>,
     ) -> Result<Instant> {
-        self.flush_pending_evictions()?;
         self.flush_pending_verification()?;
+        self.flush_pending_evictions()?;
+        self.flush_pending_releases()?;
         self.cached_budget.set(None);
         let started = Instant::now();
         self.peers.send(Command::GrowCachedAndBeginVerification(
@@ -2325,12 +2548,26 @@ impl Team {
         complete: bool,
         max_incoming_bytes: usize,
     ) -> Result<Option<BTreeMap<u64, usize>>> {
-        let replies = self.exchange(Command::PlanAndSave {
-            owner,
-            snapshot,
-            complete,
-            max_incoming_bytes,
-        })?;
+        let rollback = self.pending_finish_verification.borrow_mut().take();
+        let evictions = std::mem::take(&mut *self.pending_evictions.borrow_mut());
+        let releases = std::mem::take(&mut *self.pending_releases.borrow_mut());
+        self.cached_budget.set(None);
+        if !releases.is_empty() {
+            self.cached_owner_req.borrow_mut().clear();
+        }
+        let replies = exchange(
+            &self.peers,
+            Command::PlanAndSave {
+                owner,
+                snapshot,
+                complete,
+                max_incoming_bytes,
+                rollback,
+                evictions,
+                releases,
+            },
+        )?;
+        self.sync_resident_graphs();
         let mut any_not_saved = false;
         let mut any_saved = false;
         let mut min_device = usize::MAX;
@@ -2490,33 +2727,91 @@ impl Team {
         }
         Ok(all_fit)
     }
-    pub fn owner_requirement(
+    pub fn cached_deficit(&self, needed: super::memory::Requirement) -> usize {
+        self.cached_budget
+            .get()
+            .map_or(64 << 20, |(min_dev, min_sess, _)| {
+                needed
+                    .device
+                    .saturating_sub(min_dev)
+                    .max(needed.session.saturating_sub(min_sess))
+            })
+    }
+    pub fn check_owner_budget(
         &self,
         tokens: usize,
         shared_tokens: usize,
         reserve: usize,
-    ) -> Result<super::memory::Requirement> {
+    ) -> Result<(super::memory::Requirement, bool)> {
         let key = (tokens, shared_tokens, reserve);
-        if let Some(&req) = self.cached_owner_req.borrow().get(&key) {
-            return Ok(req);
+        let no_pending =
+            self.pending_evictions.borrow().is_empty() && self.pending_releases.borrow().is_empty();
+        if no_pending
+            && let Some(&req) = self.cached_owner_req.borrow().get(&key)
+            && let Some((min_dev, min_sess, exhausted_idle)) = self.cached_budget.get()
+        {
+            if req.fits(min_dev, min_sess) {
+                return Ok((req, true));
+            }
+            if exhausted_idle {
+                return Ok((req, false));
+            }
         }
+        let evictions = std::mem::take(&mut *self.pending_evictions.borrow_mut());
+        let releases = std::mem::take(&mut *self.pending_releases.borrow_mut());
+        if !releases.is_empty() {
+            self.cached_owner_req.borrow_mut().clear();
+        }
+        let replies = exchange(
+            &self.peers,
+            Command::CheckOwnerBudget {
+                tokens,
+                shared_tokens,
+                reserve,
+                evictions,
+                releases,
+            },
+        )?;
+        self.sync_resident_graphs();
         let mut maximum = super::memory::Requirement {
             device: 0,
             session: 0,
         };
-        for reply in self.exchange(Command::OwnerRequirement(tokens, shared_tokens, reserve))? {
-            let Reply::Requirement(required) = reply else {
-                return Err("Invalid A2 owner requirement reply".into());
+        let mut all_fit = true;
+        let mut min_free = usize::MAX;
+        let mut max_free = 0usize;
+        let mut min_sess = usize::MAX;
+        for reply in replies {
+            let Reply::OwnerBudgetStatus {
+                requirement,
+                fits,
+                device_free,
+                session_free,
+            } = reply
+            else {
+                return Err("Invalid A2 owner budget reply".into());
             };
-            maximum.device = maximum.device.max(required.device);
-            maximum.session = maximum.session.max(required.session);
+            maximum.device = maximum.device.max(requirement.device);
+            maximum.session = maximum.session.max(requirement.session);
+            all_fit &= fits;
+            min_free = min_free.min(device_free);
+            max_free = max_free.max(device_free);
+            min_sess = min_sess.min(session_free);
         }
-        let mut cache = self.cached_owner_req.borrow_mut();
-        if cache.len() >= 256 {
-            cache.clear();
+        if min_free != usize::MAX {
+            self.rank_free_range.set((min_free, max_free));
+            self.cached_budget.set(Some((min_free, min_sess, !all_fit)));
+            if !all_fit {
+                self.cached_owner_req.borrow_mut().clear();
+            } else {
+                let mut cache = self.cached_owner_req.borrow_mut();
+                if cache.len() >= 256 {
+                    cache.clear();
+                }
+                cache.insert(key, maximum);
+            }
         }
-        cache.insert(key, maximum);
-        Ok(maximum)
+        Ok((maximum, all_fit))
     }
     pub fn reclaim_programs(&self) -> Result<bool> {
         self.resident_graphs.borrow_mut().clear();

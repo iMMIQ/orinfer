@@ -19,7 +19,7 @@ def attach(model, base):
     engram = json.loads((base / model["engram"]["file"]).read_text())
     if len(engram["barriers"]) != 2:
         raise ValueError("Device hashing requires the DSv4.1 image barrier pair")
-    if not model.get("sampling") or capacity > 4096 or owners > 128:
+    if not model.get("sampling") or capacity > 8192 or owners > 128:
         raise ValueError("Device continuation requires bounded packets and device sampling")
 
     def build(name, cap, params, ports):

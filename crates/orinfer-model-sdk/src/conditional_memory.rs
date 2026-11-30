@@ -24,9 +24,45 @@ pub struct HashLayout {
     pub heads: usize,
     pub layers: Vec<HashLayer>,
 }
+#[derive(Clone, Copy, Debug)]
+struct FastMod {
+    divisor: u64,
+    magic: u64,
+    shift: u32,
+}
+impl FastMod {
+    fn new(divisor: i64) -> Self {
+        debug_assert!(divisor >= 2);
+        let d = divisor as u64;
+        let l = 64 - (d - 1).leading_zeros();
+        let num = (1u128 << 64) * ((1u128 << l) - u128::from(d));
+        let magic = (num / u128::from(d)) as u64 + 1;
+        Self {
+            divisor: d,
+            magic,
+            shift: l - 1,
+        }
+    }
+    #[inline(always)]
+    fn rem_u64(self, x: u64) -> u64 {
+        let t = ((u128::from(self.magic) * u128::from(x)) >> 64) as u64;
+        let q = (((x - t) >> 1) + t) >> self.shift;
+        x - q * self.divisor
+    }
+    #[inline(always)]
+    fn rem_euclid_i64(self, value: i64) -> i64 {
+        if value >= 0 {
+            self.rem_u64(value as u64) as i64
+        } else {
+            let r = self.rem_u64(value.unsigned_abs());
+            if r == 0 { 0 } else { (self.divisor - r) as i64 }
+        }
+    }
+}
 pub struct Hasher {
     layout: HashLayout,
     offsets: Vec<Vec<i64>>,
+    mods: Vec<Vec<FastMod>>,
 }
 impl Hasher {
     pub fn new(layout: HashLayout) -> Result<Self> {
@@ -49,6 +85,7 @@ impl Hasher {
         }
         let mut layer_ids = std::collections::BTreeSet::new();
         let mut offsets = Vec::new();
+        let mut mods = Vec::new();
         for layer in &layout.layers {
             if !layer_ids.insert(layer.layer)
                 || layer.rows == 0
@@ -75,8 +112,13 @@ impl Hasher {
                 return Err("Conditional-memory bucket rows differ from table".into());
             }
             offsets.push(starts);
+            mods.push(layer.primes.iter().map(|&p| FastMod::new(p)).collect());
         }
-        Ok(Self { layout, offsets })
+        Ok(Self {
+            layout,
+            offsets,
+            mods,
+        })
     }
     pub fn layout(&self) -> &HashLayout {
         &self.layout
@@ -128,15 +170,22 @@ impl Hasher {
                 }
                 *item = i64::from(self.layout.token_map[raw as usize]);
             }
+            let row_base = row * width;
+            let heads = self.layout.heads;
+            let layer_stride = heads * 3;
             for (l, layer) in self.layout.layers.iter().enumerate() {
                 let mut rolling = window[0].wrapping_mul(layer.multipliers[0]);
+                let layer_mods = &self.mods[l];
+                let layer_offsets = &self.offsets[l];
+                let out_layer =
+                    &mut out[row_base + l * layer_stride..row_base + (l + 1) * layer_stride];
                 for (shift, &token) in window.iter().enumerate().skip(1) {
                     rolling ^= token.wrapping_mul(layer.multipliers[shift]);
-                    let first = (shift - 1) * self.layout.heads;
-                    for head in 0..self.layout.heads {
+                    let first = (shift - 1) * heads;
+                    for head in 0..heads {
                         let bucket = first + head;
-                        out[row * width + l * self.layout.heads * 3 + bucket] =
-                            rolling.rem_euclid(layer.primes[bucket]) + self.offsets[l][bucket];
+                        out_layer[bucket] =
+                            layer_mods[bucket].rem_euclid_i64(rolling) + layer_offsets[bucket];
                     }
                 }
             }
@@ -207,5 +256,61 @@ mod tests {
         assert!(h.hash_into(&[], &[99], &mut out, &mut mask).is_err());
         assert_eq!(out, [42]);
         assert_eq!(mask, [true]);
+    }
+    #[test]
+    fn fast_mod_matches_rem_euclid_across_edge_cases() {
+        let divisors = [
+            2i64,
+            3,
+            4,
+            5,
+            7,
+            8,
+            9,
+            15,
+            16,
+            17,
+            1_000_003,
+            1_299_709,
+            15_485_863,
+            (1i64 << 31) - 1,
+            1i64 << 32,
+            1i64 << 62,
+            (1i64 << 62) + 1,
+            i64::MAX,
+        ];
+        let edges = [
+            0i64,
+            1,
+            -1,
+            2,
+            -2,
+            i64::MIN,
+            i64::MIN + 1,
+            i64::MAX,
+            i64::MAX - 1,
+            1i64 << 62,
+            -(1i64 << 62),
+        ];
+        for &d in &divisors {
+            let fm = FastMod::new(d);
+            for &x in &edges {
+                assert_eq!(fm.rem_euclid_i64(x), x.rem_euclid(d), "d={d} x={x}");
+            }
+            for delta in -4..=4 {
+                if let Some(x) = d.checked_add(delta) {
+                    assert_eq!(fm.rem_euclid_i64(x), x.rem_euclid(d), "d={d} x={x}");
+                }
+                if let Some(x) = (-d).checked_add(delta) {
+                    assert_eq!(fm.rem_euclid_i64(x), x.rem_euclid(d), "d={d} x={x}");
+                }
+            }
+            let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ (d as u64);
+            for _ in 0..1024 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let x = state as i64;
+                assert_eq!(fm.rem_euclid_i64(x), x.rem_euclid(d), "d={d} x={x}");
+            }
+        }
     }
 }

@@ -93,7 +93,7 @@ impl Contract {
         owners: usize,
         outputs: usize,
     ) -> Result<usize> {
-        if !(1..=4096).contains(&self.capacity)
+        if !(1..=8192).contains(&self.capacity)
             || !(1..=128).contains(&owners)
             || !(1..=64 * 64 * 3).contains(&self.hash_width)
         {
@@ -333,7 +333,8 @@ impl Contract {
 pub(super) struct Prepared {
     pub(super) kernels: Vec<Kernel>,
     pub(super) ids: Buffer,
-    pub(super) device_coordinates: bool,
+    pub(super) device_source_coordinates: bool,
+    pub(super) device_decoder_coordinates: bool,
     pub(super) device_embedding: bool,
 }
 type Binding = (String, usize, Vec<(usize, usize)>);
@@ -545,10 +546,13 @@ impl Runtime {
         tokens: &[Vec<u32>],
         readout: &super::team::Readout,
     ) -> Result<Prepared> {
-        // Bounded decoder replay uses a different row domain for prefill. Its
-        // existing CPU coordinate path is retained; continuation rows agree in
-        // both domains and use the same device positions.
-        let device_coordinates = layout.role == PacketRole::Draft
+        // Source/encoder coordinates always match the full packet row domain and
+        // never impose a replay minimum, so frontier.coordinates can always build
+        // them on device. Bounded decoder replay uses a separate compact row
+        // domain for prefill/final rows, while pure continuation packets share
+        // the source row domain and build both on device.
+        let device_source_coordinates = true;
+        let device_decoder_coordinates = layout.role == PacketRole::Draft
             || layout
                 .decoder_roles
                 .iter()
@@ -642,11 +646,12 @@ impl Runtime {
             ],
             layout.rows.total,
         )?];
-        if device_coordinates {
-            for names in [&packet.coordinates]
-                .into_iter()
-                .chain(packet.decoder_coordinates.as_ref())
-            {
+        if device_source_coordinates {
+            let mut coord_targets = vec![&packet.coordinates];
+            if device_decoder_coordinates && let Some(dec) = packet.decoder_coordinates.as_ref() {
+                coord_targets.push(dec);
+            }
+            for names in coord_targets {
                 let prep = self
                     .contract
                     .preparations
@@ -692,7 +697,8 @@ impl Runtime {
         Ok(Prepared {
             kernels,
             ids: self.ids.clone(),
-            device_coordinates,
+            device_source_coordinates,
+            device_decoder_coordinates,
             device_embedding: layout.role != PacketRole::Draft
                 || layout.segments.iter().all(|s| {
                     self.ready.contains(&s.slot) && readout.continuations.contains(&s.slot)

@@ -406,3 +406,86 @@ fn host_rows_keep_quantized_payload_and_scales_byte_exact() {
     assert!(cached.statistics().unwrap().packet_hits >= 1);
     assert_eq!(cached.statistics().unwrap().unique_row_reads, 4);
 }
+
+#[test]
+fn resident_gather_split_coalesces_concurrent_requests_and_matches_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = dir.path().join("w.safetensors");
+    let s = dir.path().join("s.safetensors");
+    let weights: Vec<u8> = (0..128u8).collect();
+    let scales: Vec<u8> = (0..16u8).map(|v| v + 100).collect();
+    std::fs::write(
+        &w,
+        safetensors::tensor::serialize(
+            [(
+                "w",
+                safetensors::tensor::TensorView::new(safetensors::Dtype::I8, vec![4, 32], &weights)
+                    .unwrap(),
+            )],
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &s,
+        safetensors::tensor::serialize(
+            [(
+                "s",
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![4, 1], &scales)
+                    .unwrap(),
+            )],
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let rows = Int8Rows::open(&w, "w", &s, "s", Shard::for_rank(4, 1, 0).unwrap()).unwrap();
+    let budget = rows.required_resident_bytes().unwrap();
+    let resident = rows.into_resident(budget).unwrap();
+    let shared = Arc::new(SharedInt8Rows::with_cache(resident, 0).unwrap());
+
+    let ids = vec![3u64, 0, 2, 3, 1];
+    let expected_vals: Vec<u8> = ids
+        .iter()
+        .flat_map(|&r| {
+            weights[(r as usize) * 32..(r as usize + 1) * 32]
+                .iter()
+                .copied()
+        })
+        .collect();
+    let expected_scales: Vec<u8> = ids
+        .iter()
+        .flat_map(|&r| {
+            scales[(r as usize) * 4..(r as usize + 1) * 4]
+                .iter()
+                .copied()
+        })
+        .collect();
+
+    let batches: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let shared = Arc::clone(&shared);
+                let ids = ids.clone();
+                scope.spawn(move || shared.gather_split(&ids, ids.len() * 36).unwrap())
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for b in &batches {
+        assert_eq!(b.0.as_slice(), expected_vals.as_slice());
+        assert_eq!(b.1.as_slice(), expected_scales.as_slice());
+        assert!(Arc::ptr_eq(b, &batches[0]));
+    }
+    let stats = shared.statistics().unwrap();
+    assert_eq!(stats.gathers, 8);
+    assert_eq!(stats.packet_hits, 7);
+    assert_eq!(stats.unique_row_reads, ids.len() as u64);
+
+    // Distinct IDs bypass last_split cache and return accurate split planes.
+    let other = shared.gather_split(&[1, 2], 72).unwrap();
+    assert_eq!(other.0.as_slice(), &weights[32..96]);
+    assert_eq!(other.1.as_slice(), &scales[4..12]);
+}

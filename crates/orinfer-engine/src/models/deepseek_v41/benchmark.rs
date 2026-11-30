@@ -104,7 +104,7 @@ pub fn run(
                 || c.output_tokens.unwrap_or(output_tokens) < 2
                 || c.repeats.unwrap_or(repeats) == 0
                 || c.prefill_chunk_tokens
-                    .is_some_and(|n| !(1..=4096).contains(&n))
+                    .is_some_and(|n| !(1..=8192).contains(&n))
                 || c.tokens
                     .len()
                     .checked_add(c.output_tokens.unwrap_or(output_tokens).max(16))
@@ -150,7 +150,7 @@ pub fn run(
                         rank.rank,
                         Limits {
                             device_bytes: 58 << 30,
-                            pinned_bytes: 64 << 20,
+                            pinned_bytes: 128 << 20,
                             timeout_ms: 30000,
                         },
                     )?;

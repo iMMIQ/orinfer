@@ -261,20 +261,199 @@ def _scan_shift_add(values_pad, shifted, width, distance, n):
             T.pipe_barrier("V")
 
 
-def _vector_prefix(rows, experts, selected, chunk, pad_last, scan_rows):
-    """Exact bounded scan over the model's local experts and selected routes."""
+def _vector_prefix_tiled(rows, experts, selected, chunk, pad_last, scan_rows):
+    """Tiled bounded vector prefix scan for large capacities (4096 < scan_rows <= 8192)."""
     if (
-        not 1 <= scan_rows <= 4096
+        not 1 <= scan_rows <= 8192
         or not 1 <= experts <= 128
         or not 1 <= selected <= 8
         or chunk != 32
     ):
-        raise ValueError("Vector regroup scan requires E1–128/top1–8/chunk32 and at most 4096 rows")
+        raise ValueError(
+            "Tiled vector regroup scan requires E1–128/top1–8/chunk32 and <= 8192 rows"
+        )
+    max_chunks = (scan_rows + chunk - 1) // chunk
+    tile_experts = max(1, min(experts, 4096 // max_chunks))
+    width = ((tile_experts * max_chunks + 63) // 64) * 64
     chunks = T.ceildiv(rows, chunk)
-    width = max(
+    num_tiles = (experts + tile_experts - 1) // tile_experts
+
+    @T.prim_func
+    def main(
+        counts: T.Tensor((experts * chunks,), "int32"),
+        offsets: T.Tensor((experts * chunks,), "int32"),
+        groups: T.Tensor((experts,), "int64"),
+        errors: T.Tensor((rows + 1,), "int32"),
+    ):
+        with T.Kernel(1, is_npu=True) as (cid, vid):
+            with T.Scope("V"):
+                values_pad = T.alloc_ub((1, width + 64), "float32")
+                orig = T.alloc_ub((1, width), "float32")
+                shifted = T.alloc_ub((1, width), "float32")
+                base_lanes = T.alloc_ub((1, width), "float32")
+                lanes = T.alloc_ub((1, width), "float32")
+                work = T.alloc_ub((width,), "int32")
+                addresses = T.alloc_ub((width,), "uint32")
+                group_values = T.alloc_ub((experts,), "int64")
+                summary = T.alloc_ub((8,), "int32")
+                total = T.alloc_ub((8,), "int32")
+                prev = T.alloc_ub((8,), "int64")
+                maximum = T.alloc_ub((1, 1), "float32")
+                if vid == 0:
+                    T.tile.createvecindex(base_lanes, 0.0)
+                    T.pipe_barrier("V")
+                    total[0] = 0
+                    for tile in T.serial(num_tiles):
+                        e_start = tile * tile_experts
+                        e_cnt = T.min(tile_experts, experts - e_start)
+                        tile_n = e_cnt * chunks
+                        start_idx = e_start * chunks
+                        T.tile.fill(values_pad, 0.0)
+                        T.tile.fill(work, 0)
+                        T.pipe_barrier("V")
+                        T.set_flag("V", "MTE2", 0)
+                        T.wait_flag("V", "MTE2", 0)
+                        T.copy(counts[start_idx : start_idx + tile_n], work[:tile_n])
+                        T.set_flag("MTE2", "V", 0)
+                        T.wait_flag("MTE2", "V", 0)
+                        T.tile.cast(values_pad[0, 64 : 64 + width], work, "CAST_NONE", width)
+                        T.pipe_barrier("V")
+                        T.copy(values_pad[0, 64 : 64 + width], orig[0, :])
+                        T.pipe_barrier("V")
+                        _scan_gather_step(
+                            values_pad,
+                            shifted,
+                            base_lanes,
+                            lanes,
+                            work,
+                            addresses,
+                            width,
+                            1,
+                            tile_n,
+                        )
+                        _scan_gather_step(
+                            values_pad,
+                            shifted,
+                            base_lanes,
+                            lanes,
+                            work,
+                            addresses,
+                            width,
+                            2,
+                            tile_n,
+                        )
+                        _scan_gather_step(
+                            values_pad,
+                            shifted,
+                            base_lanes,
+                            lanes,
+                            work,
+                            addresses,
+                            width,
+                            4,
+                            tile_n,
+                        )
+                        _scan_shift_add(values_pad, shifted, width, 8, tile_n)
+                        _scan_shift_add(values_pad, shifted, width, 16, tile_n)
+                        _scan_shift_add(values_pad, shifted, width, 32, tile_n)
+                        _scan_shift_add(values_pad, shifted, width, 64, tile_n)
+                        _scan_shift_add(values_pad, shifted, width, 128, tile_n)
+                        _scan_shift_add(values_pad, shifted, width, 256, tile_n)
+                        _scan_shift_add(values_pad, shifted, width, 512, tile_n)
+                        _scan_shift_add(values_pad, shifted, width, 1024, tile_n)
+                        _scan_shift_add(values_pad, shifted, width, 2048, tile_n)
+                        T.set_flag("V", "S", 1)
+                        T.wait_flag("V", "S", 1)
+                        prev[0] = T.int64(0)
+                        for le in T.serial(e_cnt):
+                            cur = T.cast(values_pad[0, 64 + (le + 1) * chunks - 1], "int64")
+                            group_values[e_start + le] = cur - prev[0]
+                            prev[0] = cur
+                        tile_sum = T.cast(values_pad[0, 64 + tile_n - 1], "int32")
+                        base_f = T.cast(total[0], "float32")
+                        total[0] = total[0] + tile_sum
+                        T.set_flag("S", "V", 1)
+                        T.wait_flag("S", "V", 1)
+                        T.tile.sub(
+                            values_pad[0, 64 : 64 + width],
+                            values_pad[0, 64 : 64 + width],
+                            orig[0, :],
+                        )
+                        T.pipe_barrier("V")
+                        T.tile.add(
+                            values_pad[0, 64 : 64 + width],
+                            values_pad[0, 64 : 64 + width],
+                            base_f,
+                        )
+                        T.pipe_barrier("V")
+                        T.tile.cast(work, values_pad[0, 64 : 64 + width], "CAST_RINT", width)
+                        T.set_flag("V", "MTE3", 2)
+                        T.wait_flag("V", "MTE3", 2)
+                        T.copy(work[:tile_n], offsets[start_idx : start_idx + tile_n])
+                        T.set_flag("MTE3", "V", 2)
+                        T.wait_flag("MTE3", "V", 2)
+                    if pad_last:
+                        group_values[experts - 1] = (
+                            group_values[experts - 1] + rows * selected - total[0]
+                        )
+                    T.set_flag("S", "MTE3", 1)
+                    T.wait_flag("S", "MTE3", 1)
+                    T.copy(group_values, groups)
+                    T.copy(total[:1], errors[rows : rows + 1])
+                    T.pipe_barrier("ALL")
+                else:
+                    summary[0] = 0
+                    for seg in T.serial(T.ceildiv(rows, width)):
+                        seg_base = seg * width
+                        seg_len = T.min(width, rows - seg_base)
+                        T.tile.fill(work, 0)
+                        T.pipe_barrier("V")
+                        T.set_flag("V", "MTE2", 0)
+                        T.wait_flag("V", "MTE2", 0)
+                        T.copy(errors[seg_base : seg_base + seg_len], work[:seg_len])
+                        T.set_flag("MTE2", "S", 0)
+                        T.wait_flag("MTE2", "S", 0)
+                        if seg == 0:
+                            summary[0] = work[0]
+                            work[0] = 0
+                        T.set_flag("S", "V", 0)
+                        T.wait_flag("S", "V", 0)
+                        T.tile.cast(lanes, work, "CAST_NONE", width)
+                        T.pipe_barrier("V")
+                        T.tile.abs(lanes, lanes)
+                        T.pipe_barrier("V")
+                        T.reduce_max(lanes, maximum, dim=1)
+                        T.set_flag("V", "S", 1)
+                        T.wait_flag("V", "S", 1)
+                        if maximum[0, 0] != 0.0:
+                            summary[0] = 1
+                        T.set_flag("S", "V", 2)
+                        T.wait_flag("S", "V", 2)
+                    T.set_flag("S", "MTE3", 1)
+                    T.wait_flag("S", "MTE3", 1)
+                    T.copy(summary[:1], errors[:1])
+                    T.pipe_barrier("ALL")
+
+    return main.with_attr("orinfer.explicit_sync", True)
+
+
+def _vector_prefix(rows, experts, selected, chunk, pad_last, scan_rows):
+    """Exact bounded scan over the model's local experts and selected routes."""
+    max_width = max(
         ((experts * ((scan_rows + chunk - 1) // chunk) + 63) // 64) * 64,
         ((scan_rows + 63) // 64) * 64,
     )
+    if (
+        not 1 <= scan_rows <= 8192
+        or not 1 <= experts <= 128
+        or not 1 <= selected <= 8
+        or chunk != 32
+    ):
+        raise ValueError("Vector regroup scan requires E1–128/top1–8/chunk32 and at most 8192 rows")
+    if max_width > 6144:
+        return _vector_prefix_tiled(rows, experts, selected, chunk, pad_last, scan_rows)
+    chunks = T.ceildiv(rows, chunk)
+    width = max_width
 
     @T.prim_func
     def main(
@@ -405,12 +584,12 @@ def pack(rows, experts=48, selected=6, chunk=32):
                 original = T.alloc_ub((width,), "float32")
                 row_f = T.alloc_ub((width,), "float32")
                 row_i = T.alloc_ub((width,), "int32")
-                c_ub = T.alloc_ub((128,), "int32")
-                o_ub = T.alloc_ub((128,), "int32")
+                c_ub = T.alloc_ub((256,), "int32")
+                o_ub = T.alloc_ub((256,), "int32")
                 aiv = cid * 2 + vid
                 for step in T.serial(T.ceildiv(T.max(0, experts - aiv), 40)):
                     expert = aiv + step * 40
-                    if chunks <= 128:
+                    if chunks <= 256:
                         T.copy(counts[expert, :chunks], c_ub[:chunks])
                         T.copy(offsets[expert, :chunks], o_ub[:chunks])
                         T.set_flag("MTE2", "S", 5)

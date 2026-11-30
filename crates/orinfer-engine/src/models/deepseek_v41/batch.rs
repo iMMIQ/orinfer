@@ -2437,7 +2437,12 @@ impl Worker {
         } else {
             None
         };
-        let device_coordinates = device_input.as_ref().is_some_and(|d| d.device_coordinates);
+        let device_source_coordinates = device_input
+            .as_ref()
+            .is_some_and(|d| d.device_source_coordinates);
+        let device_decoder_coordinates = device_input
+            .as_ref()
+            .is_some_and(|d| d.device_decoder_coordinates);
         if !readout.draws.is_empty()
             && layout.role == super::PacketRole::Draft
             && execution.packet.sampling_controls.is_none()
@@ -2513,7 +2518,7 @@ impl Worker {
             .packet
             .coordinates
             .draft_block
-            .filter(|_| device_coordinates)
+            .filter(|_| device_source_coordinates)
         {
             let names = &execution.packet.coordinates;
             for (ratio, indices, lengths) in [
@@ -2546,7 +2551,7 @@ impl Worker {
                 .get(&segment.slot)
                 .ok_or("Unknown batch owner")?;
             let history = &owner.history;
-            if !device_coordinates {
+            if !device_source_coordinates {
                 inputs.extend(self.coordinate_inputs(
                     &execution.packet.coordinates,
                     history.len(),
@@ -2590,7 +2595,7 @@ impl Worker {
                             count,
                         )?;
                     }
-                    if !device_coordinates {
+                    if !device_decoder_coordinates {
                         inputs.extend(self.coordinate_inputs(
                             names,
                             history.len() + skipped,
@@ -3204,7 +3209,7 @@ pub(super) fn validate(model: &super::Model) -> Result<()> {
             !c.work.contains_key(name)
                 || r.min_rows == 0
                 || r.min_rows > r.max_rows
-                || r.max_rows > 4096
+                || r.max_rows > 8192
         }) {
             return Err("Invalid owner-local work selection".into());
         }

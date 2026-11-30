@@ -964,7 +964,7 @@ impl Runtime {
             .iter()
             .map(|&i| &requests[i].draft_feedback)
             .collect();
-        let depths = self
+        let mut depths = self
             .speculation_policy
             .reallocate_post_draft(PostDraftPlan {
                 planned_depths: &planned_depths,
@@ -974,12 +974,80 @@ impl Runtime {
                 block,
                 latency: options.policy == scheduler::Policy::Latency,
             });
+        let build_verification = |chosen: &[usize]| -> Result<_> {
+            let selected = indices
+                .iter()
+                .copied()
+                .zip(chosen.iter().copied())
+                .collect::<Vec<_>>();
+            let mut inputs = BTreeMap::new();
+            let mut draft_tokens = Vec::with_capacity(selected.len());
+            for &(i, count) in &selected {
+                let request = &requests[i];
+                let tokens: Vec<u32> = proposals_by_slot
+                    .get(&request.slot)
+                    .map(|list| list.iter().take(count).map(|v| v.token).collect())
+                    .unwrap_or_default();
+                if tokens.len() != count {
+                    return Err("Incomplete DSpark proposal pool".into());
+                }
+                let mut values = Vec::with_capacity(count + 1);
+                values.push(*request.history.last().ok_or("Missing DSpark anchor")?);
+                values.extend_from_slice(&tokens);
+                inputs.insert(i, values);
+                draft_tokens.push(tokens);
+            }
+            let journal = selected
+                .iter()
+                .filter(|(_, n)| *n > 0)
+                .map(|&(i, count)| (requests[i].slot, count + 1))
+                .collect::<Vec<_>>();
+            let verification = self
+                .packet_for_budget(
+                    requests,
+                    Some(&inputs),
+                    packet_budget,
+                    mixed,
+                    &baseline.order,
+                )?
+                .ok_or("Missing DSpark verification packet")?;
+            Ok((selected, draft_tokens, journal, verification))
+        };
+        let (mut selected, mut draft_tokens, mut journal, mut verification) =
+            build_verification(&depths)?;
+        if let Some(reference) = retained_work {
+            let batch_contract = self
+                .team
+                .model
+                .batch
+                .as_ref()
+                .ok_or("Missing A2 batch contract")?;
+            if !verification.layout.bound_work(
+                &reference,
+                batch_contract,
+                &self.team.work_launches,
+            )? {
+                // Post-draft reallocation preserves total row count but can shift
+                // per-owner work counts above the retained launch envelope. Fall
+                // back to the pre-validated planned_depths in that case.
+                if depths != planned_depths {
+                    depths = planned_depths.clone();
+                    (selected, draft_tokens, journal, verification) = build_verification(&depths)?;
+                }
+                if !verification.layout.bound_work(
+                    &reference,
+                    batch_contract,
+                    &self.team.work_launches,
+                )? {
+                    return Err("Verification packet changed its retained launch envelope".into());
+                }
+            }
+        }
         if depths != planned_depths {
             for (&i, &depth) in indices.iter().zip(&depths) {
                 decode_rows[i] = depth + 1;
             }
         }
-        let selected = indices.into_iter().zip(depths).collect::<Vec<_>>();
         let actual_max = selected.iter().map(|(_, count)| *count).max().unwrap_or(0);
         *self
             .statistics
@@ -987,50 +1055,6 @@ impl Runtime {
             .entry(actual_max)
             .or_default() += 1;
         let depths = selected.iter().copied().collect::<BTreeMap<_, _>>();
-        let mut inputs = BTreeMap::new();
-        let mut draft_tokens = Vec::with_capacity(selected.len());
-        for &(i, count) in &selected {
-            let request = &requests[i];
-            let tokens: Vec<u32> = proposals_by_slot
-                .get(&request.slot)
-                .map(|list| list.iter().take(count).map(|v| v.token).collect())
-                .unwrap_or_default();
-            if tokens.len() != count {
-                return Err("Incomplete DSpark proposal pool".into());
-            }
-            let mut values = Vec::with_capacity(count + 1);
-            values.push(*request.history.last().ok_or("Missing DSpark anchor")?);
-            values.extend_from_slice(&tokens);
-            inputs.insert(i, values);
-            draft_tokens.push(tokens);
-        }
-        let journal = selected
-            .iter()
-            .filter(|(_, n)| *n > 0)
-            .map(|&(i, count)| (requests[i].slot, count + 1))
-            .collect::<Vec<_>>();
-        let mut verification = self
-            .packet_for_budget(
-                requests,
-                Some(&inputs),
-                packet_budget,
-                mixed,
-                &baseline.order,
-            )?
-            .ok_or("Missing DSpark verification packet")?;
-        if let Some(reference) = retained_work
-            && !verification.layout.bound_work(
-                &reference,
-                self.team
-                    .model
-                    .batch
-                    .as_ref()
-                    .ok_or("Missing A2 batch contract")?,
-                &self.team.work_launches,
-            )?
-        {
-            return Err("Verification packet changed its retained launch envelope".into());
-        }
         self.bucket_selection(&mut verification, requests)?;
         let packet::Selection {
             layout,

@@ -117,7 +117,7 @@ pub(super) fn elements(
 pub(super) fn view_offset(view: &View, actual: usize) -> Result<usize> {
     match (&view.offset_expression, view.row_capacity) {
         (None, None) => Ok(view.offset),
-        (Some(expression), Some(capacity)) if (2..=4096).contains(&capacity) => {
+        (Some(expression), Some(capacity)) if (2..=8192).contains(&capacity) => {
             if actual == 0 || actual > capacity || expression.resolve(capacity)? != view.offset {
                 return Err("View expression differs from its capacity binding".into());
             }

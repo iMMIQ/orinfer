@@ -105,8 +105,9 @@ impl Runtime {
         &mut self,
         protected: Option<u64>,
         max_batch: usize,
+        target_bytes: usize,
     ) -> Result<bool> {
-        const TARGET_FREED_BYTES: usize = 64 << 20;
+        let target = target_bytes.max(64 << 20);
         let active = self.active_device_lineage();
         let before_bytes = self.cache.device.bytes;
         let mut victims = Vec::with_capacity(max_batch.max(1));
@@ -124,7 +125,7 @@ impl Runtime {
                 .remove(key)
                 .ok_or("Missing device prefix")?;
             victims.push(entry.snapshot.id);
-            if before_bytes.saturating_sub(self.cache.device.bytes) >= TARGET_FREED_BYTES {
+            if before_bytes.saturating_sub(self.cache.device.bytes) >= target {
                 break;
             }
         }

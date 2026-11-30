@@ -16,9 +16,12 @@ def projection(
     pipeline_stages=0,
     unit_scale=False,
     activation_stride=0,
+    mma_pipe=False,
 ):
     if integer and unit_scale:
         raise ValueError("Direct BF16 output requires a BF16 projection with unit scales")
+    if mma_pipe and (integer or not unit_scale):
+        raise ValueError("Pipelined Cube MMA requires a BF16 unit-scale projection")
     alignment = 32 if integer else 128
     stride = activation_stride or reduction
     if stride < reduction or stride % alignment:
@@ -27,13 +30,17 @@ def projection(
         raise ValueError("A2 projection requires positive rows and aligned N/K")
     if tile_n not in (32, 64, 96, 128, 192, 256):
         raise ValueError("A2 projection N tile must be 32, 64, 96, 128, 192 or 256")
-    if tile_m not in (16, 32, 64, 128, 256) or (tile_m == 256 and not integer):
+    if tile_m not in (16, 32, 64, 128, 256) or (tile_m == 256 and not integer and not mma_pipe):
         raise ValueError("A2 projection M tile must fit the INT8/BF16 L0A slot")
     block_m, block_n = tile_m, math.gcd(output, tile_n)
     vector_m = block_m // 2
-    if block_n * 128 * (1 if integer else 2) > 32768:
+    elem_bytes = 1 if integer else 2
+    kl0 = min(block_k, 32768 // (max(block_m, block_n) * elem_bytes)) if mma_pipe else 128
+    if mma_pipe and (kl0 < 32 or kl0 % 16 != 0 or block_k % kl0 != 0):
+        raise ValueError("Pipelined Cube MMA requires an aligned L0 K split dividing block_k")
+    if block_n * kl0 * elem_bytes > 32768:
         raise ValueError("A2 projection B tile exceeds the L0B ping-pong slot")
-    if block_m * 128 * (1 if integer else 2) > 32768 or block_m * block_n * 4 > 131072:
+    if block_m * kl0 * elem_bytes > 32768 or block_m * block_n * 4 > 131072:
         raise ValueError("A2 projection tile exceeds its L0A/L0C allocation")
     legal_k = 0 < block_k <= 512 and block_k % alignment == 0
     if not legal_k or reduction % block_k:
@@ -42,14 +49,132 @@ def projection(
         pipeline_stages and reduction // block_k < pipeline_stages
     ):
         raise ValueError("Projection pipeline requires enough K iterations for its stages")
-    if max(1, pipeline_stages) * block_k * (block_m + block_n) * (1 if integer else 2) > 524032:
+    l1_stages = 2 if mma_pipe else max(1, pipeline_stages)
+    if l1_stages * block_k * (block_m + block_n) * elem_bytes > 524032:
         raise ValueError("Projection pipeline exceeds the A2 L1 allocation")
     m_blocks = (rows + block_m - 1) // block_m
     n_blocks = output // block_n
     total_blocks = m_blocks * n_blocks
     input_dtype = "int8" if integer else "bfloat16"
     accum_dtype = "int32" if integer else "float32"
-    swizzle_m = unit_scale and pipeline_stages == 0
+    swizzle_m = unit_scale and (pipeline_stages == 0 or mma_pipe)
+
+    if mma_pipe:
+        from tilelang import tvm
+
+        k_steps = reduction // block_k
+
+        def _mma_bf16(a_buf, b_buf, c_buf, k_idx):
+            return tvm.tir.call_intrin(
+                "handle",
+                tvm.ir.Op.get("tl.ascend_mma"),
+                f"orinfer_mma_pipe<bfloat16_t, float, {block_m}, {block_n}, {block_k}, {kl0}, {k_steps}>",
+                a_buf.access_ptr("r"),
+                b_buf.access_ptr("r"),
+                c_buf.access_ptr("rw"),
+                k_idx,
+                0,
+            )
+
+        @T.prim_func
+        def main_mma_pipe(
+            activation: T.Tensor((rows, stride), input_dtype),
+            weight: T.Tensor((output, reduction), input_dtype),
+            token_scale: T.Tensor((rows,), "float32"),
+            channel_scale: T.Tensor((output,), "float32"),
+            out: T.Tensor((rows, output), "bfloat16"),
+            workspace: T.Tensor((m_blocks * block_m, output), accum_dtype),
+        ):
+            with T.Kernel(20, is_npu=True) as (cid, vid):
+                iters = T.ceildiv(T.max(0, total_blocks - cid), 20)
+                with T.Scope("C"):
+                    a0 = T.alloc_L1((block_m, block_k), input_dtype)
+                    w0 = T.alloc_L1((block_n, block_k), input_dtype)
+                    a1 = T.alloc_L1((block_m, block_k), input_dtype)
+                    w1 = T.alloc_L1((block_n, block_k), input_dtype)
+                    c = T.alloc_L0C((block_m, block_n), accum_dtype)
+                    for step in T.serial(iters):
+                        blk = cid + step * 20
+                        bm = blk % m_blocks
+                        bn = blk // m_blocks
+                        valid_rows = T.min(block_m, rows - bm * block_m)
+                        T.copy(
+                            activation[bm * block_m : bm * block_m + valid_rows, 0:block_k],
+                            a0,
+                        )
+                        T.copy(
+                            weight[bn * block_n : (bn + 1) * block_n, 0:block_k],
+                            w0,
+                        )
+                        T.set_flag("MTE2", "MTE1", 2)
+                        for k in T.serial(k_steps):
+                            if k + 1 < k_steps:
+                                if (k + 1) % 2 == 0:
+                                    T.wait_flag("MTE1", "MTE2", 2)
+                                    T.copy(
+                                        activation[
+                                            bm * block_m : bm * block_m + valid_rows,
+                                            (k + 1) * block_k : (k + 2) * block_k,
+                                        ],
+                                        a0,
+                                    )
+                                    T.copy(
+                                        weight[
+                                            bn * block_n : (bn + 1) * block_n,
+                                            (k + 1) * block_k : (k + 2) * block_k,
+                                        ],
+                                        w0,
+                                    )
+                                    T.set_flag("MTE2", "MTE1", 2)
+                                else:
+                                    if k >= 1:
+                                        T.wait_flag("MTE1", "MTE2", 3)
+                                    T.copy(
+                                        activation[
+                                            bm * block_m : bm * block_m + valid_rows,
+                                            (k + 1) * block_k : (k + 2) * block_k,
+                                        ],
+                                        a1,
+                                    )
+                                    T.copy(
+                                        weight[
+                                            bn * block_n : (bn + 1) * block_n,
+                                            (k + 1) * block_k : (k + 2) * block_k,
+                                        ],
+                                        w1,
+                                    )
+                                    T.set_flag("MTE2", "MTE1", 3)
+                            if k == 0:
+                                if step >= 1:
+                                    T.wait_flag("FIX", "M", 4)
+                            if k % 2 == 0:
+                                T.wait_flag("MTE2", "MTE1", 2)
+                                T.evaluate(_mma_bf16(a0, w0, c, k))
+                                if k + 2 < k_steps:
+                                    T.set_flag("MTE1", "MTE2", 2)
+                            else:
+                                T.wait_flag("MTE2", "MTE1", 3)
+                                T.evaluate(_mma_bf16(a1, w1, c, k))
+                                if k + 2 < k_steps:
+                                    T.set_flag("MTE1", "MTE2", 3)
+                        T.set_flag("MTE1", "MTE2", 6)
+                        T.wait_flag("MTE1", "MTE2", 6)
+                        T.set_flag("M", "FIX", 4)
+                        T.wait_flag("M", "FIX", 4)
+                        T.copy(
+                            c,
+                            out[
+                                bm * block_m : bm * block_m + valid_rows,
+                                bn * block_n : (bn + 1) * block_n,
+                            ],
+                        )
+                        if step + 1 < iters:
+                            T.set_flag("FIX", "M", 4)
+                    T.pipe_barrier("ALL")
+
+        return main_mma_pipe.with_attr("orinfer.explicit_sync", True).with_attr(
+            "orinfer.component_sources", ["kernels/ascend/include/cube_gemm.h"]
+        )
 
     @T.prim_func
     def main(

@@ -5,11 +5,20 @@ from pathlib import Path
 from orinfer_build.models.deepseek_v41.expand_prefill import (
     _apply_sp8_fusions,
     _ensure_buffer,
+    _scale_exact,
     _write_constant,
 )
 
 
 class ExpandPrefillTests(unittest.TestCase):
+    def test_scale_exact_supports_rational_6144_and_rejects_inexact(self):
+        self.assertEqual(_scale_exact(4096, 4096, 6144), 6144)
+        self.assertEqual(_scale_exact(512, 4096, 6144), 768)
+        self.assertEqual(_scale_exact(4096 * 10240, 4096, 6144), 6144 * 10240)
+        self.assertEqual(_scale_exact(4096, 4096, 8192), 8192)
+        with self.assertRaisesRegex(ValueError, "does not scale cleanly"):
+            _scale_exact(3, 4096, 6144)
+
     def test_ensure_buffer_is_idempotent_and_rejects_conflicts(self):
         rank = dict(rank=0, buffers=[])
         defs = {}

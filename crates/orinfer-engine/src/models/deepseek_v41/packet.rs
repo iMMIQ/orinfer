@@ -150,7 +150,7 @@ impl Worker {
             return Err("Packet exceeds model context capacity".into());
         }
         let mut inputs = vec![];
-        let put = |inputs: &mut Vec<(Buffer, Vec<u8>)>, name: &str, data: &[u8]| -> Result<()> {
+        let put = |inputs: &mut Vec<(Buffer, Vec<u8>)>, name: &str, data: Vec<u8>| -> Result<()> {
             if !data.len().is_multiple_of(rows) {
                 return Err("Coordinate row stride differs".into());
             }
@@ -159,7 +159,7 @@ impl Worker {
                 .ok_or("Coordinate offset overflow")?;
             inputs.push((
                 get(&self.buffers, name)?.slice(byte_offset, data.len())?,
-                data.to_vec(),
+                data,
             ));
             Ok(())
         };
@@ -185,7 +185,7 @@ impl Worker {
                         .ok_or("RoPE position outside table")?,
                 );
             }
-            put(&mut inputs, target, &data)?;
+            put(&mut inputs, target, data)?;
         }
         let slots = (base..base + rows).map(|p| p as i32).collect::<Vec<_>>();
         let c2_slots = (base..base + rows)
@@ -199,8 +199,8 @@ impl Worker {
                 }
             })
             .collect::<Vec<_>>();
-        put(&mut inputs, &names.slots, &ints(&slots))?;
-        put(&mut inputs, &names.c2_slots, &ints(&c2_slots))?;
+        put(&mut inputs, &names.slots, ints(&slots))?;
+        put(&mut inputs, &names.c2_slots, ints(&c2_slots))?;
         let mut swa = vec![-1; rows * 128];
         let draft_storage = names.draft_storage_rows()?;
         let mut metadata = vec![0; rows * 8];
@@ -230,7 +230,7 @@ impl Worker {
             ]);
             mix[row * 8] = 1.0;
         }
-        put(&mut inputs, &names.swa_indices, &ints(&swa))?;
+        put(&mut inputs, &names.swa_indices, ints(&swa))?;
         if let Some(source) = &names.source_swa_indices {
             // Only the consumer layers rebuild SWA from the bounded window.
             swa.fill(-1);
@@ -240,13 +240,13 @@ impl Worker {
                     swa[row * 128 + lane] = previous as i32;
                 }
             }
-            put(&mut inputs, source, &ints(&swa))?;
+            put(&mut inputs, source, ints(&swa))?;
         }
-        put(&mut inputs, &names.ring, &ints(&metadata))?;
+        put(&mut inputs, &names.ring, ints(&metadata))?;
         put(
             &mut inputs,
             &names.premix,
-            &mix.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(),
+            mix.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(),
         )?;
         for (ratio, indices, lengths) in [
             (1, &names.c1_indices, &names.c1_lengths),
@@ -265,8 +265,8 @@ impl Worker {
                         ids[row * capacity + lane] = lane as i32;
                     }
                 }
-                put(&mut inputs, indices, &ints(&ids))?;
-                put(&mut inputs, lengths, &ints(&vec![block as i32; rows]))?;
+                put(&mut inputs, indices, ints(&ids))?;
+                put(&mut inputs, lengths, ints(&vec![block as i32; rows]))?;
                 continue;
             }
             if names.device_indices {
@@ -274,7 +274,7 @@ impl Worker {
                     let lens = (0..rows)
                         .map(|row| ((base + row + 1) / ratio) as i32)
                         .collect::<Vec<_>>();
-                    put(&mut inputs, lengths, &ints(&lens))?;
+                    put(&mut inputs, lengths, ints(&lens))?;
                 }
                 continue;
             }
@@ -288,8 +288,8 @@ impl Worker {
                     ids[row * capacity + slot] = slot as i32;
                 }
             }
-            put(&mut inputs, indices, &ints(&ids))?;
-            put(&mut inputs, lengths, &ints(&lens))?;
+            put(&mut inputs, indices, ints(&ids))?;
+            put(&mut inputs, lengths, ints(&lens))?;
         }
         Ok(inputs)
     }
@@ -562,7 +562,9 @@ impl Worker {
                                 }
                             }
                             Step::Embed { .. } => {
-                                if device.as_ref().is_some_and(|d| d.device_coordinates)
+                                if device
+                                    .as_ref()
+                                    .is_some_and(|d| d.device_decoder_coordinates)
                                     && let Some(decoder) = &execution.packet.decoder_coordinates
                                 {
                                     // The existing causal-index prologue has

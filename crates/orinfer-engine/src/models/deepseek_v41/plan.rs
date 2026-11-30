@@ -118,7 +118,7 @@ pub(super) fn preflight(model: &Model, base: &Path) -> Result<()> {
         for variant in variants {
             if variant.min_rows <= previous
                 || variant.min_rows > variant.max_rows
-                || variant.max_rows > 4096
+                || variant.max_rows > 8192
                 || variant.multiple_of != 1
                 || variant.kernels.len() != 1
             {
@@ -232,7 +232,7 @@ pub(super) fn preflight(model: &Model, base: &Path) -> Result<()> {
         }
         for packet in &rank.packets {
             if packet.rows == 0
-                || packet.rows > 4096
+                || packet.rows > 8192
                 || packet.rows > model.capacity
                 || packet.dispatch_max() > packet.rows
             {

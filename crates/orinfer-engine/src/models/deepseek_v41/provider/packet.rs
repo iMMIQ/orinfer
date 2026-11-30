@@ -267,7 +267,15 @@ pub(super) fn select_rows(
                 continue;
             }
             let count = if prefill {
-                let next = 4096 - request.offset % 4096;
+                let first = capacity.max(4096);
+                let next = if request.shared_prefix_wanted {
+                    4096 - request.offset % 4096
+                } else if request.offset < first {
+                    first - request.offset
+                } else {
+                    let period = if first > 4096 { first * 4 } else { 16384 };
+                    period - request.offset % period
+                };
                 let left = request.input.len() - request.offset;
                 // A soft latency budget may expand for the first atomic
                 // final window. Other owners defer until the next packet.
@@ -307,23 +315,25 @@ pub(super) fn select_rows(
 
 // Stable scheduling capacities reuse Graph and DSpark calibration; actual
 // tails and owner segments still use the same arbitrary-row packet.
-fn windows(capacity: usize) -> impl Iterator<Item = usize> {
+pub(super) fn windows(capacity: usize) -> impl Iterator<Item = usize> {
     let mut vals: Vec<usize> = (7..usize::BITS)
         .map(|bits| 1usize << bits)
         .take_while(move |&rows| rows < capacity)
         .collect();
-    for extra in [2560usize, 3072, 3584] {
-        if extra < capacity {
+    for extra in [2560usize, 3072, 3584, 4096, 6144] {
+        if extra < capacity && !vals.contains(&extra) {
             vals.push(extra);
         }
     }
     vals.push(capacity);
+    vals.sort_unstable();
+    vals.dedup();
     vals.into_iter()
 }
 
 /// Price the same selected rows that will execute, including speculative
 /// verification prefixes. Native compute capacity and final windows stay intact.
-fn mixed_budget(
+pub(super) fn mixed_budget(
     requests: &[&mut Request],
     order: &[usize],
     decode_rows: Option<&[usize]>,
@@ -351,7 +361,7 @@ fn mixed_budget(
         }
         let (_, selected) = select_rows(requests, order, decode_rows, n, keep, capacity);
         if price(&selected) <= ceiling_s {
-            budget = n;
+            budget = budget.max(n);
         }
     }
     budget
@@ -388,8 +398,10 @@ const MIXED_DECODER_BUCKETS: &[usize] = &[12, 20, 24, 32, 64, 96, 127, 192, 256,
 
 /// Canonical pure-prefill Trunk row buckets to prevent odd prompt chunk sizes
 /// from missing prewarmed ACL Graphs and falling back to direct execution.
-const PURE_PREFILL_BUCKETS: &[usize] =
-    &[128, 256, 512, 768, 1024, 1536, 2048, 2560, 3072, 3584, 4096];
+const PURE_PREFILL_BUCKETS: &[usize] = &[
+    128, 256, 512, 768, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 4608, 5120, 5632, 6144, 6656,
+    7168, 7680, 8192,
+];
 
 pub(super) fn bucket_verify_rows(rows: usize) -> usize {
     VERIFY_BUCKETS
@@ -731,7 +743,11 @@ impl Runtime {
     /// while still capping heavy long-context packets.
     pub(super) fn mixed_prefill_ceiling_s(&self, options: &scheduler::Options) -> f64 {
         let base = options.prefill_budget_ms / 1000.;
-        if self.team.rows >= 4096 {
+        if self.team.rows >= 8192 {
+            base * 3.5
+        } else if self.team.rows >= 6144 {
+            base * 3.0
+        } else if self.team.rows >= 4096 {
             base * 1.20
         } else {
             base

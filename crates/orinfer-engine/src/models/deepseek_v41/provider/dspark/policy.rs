@@ -907,7 +907,11 @@ impl Policy {
         // Neighboring direct batches can overprice a smaller ordinary decode.
         // Sample its real execution mode before speculation can monopolize it;
         // owner/context changes still reuse the cohort, costs and loss ledger.
+        let calibrated_replay_neighbor =
+            !mixed && self.costs.has_calibrated_replay_neighbor(stage, full, work);
         if !mixed
+            && !calibrated_replay_neighbor
+            && !self.costs.profiled(stage, 0, full, work)
             && self
                 .curves
                 .get(&(batch, full, mixed))
@@ -915,7 +919,8 @@ impl Policy {
         {
             return Ok(ordinary.into());
         }
-        let calibrated_neighbor = self.costs.has_calibrated_neighbor(stage, full, work);
+        let calibrated_neighbor =
+            calibrated_replay_neighbor || self.costs.has_calibrated_neighbor(stage, full, work);
         let Some(normal) = self.costs.predict(stage, 0, full, work).or_else(|| {
             (mixed && calibrated_neighbor)
                 .then(|| self.costs.predict(stage, 0, !full, work))
@@ -930,6 +935,7 @@ impl Policy {
         // of burning extra non-speculative rounds on every chunk/context bucket.
         let baseline_ready = normal.samples >= adaptive::HOT_SAMPLES
             || (mixed && calibrated_neighbor)
+            || calibrated_replay_neighbor
             || (normal.observations >= 1
                 && (calibrated_neighbor || self.costs.profiled(stage, 0, full, work)));
         if limit <= batch || !baseline_ready {

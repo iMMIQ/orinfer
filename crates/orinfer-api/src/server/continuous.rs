@@ -466,6 +466,7 @@ pub(super) fn worker(
     let mut output_pipeline = pipeline::Statistics::default();
     let mut last_stats_publish = Instant::now();
     let mut last_published_active = 0usize;
+    let mut cold_defer_skip: Option<(usize, usize, usize, u64)> = None;
     loop {
         if shutdown.load(Ordering::Relaxed) || !lifecycle.is_ready() {
             break;
@@ -555,7 +556,27 @@ pub(super) fn worker(
         } else {
             model.prefill_packet_capacity()
         };
-        while lifecycle.is_ready() && active.len() < options.max_active && !waiting.is_empty() {
+        let active_prefilling = active.iter().filter(|a| a.request.is_prefilling()).count();
+        let oldest_wait_bucket = waiting
+            .iter()
+            .map(|job| (job.queued.elapsed().as_millis() / 500) as u64)
+            .max()
+            .unwrap_or(0);
+        let skip_key = (
+            waiting.len(),
+            active.len(),
+            active_prefilling,
+            oldest_wait_bucket,
+        );
+        let skip_admission = memory_guard.is_none() && cold_defer_skip == Some(skip_key);
+        if !skip_admission {
+            cold_defer_skip = None;
+        }
+        while !skip_admission
+            && lifecycle.is_ready()
+            && active.len() < options.max_active
+            && !waiting.is_empty()
+        {
             let pending_prefill: usize = active
                 .iter()
                 .filter(|a| a.request.is_prefilling())
@@ -893,6 +914,16 @@ pub(super) fn worker(
             {
                 break;
             }
+        }
+        if !skip_admission
+            && admitted_count == 0
+            && cold_deferrals > 0
+            && prefix_waits == 0
+            && deadline_yields == 0
+            && memory_guard.is_none()
+            && !waiting.is_empty()
+        {
+            cold_defer_skip = Some(skip_key);
         }
         if admitted_count > 0 {
             let seconds = admission.elapsed().as_secs_f64();

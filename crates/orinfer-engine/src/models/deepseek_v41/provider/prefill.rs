@@ -165,12 +165,17 @@ impl Estimator<'_> {
         };
         // Head/checkpoint/tail spans preserve the actual greedy partition,
         // including an unaligned restored endpoint, with constant work.
-        let head = producer.min((4096 - offset % 4096) % 4096);
-        let blocks = (producer - head) / 4096;
-        let tail = (producer - head) % 4096;
+        let stride = self.capacity.max(4096);
+        let head = producer.min((stride - offset % stride) % stride);
+        let blocks = (producer - head) / stride;
+        let tail = (producer - head) % stride;
         span(offset, head)
-            + blocks as f64 * span(offset + head + blocks.saturating_sub(1) * 2048, 4096)
-            + span(offset + head + blocks * 4096, tail)
+            + blocks as f64
+                * span(
+                    offset + head + blocks.saturating_sub(1) * (stride / 2),
+                    stride,
+                )
+            + span(offset + head + blocks * stride, tail)
             + price(last, end - last, true)
     }
 }
