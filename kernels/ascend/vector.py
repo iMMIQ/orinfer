@@ -422,26 +422,39 @@ def mhc_split_sinkhorn(rows, iterations=20, eps=1e-6, vector_rows=True, tile_row
     return main
 
 
-def mhc_normalized_sinkhorn(rows, width=5120, iterations=20, eps=1e-6, tile_rows=32, splits=8):
+def mhc_normalized_sinkhorn(
+    rows, width=5120, iterations=20, eps=1e-6, tile_rows=32, splits=8, fast_sync=False
+):
     """Normalize and emit mHC gates in one pass with identical FP32 boundaries."""
     return _mhc_split_sinkhorn_rows(
-        rows, iterations, eps, tile_rows, normalization_width=width, splits=splits
+        rows,
+        iterations,
+        eps,
+        tile_rows,
+        normalization_width=width,
+        splits=splits,
+        fast_sync=fast_sync,
     )
 
 
-def _mhc_split_sinkhorn_rows(rows, iterations, eps, tile_rows, normalization_width=None, splits=8):
+def _mhc_split_sinkhorn_rows(
+    rows, iterations, eps, tile_rows, normalization_width=None, splits=8, fast_sync=False
+):
     """Batch independent 4x4 matrices with the original row/column reductions."""
     if tile_rows not in (2, 4, 8, 16, 32):
-        raise ValueError("mHC Sinkhorn row tile must be 1, 2, 4, 8, 16 or 32")
+        raise ValueError("mHC Sinkhorn row tile must be 2, 4, 8, 16 or 32")
     normalized_input = normalization_width is not None
-    if normalized_input and tile_rows == 8 and splits == 10:
+    if normalized_input and (
+        (tile_rows == 8 and splits == 10) or (fast_sync and tile_rows in (2, 4, 8))
+    ):
         from kernels.ascend.kv_int8 import _contiguous_view
         from kernels.ascend.vector_math import rsqrt_fp32
 
-        sub_tile = 8
+        sub_tile = tile_rows
         count = sub_tile * 32
         norm_eps = 1e-20
         input_rows = rows * splits
+        use_broadcast_div = fast_sync
 
         @T.prim_func
         def main_fast(
@@ -478,6 +491,7 @@ def _mhc_split_sinkhorn_rows(rows, iterations, eps, tile_rows, normalization_wid
                     r = T.alloc_ub((4 * sub_tile,), "float32")
                     c = T.alloc_ub((1, sub_tile * 8), "float32")
                     row_divisor = T.alloc_ub((4 * sub_tile, 8), "float32")
+                    column_divisor = _contiguous_view(row_divisor, (4, sub_tile * 8))
                     packed = T.alloc_ub((sub_tile, 16), "float32")
                     lanes = T.alloc_ub((count,), "float32")
                     row_f = T.alloc_ub((count,), "float32")
@@ -495,128 +509,128 @@ def _mhc_split_sinkhorn_rows(rows, iterations, eps, tile_rows, normalization_wid
                     row_offsets = T.alloc_ub((count,), "uint32")
                     mask = T.alloc_ub((count // 8,), "uint8")
 
-                    T.copy(scale, s)
-                    T.copy(base, b[0, :])
-                    T.tile.fill(scale_row, 0.0)
-                    T.set_flag("MTE2", "S", 0)
-                    T.wait_flag("MTE2", "S", 0)
-                    T.set_flag("V", "S", 0)
-                    T.wait_flag("V", "S", 0)
-                    for i in T.serial(4):
-                        scale_row[0, i] = s[0]
-                        scale_row[0, 4 + i] = s[1]
-                    for i in T.serial(16):
-                        scale_row[0, 8 + i] = s[2]
-                    T.set_flag("S", "V", 0)
-                    T.wait_flag("S", "V", 0)
-                    T.set_flag("MTE2", "V", 0)
-                    T.wait_flag("MTE2", "V", 0)
-                    T.tile.broadcast(scale_exp, scale_row)
-                    T.tile.broadcast(b_exp, b)
-
-                    T.tile.createvecindex(norm_lane, 0.0)
-                    T.pipe_barrier("V")
-                    T.tile.mul(norm_floor_f, norm_lane, 0.03125)
-                    T.pipe_barrier("V")
-                    T.tile.cast(norm_floor_i, norm_floor_f, "CAST_FLOOR", count)
-                    T.pipe_barrier("V")
-                    T.tile.cast(norm_floor_f, norm_floor_i, "CAST_NONE", count)
-                    T.pipe_barrier("V")
-                    T.tile.mul(norm_floor_f, norm_floor_f, 32.0)
-                    T.pipe_barrier("V")
-                    T.tile.sub(norm_lane, norm_lane, norm_floor_f)
-                    T.pipe_barrier("V")
-                    T.tile.add(norm_floor_f, norm_floor_f, 24.0)
-                    T.pipe_barrier("V")
-                    T.tile.mul(norm_floor_f, norm_floor_f, 4.0)
-                    T.pipe_barrier("V")
-                    T.tile.cast(norm_floor_i, norm_floor_f, "CAST_RINT", count)
-                    T.pipe_barrier("V")
-                    T.reinterpretcast(norm_offsets, norm_floor_i, "uint32_t")
-                    T.tile.compare(norm_mask, norm_lane, 24.0, "LT")
-
-                    T.tile.createvecindex(lanes, 0.0)
-                    T.pipe_barrier("V")
-                    T.tile.mul(row_f, lanes, 0.125)
-                    T.pipe_barrier("V")
-                    T.tile.cast(int_row, row_f, "CAST_FLOOR", count)
-                    T.pipe_barrier("V")
-                    T.tile.cast(row_f, int_row, "CAST_NONE", count)
-                    T.pipe_barrier("V")
-                    T.tile.mul(indices, row_f, 4.0)
-                    T.pipe_barrier("V")
-                    T.tile.cast(int_row, indices, "CAST_RINT", count)
-                    T.pipe_barrier("V")
-                    T.reinterpretcast(row_offsets, int_row, "uint32_t")
-                    T.tile.mul(indices, row_f, 24.0)
-                    T.pipe_barrier("V")
-                    T.tile.add(indices, indices, lanes)
-                    T.pipe_barrier("V")
-                    T.tile.mul(indices, indices, 4.0)
-                    T.pipe_barrier("V")
-                    T.tile.cast(int_p, indices, "CAST_RINT", count)
-                    T.pipe_barrier("V")
-                    T.reinterpretcast(offsets_p, int_p, "uint32_t")
-                    T.tile.add(indices, indices, 16.0)
-                    T.pipe_barrier("V")
-                    T.tile.cast(int_q, indices, "CAST_RINT", count)
-                    T.pipe_barrier("V")
-                    T.reinterpretcast(offsets_q, int_q, "uint32_t")
-                    T.tile.mul(indices, row_f, 8.0)
-                    T.pipe_barrier("V")
-                    T.tile.sub(indices, lanes, indices)
-                    T.pipe_barrier("V")
-                    T.tile.compare(mask, indices, 4.0, "LT")
-                    T.tile.mul(path_f, lanes, 1.0 / (sub_tile * 8))
-                    T.pipe_barrier("V")
-                    T.tile.cast(int_a, path_f, "CAST_FLOOR", count)
-                    T.pipe_barrier("V")
-                    T.tile.cast(path_f, int_a, "CAST_NONE", count)
-                    T.pipe_barrier("V")
-                    T.tile.mul(indices, row_f, 24.0)
-                    T.pipe_barrier("V")
-                    T.tile.add(indices, indices, lanes)
-                    T.pipe_barrier("V")
-                    T.tile.mul(path_f, path_f, float(4 - 32 * sub_tile))
-                    T.pipe_barrier("V")
-                    T.tile.add(indices, indices, path_f)
-                    T.pipe_barrier("V")
-                    T.tile.add(indices, indices, 8.0)
-                    T.pipe_barrier("V")
-                    T.tile.mul(indices, indices, 4.0)
-                    T.pipe_barrier("V")
-                    T.tile.cast(int_a, indices, "CAST_RINT", count)
-                    T.pipe_barrier("V")
-                    T.reinterpretcast(offsets_a, int_a, "uint32_t")
-                    T.tile.mul(indices, lanes, 0.25)
-                    T.pipe_barrier("V")
-                    T.tile.cast(int_out, indices, "CAST_FLOOR", count)
-                    T.pipe_barrier("V")
-                    T.tile.cast(indices, int_out, "CAST_NONE", count)
-                    T.pipe_barrier("V")
-                    T.tile.mul(indices, indices, float(sub_tile * 8 - 4))
-                    T.tile.mul(path_f, lanes, 0.0625)
-                    T.pipe_barrier("V")
-                    T.tile.cast(int_out, path_f, "CAST_FLOOR", count)
-                    T.pipe_barrier("V")
-                    T.tile.cast(path_f, int_out, "CAST_NONE", count)
-                    T.pipe_barrier("V")
-                    T.tile.mul(path_f, path_f, float(8 - sub_tile * 32))
-                    T.pipe_barrier("V")
-                    T.tile.add(indices, indices, path_f)
-                    T.pipe_barrier("V")
-                    T.tile.add(indices, indices, lanes)
-                    T.pipe_barrier("V")
-                    T.tile.mul(indices, indices, 4.0)
-                    T.pipe_barrier("V")
-                    T.tile.cast(int_out, indices, "CAST_RINT", count)
-                    T.pipe_barrier("V")
-                    T.reinterpretcast(offsets_out, int_out, "uint32_t")
-                    T.pipe_barrier("V")
-
                     aiv = cid * 2 + vid
                     chunks = T.ceildiv(rows, sub_tile)
                     if aiv < chunks:
+                        T.copy(scale, s)
+                        T.copy(base, b[0, :])
+                        T.tile.fill(scale_row, 0.0)
+                        T.set_flag("MTE2", "S", 0)
+                        T.wait_flag("MTE2", "S", 0)
+                        T.set_flag("V", "S", 0)
+                        T.wait_flag("V", "S", 0)
+                        for i in T.serial(4):
+                            scale_row[0, i] = s[0]
+                            scale_row[0, 4 + i] = s[1]
+                        for i in T.serial(16):
+                            scale_row[0, 8 + i] = s[2]
+                        T.set_flag("S", "V", 0)
+                        T.wait_flag("S", "V", 0)
+                        T.set_flag("MTE2", "V", 0)
+                        T.wait_flag("MTE2", "V", 0)
+                        T.tile.broadcast(scale_exp, scale_row)
+                        T.tile.broadcast(b_exp, b)
+
+                        T.tile.createvecindex(norm_lane, 0.0)
+                        T.pipe_barrier("V")
+                        T.tile.mul(norm_floor_f, norm_lane, 0.03125)
+                        T.pipe_barrier("V")
+                        T.tile.cast(norm_floor_i, norm_floor_f, "CAST_FLOOR", count)
+                        T.pipe_barrier("V")
+                        T.tile.cast(norm_floor_f, norm_floor_i, "CAST_NONE", count)
+                        T.pipe_barrier("V")
+                        T.tile.mul(norm_floor_f, norm_floor_f, 32.0)
+                        T.pipe_barrier("V")
+                        T.tile.sub(norm_lane, norm_lane, norm_floor_f)
+                        T.pipe_barrier("V")
+                        T.tile.add(norm_floor_f, norm_floor_f, 24.0)
+                        T.pipe_barrier("V")
+                        T.tile.mul(norm_floor_f, norm_floor_f, 4.0)
+                        T.pipe_barrier("V")
+                        T.tile.cast(norm_floor_i, norm_floor_f, "CAST_RINT", count)
+                        T.pipe_barrier("V")
+                        T.reinterpretcast(norm_offsets, norm_floor_i, "uint32_t")
+                        T.tile.compare(norm_mask, norm_lane, 24.0, "LT")
+
+                        T.tile.createvecindex(lanes, 0.0)
+                        T.pipe_barrier("V")
+                        T.tile.mul(row_f, lanes, 0.125)
+                        T.pipe_barrier("V")
+                        T.tile.cast(int_row, row_f, "CAST_FLOOR", count)
+                        T.pipe_barrier("V")
+                        T.tile.cast(row_f, int_row, "CAST_NONE", count)
+                        T.pipe_barrier("V")
+                        T.tile.mul(indices, row_f, 4.0)
+                        T.pipe_barrier("V")
+                        T.tile.cast(int_row, indices, "CAST_RINT", count)
+                        T.pipe_barrier("V")
+                        T.reinterpretcast(row_offsets, int_row, "uint32_t")
+                        T.tile.mul(indices, row_f, 24.0)
+                        T.pipe_barrier("V")
+                        T.tile.add(indices, indices, lanes)
+                        T.pipe_barrier("V")
+                        T.tile.mul(indices, indices, 4.0)
+                        T.pipe_barrier("V")
+                        T.tile.cast(int_p, indices, "CAST_RINT", count)
+                        T.pipe_barrier("V")
+                        T.reinterpretcast(offsets_p, int_p, "uint32_t")
+                        T.tile.add(indices, indices, 16.0)
+                        T.pipe_barrier("V")
+                        T.tile.cast(int_q, indices, "CAST_RINT", count)
+                        T.pipe_barrier("V")
+                        T.reinterpretcast(offsets_q, int_q, "uint32_t")
+                        T.tile.mul(indices, row_f, 8.0)
+                        T.pipe_barrier("V")
+                        T.tile.sub(indices, lanes, indices)
+                        T.pipe_barrier("V")
+                        T.tile.compare(mask, indices, 4.0, "LT")
+                        T.tile.mul(path_f, lanes, 1.0 / (sub_tile * 8))
+                        T.pipe_barrier("V")
+                        T.tile.cast(int_a, path_f, "CAST_FLOOR", count)
+                        T.pipe_barrier("V")
+                        T.tile.cast(path_f, int_a, "CAST_NONE", count)
+                        T.pipe_barrier("V")
+                        T.tile.mul(indices, row_f, 24.0)
+                        T.pipe_barrier("V")
+                        T.tile.add(indices, indices, lanes)
+                        T.pipe_barrier("V")
+                        T.tile.mul(path_f, path_f, float(4 - 32 * sub_tile))
+                        T.pipe_barrier("V")
+                        T.tile.add(indices, indices, path_f)
+                        T.pipe_barrier("V")
+                        T.tile.add(indices, indices, 8.0)
+                        T.pipe_barrier("V")
+                        T.tile.mul(indices, indices, 4.0)
+                        T.pipe_barrier("V")
+                        T.tile.cast(int_a, indices, "CAST_RINT", count)
+                        T.pipe_barrier("V")
+                        T.reinterpretcast(offsets_a, int_a, "uint32_t")
+                        T.tile.mul(indices, lanes, 0.25)
+                        T.pipe_barrier("V")
+                        T.tile.cast(int_out, indices, "CAST_FLOOR", count)
+                        T.pipe_barrier("V")
+                        T.tile.cast(indices, int_out, "CAST_NONE", count)
+                        T.pipe_barrier("V")
+                        T.tile.mul(indices, indices, float(sub_tile * 8 - 4))
+                        T.tile.mul(path_f, lanes, 0.0625)
+                        T.pipe_barrier("V")
+                        T.tile.cast(int_out, path_f, "CAST_FLOOR", count)
+                        T.pipe_barrier("V")
+                        T.tile.cast(path_f, int_out, "CAST_NONE", count)
+                        T.pipe_barrier("V")
+                        T.tile.mul(path_f, path_f, float(8 - sub_tile * 32))
+                        T.pipe_barrier("V")
+                        T.tile.add(indices, indices, path_f)
+                        T.pipe_barrier("V")
+                        T.tile.add(indices, indices, lanes)
+                        T.pipe_barrier("V")
+                        T.tile.mul(indices, indices, 4.0)
+                        T.pipe_barrier("V")
+                        T.tile.cast(int_out, indices, "CAST_RINT", count)
+                        T.pipe_barrier("V")
+                        T.reinterpretcast(offsets_out, int_out, "uint32_t")
+                        T.pipe_barrier("V")
+
                         for step in T.serial(T.ceildiv(chunks - aiv, 40)):
                             first = (aiv + step * 40) * sub_tile
                             valid = T.min(sub_tile, rows - first)
@@ -629,7 +643,7 @@ def _mhc_split_sinkhorn_rows(rows, iterations, eps, tile_rows, normalization_wid
                             )
                             T.set_flag("MTE2", "V", 1)
                             T.wait_flag("MTE2", "V", 1)
-                            for row in T.serial(sub_tile):
+                            for row in T.serial(valid):
                                 T.reduce_sum(
                                     norm_p[row * splits : (row + 1) * splits, :],
                                     m[row : row + 1, :],
@@ -688,8 +702,13 @@ def _mhc_split_sinkhorn_rows(rows, iterations, eps, tile_rows, normalization_wid
                             T.pipe_barrier("V")
                             T.tile.add(c[0, :], c[0, :], eps)
                             T.pipe_barrier("V")
-                            for path in T.unroll(4):
-                                T.tile.div(column_a[path, :], column_a[path, :], c[0, :])
+                            if use_broadcast_div:
+                                T.tile.broadcast(column_divisor, c)
+                                T.pipe_barrier("V")
+                                T.tile.div(a, a, row_divisor)
+                            else:
+                                for path in T.unroll(4):
+                                    T.tile.div(column_a[path, :], column_a[path, :], c[0, :])
                             T.pipe_barrier("V")
                             for _ in T.serial(iterations - 1):
                                 T.reduce_sum(a, r, dim=1, real_shape=[4 * sub_tile, 4])
@@ -708,8 +727,13 @@ def _mhc_split_sinkhorn_rows(rows, iterations, eps, tile_rows, normalization_wid
                                 T.pipe_barrier("V")
                                 T.tile.add(c[0, :], c[0, :], eps)
                                 T.pipe_barrier("V")
-                                for path in T.unroll(4):
-                                    T.tile.div(column_a[path, :], column_a[path, :], c[0, :])
+                                if use_broadcast_div:
+                                    T.tile.broadcast(column_divisor, c)
+                                    T.pipe_barrier("V")
+                                    T.tile.div(a, a, row_divisor)
+                                else:
+                                    for path in T.unroll(4):
+                                        T.tile.div(column_a[path, :], column_a[path, :], c[0, :])
                                 T.pipe_barrier("V")
                             T.tile.gather(packed, a, offsets_out[: sub_tile * 16], 0)
                             T.set_flag("V", "MTE3", 2)
@@ -1011,12 +1035,95 @@ def mhc_post(rows, width):
     return main
 
 
-def mhc_post_pre(rows, width, tile=256, reuse_residual=False):
+def mhc_post_pre(rows, width, tile=256, reuse_residual=False, fast_sync=False):
     """Keep the post BF16 boundary, then collapse using the next pre-mix."""
     if tile not in (256, 512, 1024, 1280, 2560) and not (reuse_residual and tile == 5120):
         raise ValueError("mHC post/pre tile must fit the A2 unified buffer")
     block = math.gcd(width, tile)
     blocks = width // block
+
+    if fast_sync and not reuse_residual and tile in (1280, 2560):
+
+        @T.prim_func
+        def main_fast(
+            layer: T.Tensor((rows, width), "bfloat16"),
+            residual: T.Tensor((rows, 4, width), "bfloat16"),
+            post: T.Tensor((rows, 8), "float32"),
+            combination: T.Tensor((rows, 16), "float32"),
+            out: T.Tensor((rows, 4, width), "bfloat16"),
+            mix: T.Tensor((rows, 8), "float32"),
+            collapsed: T.Tensor((rows, width), "bfloat16"),
+        ):
+            with T.Kernel(20, is_npu=True) as (cid, vid):
+                with T.Scope("V"):
+                    xb = T.alloc_ub((4, block), "bfloat16")
+                    lb = T.alloc_ub((block,), "bfloat16")
+                    out_bf = T.alloc_ub((4, block), "bfloat16")
+                    x = T.alloc_ub((4, block), "float32")
+                    l = T.alloc_ub((block,), "float32")
+                    p = T.alloc_ub((8,), "float32")
+                    c = T.alloc_ub((16,), "float32")
+                    weights = T.alloc_ub((8,), "float32")
+                    temporary = T.alloc_ub((block,), "float32")
+                    a = T.alloc_ub((block,), "float32")
+                    acc = T.alloc_ub((block,), "float32")
+                    y = T.alloc_ub((block,), "bfloat16")
+                    aiv = cid * 2 + vid
+                    items = rows * blocks
+                    if aiv < items:
+                        for step in T.serial(T.ceildiv(items - aiv, 40)):
+                            index = aiv + step * 40
+                            row, column = index // blocks, (index % blocks) * block
+                            T.copy(residual[row, :, column : column + block], xb)
+                            T.copy(layer[row, column : column + block], lb)
+                            T.copy(post[row, :], p)
+                            T.copy(mix[row, :], weights)
+                            T.copy(combination[row, :], c)
+                            T.set_flag("MTE2", "V", 0)
+                            T.set_flag("MTE2", "S", 0)
+                            T.wait_flag("MTE2", "V", 0)
+                            T.tile.cast(x, xb, "CAST_NONE", 4 * block)
+                            T.tile.cast(l, lb, "CAST_NONE", block)
+                            T.set_flag("V", "MTE2", 0)
+                            T.wait_flag("V", "MTE2", 0)
+                            T.wait_flag("MTE2", "S", 0)
+                            T.pipe_barrier("V")
+                            for path in T.unroll(4):
+                                T.tile.mul(a, x[0, :], c[path])
+                                T.pipe_barrier("V")
+                                for source in T.unroll(1, 4):
+                                    T.tile.mul(temporary, x[source, :], c[source * 4 + path])
+                                    T.pipe_barrier("V")
+                                    T.tile.add(a, a, temporary)
+                                    T.pipe_barrier("V")
+                                T.tile.mul(temporary, l, p[path])
+                                T.pipe_barrier("V")
+                                T.tile.add(a, temporary, a)
+                                T.pipe_barrier("V")
+                                T.tile.cast(out_bf[path, :], a, "CAST_RINT", block)
+                                T.set_flag("V", "MTE3", path)
+                                T.wait_flag("V", "MTE3", path)
+                                T.copy(out_bf[path, :], out[row, path, column : column + block])
+                                T.pipe_barrier("V")
+                                T.tile.cast(temporary, out_bf[path, :], "CAST_NONE", block)
+                                T.pipe_barrier("V")
+                                T.tile.mul(temporary, temporary, weights[path])
+                                T.pipe_barrier("V")
+                                if path == 0:
+                                    T.tile.add(acc, temporary, 0.0)
+                                else:
+                                    T.tile.add(acc, acc, temporary)
+                                T.pipe_barrier("V")
+                            T.tile.cast(y, acc, "CAST_RINT", block)
+                            T.set_flag("V", "MTE3", 4)
+                            T.wait_flag("V", "MTE3", 4)
+                            T.copy(y, collapsed[row, column : column + block])
+                            T.set_flag("MTE3", "V", 4)
+                            T.wait_flag("MTE3", "V", 4)
+                            T.set_flag("S", "MTE2", 0)
+                            T.wait_flag("S", "MTE2", 0)
+
+        return main_fast.with_attr("orinfer.explicit_sync", True)
 
     @T.prim_func
     def main(

@@ -196,6 +196,191 @@ def select(
 
 
 @orin_jit
+def select_streaming(
+    m: int,
+    capacity: int,
+    dynamic_rows=False,
+    tile: int = 512,
+    threads: int = 128,
+    parts: int = 2,
+    *,
+    query_major: bool = False,
+    dense_scores: bool = False,
+    direct_blocks: int = 0,
+):
+    """DeepSelect single-pass threshold-filtered QSA selection on SM87.
+
+    Replaces the 5-pass global-memory radix scan in ``select`` with a single
+    global-memory pass over ``Scores``: each CTA scans its partition in
+    ascending block-ID order, filters strictly by ``key > threshold`` into a
+    1024-entry shared-memory candidate pool, and compacts back to 512 via
+    in-SMEM radix selection whenever the pool exceeds 512 entries.
+
+    Order-preserving compaction maintains strictly ascending block IDs across
+    every compact step, guaranteeing exact lower-ID tie-breaking identical to
+    ``select`` while cutting global-memory traffic from 5x to 1x.
+    """
+    blocks = geometry(m, capacity)
+    if tile != 512 or threads not in (128, 256) or parts not in (2, 4, 8):
+        raise ValueError("Streaming QSA selection requires tile=512, threads in (128,256)")
+    if dense_scores and not query_major:
+        raise ValueError("Direct dense QSA selection requires query-major scores")
+    _direct_limit(direct_blocks, dense_scores)
+    partitioned_after = max(512, direct_blocks)
+    m = row_count(m, dynamic_rows)
+    score_shape = (m * blocks,) if query_major else (blocks, m)
+    pool_cap = 1024
+
+    @T.macro
+    def smem_compact(cand_val, cand_id, tmp_val, tmp_id, hist, control):
+        cumulative = T.alloc_fragment((256,), T.int32)
+        keep_flags = T.alloc_fragment((pool_cap,), T.int32)
+        keep_ranks = T.alloc_fragment((pool_cap,), T.int32)
+        eq_flags = T.alloc_fragment((pool_cap,), T.int32)
+        eq_ranks = T.alloc_fragment((pool_cap,), T.int32)
+        if T.get_thread_binding() == 0:
+            control[1] = 0
+            control[2] = 512
+        T.sync_threads()
+        for digit in T.unroll(4):
+            T.clear(hist)
+            T.sync_threads()
+            for i in T.Parallel(pool_cap):
+                bucket = T.alloc_var(T.int32, 256)
+                if i < control[0]:
+                    key = cand_val[i]
+                    if digit == 0 or key >> (32 - digit * 8) == control[1] >> (32 - digit * 8):
+                        bucket = (key >> (24 - digit * 8)) & 255
+                peers = T.call_pure_extern(
+                    "uint32", "__match_any_sync", T.uint32(4294967295), bucket
+                )
+                if (
+                    bucket < 256
+                    and T.get_thread_binding() % 32
+                    == T.call_pure_extern("int32", "__ffs", peers) - 1
+                ):
+                    T.atomic_add(hist[bucket], T.call_pure_extern("int32", "__popc", peers))
+            T.sync_threads()
+            for i in T.Parallel(256):
+                cumulative[i] = hist[255 - i]
+            T.cumsum(cumulative, dim=0)
+            for i in T.Parallel(256):
+                before = cumulative[i] - hist[255 - i]
+                if before < control[2] and cumulative[i] >= control[2]:
+                    control[1] = control[1] | ((255 - i) << (24 - digit * 8))
+                    control[6] = control[2] - before
+            T.sync_threads()
+            if T.get_thread_binding() == 0:
+                control[2] = control[6]
+            T.sync_threads()
+        # control[1] = exact 512th cutoff, control[2] = exact number of == ties to keep.
+        for i in T.Parallel(pool_cap):
+            eq_flags[i] = T.cast(i < control[0] and cand_val[i] == control[1], T.int32)
+            eq_ranks[i] = eq_flags[i]
+        T.cumsum(eq_ranks, dim=0)
+        for i in T.Parallel(pool_cap):
+            keep_flags[i] = T.cast(
+                i < control[0]
+                and (
+                    cand_val[i] > control[1]
+                    or (cand_val[i] == control[1] and eq_ranks[i] <= control[2])
+                ),
+                T.int32,
+            )
+            keep_ranks[i] = keep_flags[i]
+        T.cumsum(keep_ranks, dim=0)
+        for i in T.Parallel(pool_cap):
+            if keep_flags[i] != 0:
+                dst = keep_ranks[i] - 1
+                tmp_val[dst] = cand_val[i]
+                tmp_id[dst] = cand_id[i]
+        T.sync_threads()
+        for i in T.Parallel(512):
+            cand_val[i] = tmp_val[i]
+            cand_id[i] = tmp_id[i]
+        if T.get_thread_binding() == 0:
+            control[0] = 512
+            control[3] = control[1]
+        T.sync_threads()
+
+    @T.prim_func
+    def main(
+        Scores: T.Tensor(score_shape, T.float32),
+        Position: T.Tensor((1,), T.int32),
+        Selected: T.Tensor((m, parts * 1024), T.int32),
+    ):
+        with T.Kernel(m, parts, threads=threads) as (row, part):
+            cand_val = T.alloc_shared((pool_cap,), T.int32)
+            cand_id = T.alloc_shared((pool_cap,), T.int32)
+            tmp_val = T.alloc_shared((pool_cap,), T.int32)
+            tmp_id = T.alloc_shared((pool_cap,), T.int32)
+            hist = T.alloc_shared((256,), T.int32)
+            control = T.alloc_shared((7,), T.int32)
+            values = T.alloc_fragment((tile,), T.int32)
+            flags = T.alloc_fragment((tile,), T.int32)
+            ranks = T.alloc_fragment((tile,), T.int32)
+            live_blocks = (Position[0] + m) // 4
+            causal_full = (Position[0] + row + 1) // 4
+            start = part * T.ceildiv(causal_full, parts)
+            full = T.max(0, T.min(T.ceildiv(causal_full, parts), causal_full - start))
+            tiles = T.ceildiv(full, tile)
+            if not dense_scores or causal_full > partitioned_after:
+                if full <= 512:
+                    for i in T.Parallel(512):
+                        key = T.alloc_var(T.int32, -1)
+                        identifier = T.alloc_var(T.int32, -1)
+                        if i < full:
+                            if query_major:
+                                key = T.reinterpret(T.int32, Scores[row * live_blocks + start + i])
+                            else:
+                                key = T.reinterpret(T.int32, Scores[start + i, row])
+                            identifier = start + i
+                        Selected[row, part * 1024 + i] = key
+                        Selected[row, part * 1024 + 512 + i] = identifier
+                else:
+                    T.clear(control)
+                    if T.get_thread_binding() == 0:
+                        control[3] = -1
+                    T.sync_threads()
+                    for block in T.serial(tiles):
+                        for i in T.Parallel(tile):
+                            flags[i] = 0
+                            values[i] = -1
+                            if block * tile + i < full:
+                                if query_major:
+                                    key = T.reinterpret(
+                                        T.int32,
+                                        Scores[row * live_blocks + start + block * tile + i],
+                                    )
+                                else:
+                                    key = T.reinterpret(
+                                        T.int32, Scores[start + block * tile + i, row]
+                                    )
+                                values[i] = key
+                                flags[i] = T.cast(key > control[3], T.int32)
+                            ranks[i] = flags[i]
+                        T.cumsum(ranks, dim=0)
+                        for i in T.Parallel(tile):
+                            if flags[i] != 0:
+                                dst = control[0] + ranks[i] - 1
+                                cand_val[dst] = values[i]
+                                cand_id[dst] = start + block * tile + i
+                        T.sync_threads()
+                        for i in T.Parallel(tile):
+                            if i == tile - 1:
+                                control[0] += ranks[i]
+                        T.sync_threads()
+                        if control[0] > 512:
+                            smem_compact(cand_val, cand_id, tmp_val, tmp_id, hist, control)
+                    for i in T.Parallel(512):
+                        Selected[row, part * 1024 + i] = cand_val[i]
+                        Selected[row, part * 1024 + 512 + i] = cand_id[i]
+
+    symbol = "qsa_select_dense_streaming" if dense_scores else "qsa_select_streaming"
+    return main.with_attr("global_symbol", symbol)
+
+
+@orin_jit
 def merge(
     m: int,
     parts: int,

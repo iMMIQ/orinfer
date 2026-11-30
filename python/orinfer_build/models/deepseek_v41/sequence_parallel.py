@@ -298,7 +298,7 @@ def build(
                 continue
             manifest = descriptor(step)
             kind, buffers = manifest["op"], step["buffers"]
-            if kind == "engram.cast_fp32":
+            if kind in ("engram.cast_fp32", "engram.gate_bf16"):
                 body.append(gather(buffers[0], "bf16", 20480))
             is_local = (
                 kind.startswith("vector.mhc_")
@@ -332,7 +332,7 @@ def build(
                 if spec["access"] != "read" and source in mapping:
                     ready.add(source)
             body.append(step)
-            if kind == "engram.gate":
+            if kind in ("engram.gate", "engram.gate_bf16"):
                 mapping[buffers[-1]] = view(buffers[-1], 20480, "bf16")
                 ready.add(buffers[-1])
         if reductions != (80):

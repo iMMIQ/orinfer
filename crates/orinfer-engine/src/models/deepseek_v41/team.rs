@@ -50,13 +50,20 @@ pub(super) enum Command {
     Shared(Layout),
     CaptureShared(Layout, String),
     Forward(Layout, Vec<Vec<u32>>, Readout, Vec<String>),
-    FastForward(Layout, Vec<Vec<u32>>, Readout, Option<Vec<(usize, usize)>>),
+    FastForward(
+        Layout,
+        Vec<Vec<u32>>,
+        Readout,
+        Option<Vec<(usize, usize)>>,
+        Vec<u64>,
+    ),
     FastVerifyForward(
         Layout,
         Vec<(usize, usize)>,
         Vec<Vec<u32>>,
         Readout,
         Option<Vec<(usize, usize)>>,
+        Vec<u64>,
     ),
     BeginVerification(Vec<(usize, usize)>),
     FinishVerification(Vec<(usize, usize)>),
@@ -344,6 +351,7 @@ pub(super) struct Team {
     /// (or flushed before any state-mutating/saving command) to avoid a dedicated
     /// synchronous 8-rank IPC round-trip after every speculative round.
     pending_finish_verification: std::cell::RefCell<Option<Vec<(usize, usize)>>>,
+    pending_evictions: std::cell::RefCell<Vec<u64>>,
 }
 
 /// Execution mode and preparation are measured separately; direct is a valid steady path.
@@ -503,6 +511,7 @@ impl Team {
             verified_journal_rows: std::cell::RefCell::new(BTreeMap::new()),
             idle_journal_rows: std::cell::RefCell::new(Vec::new()),
             pending_finish_verification: std::cell::RefCell::new(None),
+            pending_evictions: std::cell::RefCell::new(Vec::new()),
         };
         // One shared CPU load owns no ACL handles. Join it with rank workers
         // on every startup/teardown path, including partial rank failures.
@@ -1037,7 +1046,15 @@ impl Team {
                                 .select_shared(&layout, &shared)
                                 .and_then(|()| worker.forward_batch(&layout, &tokens, &readout))
                                 .map(|values| Reply::Outputs(values, !shared.is_empty())),
-                            Command::FastForward(layout, tokens, readout, rollback) => {
+                            Command::FastForward(layout, tokens, readout, rollback, evictions) => {
+                                if !evictions.is_empty() {
+                                    let removed: BTreeSet<u64> = evictions.into_iter().collect();
+                                    for id in &removed {
+                                        snapshots.remove(id);
+                                        host_snapshots.remove(id);
+                                    }
+                                    lineage.retain(|_, id| !removed.contains(id));
+                                }
                                 let rb_res = if let Some(rb) = rollback {
                                     let mut copies = vec![];
                                     let r = rb
@@ -1081,7 +1098,16 @@ impl Team {
                                 tokens,
                                 readout,
                                 rollback,
+                                evictions,
                             ) => {
+                                if !evictions.is_empty() {
+                                    let removed: BTreeSet<u64> = evictions.into_iter().collect();
+                                    for id in &removed {
+                                        snapshots.remove(id);
+                                        host_snapshots.remove(id);
+                                    }
+                                    lineage.retain(|_, id| !removed.contains(id));
+                                }
                                 let rb_res = if let Some(rb) = rollback {
                                     let mut copies = vec![];
                                     let r = rb
@@ -1231,6 +1257,20 @@ impl Team {
             self.resident_graphs.borrow_mut().clear();
         }
     }
+    pub fn defer_evict_many(&self, ids: Vec<u64>) {
+        if !ids.is_empty() {
+            self.cached_budget.set(None);
+            self.pending_evictions.borrow_mut().extend(ids);
+        }
+    }
+    fn flush_pending_evictions(&self) -> Result<()> {
+        let ids = std::mem::take(&mut *self.pending_evictions.borrow_mut());
+        if !ids.is_empty() {
+            exchange(&self.peers, Command::EvictMany(ids))?;
+            self.sync_resident_graphs();
+        }
+        Ok(())
+    }
     fn flush_pending_verification(&self) -> Result<()> {
         if let Some(rollback) = self.pending_finish_verification.borrow_mut().take() {
             exchange(&self.peers, Command::FinishVerification(rollback))?;
@@ -1238,7 +1278,15 @@ impl Team {
         }
         Ok(())
     }
-    pub fn exchange(&self, command: Command) -> Result<Vec<Reply>> {
+    pub fn exchange(&self, mut command: Command) -> Result<Vec<Reply>> {
+        if let Command::EvictMany(ids) = &mut command {
+            let pending = std::mem::take(&mut *self.pending_evictions.borrow_mut());
+            if !pending.is_empty() {
+                ids.extend(pending);
+            }
+        } else if !matches!(command, Command::RoutingGroups(_)) {
+            self.flush_pending_evictions()?;
+        }
         if !matches!(
             command,
             Command::Budget(_) | Command::OwnerRequirement(_, _, _) | Command::RoutingGroups(_)
@@ -1315,6 +1363,12 @@ impl Team {
             return false;
         }
         let pooled = self.verified_journal_rows.borrow();
+        if journal
+            .iter()
+            .all(|&(slot, rows)| pooled.get(&slot).is_some_and(|&cap| cap >= rows))
+        {
+            return true;
+        }
         let mut idle = self.idle_journal_rows.borrow().clone();
         journal.iter().all(|&(slot, rows)| {
             if pooled.get(&slot).is_some_and(|&cap| cap >= rows) {
@@ -1350,6 +1404,7 @@ impl Team {
         Ok(())
     }
     pub fn exchange_heavy(&self, command: Command) -> Result<Vec<Reply>> {
+        self.flush_pending_evictions()?;
         self.flush_pending_verification()?;
         self.cached_budget.set(None);
         if matches!(
@@ -2129,8 +2184,10 @@ impl Team {
         let parameters = Arc::clone(&readout.parameters);
         let first_input = readout.first_input.clone();
         let rollback = self.pending_finish_verification.borrow_mut().take();
-        self.peers
-            .send(Command::FastForward(layout, tokens, readout, rollback))?;
+        let evictions = std::mem::take(&mut *self.pending_evictions.borrow_mut());
+        self.peers.send(Command::FastForward(
+            layout, tokens, readout, rollback, evictions,
+        ))?;
         maintenance();
         let results = self.peers.collect()?;
         self.sync_resident_graphs();
@@ -2169,8 +2226,9 @@ impl Team {
         let parameters = Arc::clone(&readout.parameters);
         let first_input = readout.first_input.clone();
         let rollback = self.pending_finish_verification.borrow_mut().take();
+        let evictions = std::mem::take(&mut *self.pending_evictions.borrow_mut());
         self.peers.send(Command::FastVerifyForward(
-            layout, journal, tokens, readout, rollback,
+            layout, journal, tokens, readout, rollback, evictions,
         ))?;
         let results = self.peers.collect()?;
         self.sync_resident_graphs();
@@ -2195,6 +2253,7 @@ impl Team {
         )
     }
     pub fn begin_forward(&self, layout: &Layout) -> Result<PreparedForward> {
+        self.flush_pending_evictions()?;
         self.flush_pending_verification()?;
         self.cached_budget.set(None);
         let prepared = begin_forward(&self.peers, layout)?;
@@ -2211,6 +2270,7 @@ impl Team {
         layout: &Layout,
         journal: Vec<(usize, usize)>,
     ) -> Result<Instant> {
+        self.flush_pending_evictions()?;
         self.flush_pending_verification()?;
         self.cached_budget.set(None);
         let started = Instant::now();

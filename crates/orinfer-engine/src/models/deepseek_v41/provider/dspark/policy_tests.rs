@@ -1090,3 +1090,82 @@ fn mixed_target_reuses_hot_calibration_across_full_flag_and_prefill_buckets() {
         .unwrap();
     assert_eq!(selected, vec![5; 2]);
 }
+
+#[test]
+fn post_draft_mtp_varlen_reallocates_slots_using_current_round_confidence() {
+    let mut p = Policy::default();
+    let mut f0 = Feedback::default();
+    let mut f1 = Feedback::default();
+    // Train same-round cohort calibration: high confidence -> accepted, low -> rejected.
+    for round in 0..8 {
+        let mut dummy = Feedback::default();
+        if round % 2 == 0 {
+            p.observe_feedback(0, &mut dummy, &[0.95; 5], (5, 5), 5);
+        } else {
+            p.observe_feedback(1, &mut dummy, &[0.05; 5], (5, 0), 5);
+        }
+    }
+    // Brand-new requests f0/f1 benefit immediately from cohort calibration on Round 1.
+    let reallocated = p.reallocate_post_draft(PostDraftPlan {
+        planned_depths: &[3, 3],
+        maxima: &[5, 5],
+        feedback: &[&f0, &f1],
+        confidences: &[vec![0.95; 5], vec![0.05; 5]],
+        block: 5,
+        latency: false,
+    });
+    assert_eq!(reallocated, vec![5, 1]);
+    // Reversing current-round confidence flips allocation immediately with zero lag.
+    let flipped = p.reallocate_post_draft(PostDraftPlan {
+        planned_depths: &[3, 3],
+        maxima: &[5, 5],
+        feedback: &[&f0, &f1],
+        confidences: &[vec![0.05; 5], vec![0.95; 5]],
+        block: 5,
+        latency: false,
+    });
+    assert_eq!(flipped, vec![1, 5]);
+    // Per-request observation still keeps private state clean.
+    p.observe_feedback(0, &mut f0, &[0.95; 5], (5, 5), 5);
+    p.observe_feedback(1, &mut f1, &[0.05; 5], (1, 0), 5);
+    assert!(p.current_rates(&f0, &[0.95; 5], 5, 5)[0] > p.current_rates(&f1, &[0.05; 5], 5, 5)[0]);
+}
+
+#[test]
+fn post_draft_mtp_varlen_preserves_total_rows_and_unconstrained_depths() {
+    let mut p = Policy::default();
+    for round in 0..10 {
+        let mut dummy = Feedback::default();
+        if round % 2 == 0 {
+            p.observe_feedback(0, &mut dummy, &[0.95; 5], (5, 5), 5);
+        } else {
+            p.observe_feedback(1, &mut dummy, &[0.05; 5], (5, 0), 5);
+        }
+    }
+    let states = (0..10).map(|_| Feedback::default()).collect::<Vec<_>>();
+    let fb: Vec<&Feedback> = states.iter().collect();
+    let confs: Vec<Vec<f64>> = (0..10)
+        .map(|i| if i < 4 { vec![0.95; 5] } else { vec![0.05; 5] })
+        .collect();
+    // Unconstrained batch (all owners already at max depth 5): never trims or churns ACL Graph buckets.
+    let unconstrained = p.reallocate_post_draft(PostDraftPlan {
+        planned_depths: &[5; 10],
+        maxima: &[5; 10],
+        feedback: &fb,
+        confidences: &confs,
+        block: 5,
+        latency: false,
+    });
+    assert_eq!(unconstrained, vec![5; 10]);
+    // Constrained batch (sum(planned) = 30 < sum(maxima) = 50): preserves exact sum=30 while giving depth 5 to high-confidence owners.
+    let constrained = p.reallocate_post_draft(PostDraftPlan {
+        planned_depths: &[3; 10],
+        maxima: &[5; 10],
+        feedback: &fb,
+        confidences: &confs,
+        block: 5,
+        latency: false,
+    });
+    assert_eq!(constrained.iter().sum::<usize>(), 30);
+    assert_eq!(&constrained[..4], &[5, 5, 5, 5]);
+}

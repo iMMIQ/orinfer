@@ -1,6 +1,7 @@
 //! DSpark shares target verification and commits only confirmed state.
 use super::*;
 mod policy;
+use policy::PostDraftPlan;
 pub(super) use policy::{Budget, Costs, Feedback, Identity, Policy, Work};
 
 struct DraftRequest<'a, 'r> {
@@ -22,13 +23,12 @@ struct VerifyReadoutRequest<'a, 'r> {
     layout: &'a Layout,
     inputs: &'a [Vec<u32>],
     rejection_steps: Option<&'a BTreeMap<usize, usize>>,
+    precomputed_uniforms: Option<&'a BTreeMap<usize, Vec<f32>>>,
 }
 
 struct DraftOutcome {
     proposals: Vec<super::super::team::Output>,
     timing: super::super::team::Timing,
-    inputs: BTreeMap<usize, Vec<u32>>,
-    draft_tokens: Vec<Vec<u32>>,
 }
 
 struct RoundMetrics<'a> {
@@ -204,30 +204,7 @@ impl Runtime {
                 maintenance,
             )?
         };
-        let mut target_inputs = BTreeMap::new();
-        let mut draft_tokens = vec![];
-        for &(i, count) in selected {
-            let request = &requests[i];
-            let tokens = proposals
-                .iter()
-                .filter(|v| v.owner == request.slot)
-                .take(count)
-                .map(|v| v.token)
-                .collect::<Vec<_>>();
-            if tokens.len() != count {
-                return Err("Incomplete DSpark proposal pool".into());
-            }
-            let mut values = vec![*request.history.last().ok_or("Missing DSpark anchor")?];
-            values.extend_from_slice(&tokens);
-            target_inputs.insert(i, values);
-            draft_tokens.push(tokens);
-        }
-        Ok(DraftOutcome {
-            proposals,
-            timing,
-            inputs: target_inputs,
-            draft_tokens,
-        })
+        Ok(DraftOutcome { proposals, timing })
     }
 
     fn build_verification_readout(
@@ -243,6 +220,7 @@ impl Runtime {
             layout,
             inputs,
             rejection_steps,
+            precomputed_uniforms,
         } = req;
         let proposal_map = selected
             .iter()
@@ -266,21 +244,27 @@ impl Runtime {
                     continue;
                 }
                 let request = &requests[i];
+                let cached = precomputed_uniforms.and_then(|m| m.get(&request.slot));
                 readout.rejection.insert(
                     request.slot,
                     tokens
                         .iter()
                         .enumerate()
                         .map(|(position, &token)| {
+                            let log_uniform = cached
+                                .and_then(|v| v.get(position).copied())
+                                .unwrap_or_else(|| {
+                                    crate::sampling::counter_uniform(
+                                        request.sampling.seed,
+                                        crate::mtp::ACCEPT_STREAM,
+                                        (rejection_steps[&request.slot] + position) as u64,
+                                    )
+                                    .ln() as f32
+                                });
                             crate::backend::ascend::sampling::RejectionProposal {
                                 row: request.slot * stride + position,
                                 token,
-                                log_uniform: crate::sampling::counter_uniform(
-                                    request.sampling.seed,
-                                    crate::mtp::ACCEPT_STREAM,
-                                    (rejection_steps[&request.slot] + position) as u64,
-                                )
-                                .ln() as f32,
+                                log_uniform,
                             }
                         })
                         .collect(),
@@ -834,18 +818,19 @@ impl Runtime {
             };
         self.statistics.mtp_budget_calls += 1;
         self.statistics.mtp_budget_s += budget_started.elapsed().as_secs_f64();
-        let selected = indices.into_iter().zip(depths).collect::<Vec<_>>();
-        let maximum = selected.iter().map(|(_, count)| *count).max().unwrap_or(0);
-        *self
-            .statistics
-            .mtp_depth_histogram
-            .entry(maximum)
-            .or_default() += 1;
+        let planned_depths = depths;
+        let selected_draft = indices
+            .iter()
+            .copied()
+            .zip(planned_depths.iter().copied())
+            .collect::<Vec<_>>();
+        let maximum = planned_depths.iter().copied().max().unwrap_or(0);
         if maximum == 0 {
+            *self.statistics.mtp_depth_histogram.entry(0).or_default() += 1;
             // Execute the packet whose ordinary price was requested. A second
             // selection can change its admissions and invalidate calibration.
             let speculative_baseline =
-                maxima.iter().any(|&maximum| maximum > 0) && row_budget > selected.len();
+                maxima.iter().any(|&maximum| maximum > 0) && row_budget > selected_draft.len();
             return self.advance_selection(
                 baseline,
                 requests,
@@ -854,10 +839,14 @@ impl Runtime {
                 maintenance,
             );
         }
+        let baseline_work = packet::work(&baseline.selected, requests, baseline.prefill_rows);
         self.speculation_policy.begin_round(
-            selected.iter().map(|&(i, _)| requests[i].slot).collect(),
+            selected_draft
+                .iter()
+                .map(|&(i, _)| requests[i].slot)
+                .collect(),
             full,
-            packet::work(&baseline.selected, requests, baseline.prefill_rows),
+            baseline_work,
             shared_work,
             maximum + 1,
         );
@@ -868,7 +857,6 @@ impl Runtime {
             .copied()
             .find(|&block| block >= maximum)
             .ok_or("Missing DSpark block capacity")?;
-        let depths = selected.iter().copied().collect::<BTreeMap<_, _>>();
         // Kick off Layer-1 Engram host-RAM prefetch for any un-cached prefill window
         // before launching the 5.5ms DSpark draft so RAM gathers overlap the draft pass.
         if mixed {
@@ -897,24 +885,125 @@ impl Runtime {
                 }
             }
         }
+        // Pre-compute rejection log-uniforms on CPU during the ~5.5ms Draft graph
+        // execution window alongside deferred output maintenance.
+        let mut precomputed_uniforms: Option<BTreeMap<usize, Vec<f32>>> = None;
+        let uniform_specs: Vec<(usize, u64, usize)> = rejection_steps
+            .as_ref()
+            .map(|steps| {
+                selected_draft
+                    .iter()
+                    .filter(|(_, d)| *d > 0)
+                    .map(|&(i, _)| {
+                        let r = &requests[i];
+                        (r.slot, r.sampling.seed, steps[&r.slot])
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let DraftOutcome {
             proposals,
             timing: draft_timing,
-            inputs,
-            draft_tokens,
         } = self.run_dspark_draft(
             DraftRequest {
                 requests,
                 baseline_selected: &baseline.selected,
-                selected: &selected,
+                selected: &selected_draft,
                 block,
                 owners,
                 rejection_steps: rejection_steps.as_ref(),
                 options,
             },
-            maintenance,
+            || {
+                if !uniform_specs.is_empty() {
+                    let mut map = BTreeMap::new();
+                    for &(slot, seed, step) in &uniform_specs {
+                        let vals = (0..block)
+                            .map(|pos| {
+                                crate::sampling::counter_uniform(
+                                    seed,
+                                    crate::mtp::ACCEPT_STREAM,
+                                    (step + pos) as u64,
+                                )
+                                .ln() as f32
+                            })
+                            .collect();
+                        map.insert(slot, vals);
+                    }
+                    precomputed_uniforms = Some(map);
+                }
+                maintenance();
+            },
         )?;
         draft_timing.record(&mut self.statistics.batch_execution);
+        // Index draft proposals by owner slot in a single O(N * block) pass.
+        let mut proposals_by_slot: BTreeMap<usize, Vec<&super::super::team::Output>> =
+            BTreeMap::new();
+        for p in &proposals {
+            proposals_by_slot.entry(p.owner).or_default().push(p);
+        }
+        // Post-draft current-round MTPVarlen: use THIS round's freshly computed
+        // confidence_head predictions to redistribute fixed verification slots
+        // across drafted owners when budget-constrained, strictly preserving
+        // the verification bucket row count (zero ACL Graph churn).
+        let current_confidences: Vec<Vec<f64>> = indices
+            .iter()
+            .zip(&planned_depths)
+            .map(|(&i, &d)| {
+                if d == 0 {
+                    vec![]
+                } else {
+                    proposals_by_slot
+                        .get(&requests[i].slot)
+                        .map(|list| list.iter().take(block).map(|p| p.value as f64).collect())
+                        .unwrap_or_default()
+                }
+            })
+            .collect();
+        let post_feedback: Vec<&Feedback> = indices
+            .iter()
+            .map(|&i| &requests[i].draft_feedback)
+            .collect();
+        let depths = self
+            .speculation_policy
+            .reallocate_post_draft(PostDraftPlan {
+                planned_depths: &planned_depths,
+                maxima: &maxima,
+                feedback: &post_feedback,
+                confidences: &current_confidences,
+                block,
+                latency: options.policy == scheduler::Policy::Latency,
+            });
+        if depths != planned_depths {
+            for (&i, &depth) in indices.iter().zip(&depths) {
+                decode_rows[i] = depth + 1;
+            }
+        }
+        let selected = indices.into_iter().zip(depths).collect::<Vec<_>>();
+        let actual_max = selected.iter().map(|(_, count)| *count).max().unwrap_or(0);
+        *self
+            .statistics
+            .mtp_depth_histogram
+            .entry(actual_max)
+            .or_default() += 1;
+        let depths = selected.iter().copied().collect::<BTreeMap<_, _>>();
+        let mut inputs = BTreeMap::new();
+        let mut draft_tokens = Vec::with_capacity(selected.len());
+        for &(i, count) in &selected {
+            let request = &requests[i];
+            let tokens: Vec<u32> = proposals_by_slot
+                .get(&request.slot)
+                .map(|list| list.iter().take(count).map(|v| v.token).collect())
+                .unwrap_or_default();
+            if tokens.len() != count {
+                return Err("Incomplete DSpark proposal pool".into());
+            }
+            let mut values = Vec::with_capacity(count + 1);
+            values.push(*request.history.last().ok_or("Missing DSpark anchor")?);
+            values.extend_from_slice(&tokens);
+            inputs.insert(i, values);
+            draft_tokens.push(tokens);
+        }
         let journal = selected
             .iter()
             .filter(|(_, n)| *n > 0)
@@ -992,6 +1081,7 @@ impl Runtime {
             layout: &layout,
             inputs: &inputs,
             rejection_steps: rejection_steps.as_ref(),
+            precomputed_uniforms: precomputed_uniforms.as_ref(),
         });
         let (verified, verify_timing, save_s) = if let Some(started) = slow_started {
             let (first_prepared, first_journal_ready) =
@@ -1039,12 +1129,19 @@ impl Runtime {
         let mut counts = vec![];
         let mut steps = vec![];
         let mut rollback = vec![];
-        for (&(i, count), draft) in selected.iter().zip(draft_tokens) {
+        let mut verified_by_slot: BTreeMap<usize, Vec<&super::super::team::Output>> =
+            BTreeMap::new();
+        for v in &verified {
+            verified_by_slot.entry(v.owner).or_default().push(v);
+        }
+        for ((&(i, count), draft), current_conf) in
+            selected.iter().zip(draft_tokens).zip(&current_confidences)
+        {
             let slot = requests[i].slot;
-            let target = verified
-                .iter()
-                .filter(|v| v.owner == slot)
-                .collect::<Vec<_>>();
+            let target = verified_by_slot
+                .get(&slot)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             if target.len() != count + 1 {
                 return Err("Incomplete DSpark verification rows".into());
             }
@@ -1056,11 +1153,11 @@ impl Runtime {
                         "owner":slot,"position":requests[i].history.len()-1,
                         "anchor":requests[i].history.last(),"draft":draft,
                         "target":target.iter().map(|v|v.token).collect::<Vec<_>>(),
-                        "confidence":proposals.iter().filter(|v|v.owner==slot).map(|v|v.value).collect::<Vec<_>>()
+                        "confidence":current_conf
                     })
                 );
             }
-            let Some(committed) = self.verify_request_tokens(requests[i], &draft, &target)? else {
+            let Some(committed) = self.verify_request_tokens(requests[i], &draft, target)? else {
                 rollback.push((slot, 0));
                 continue;
             };
@@ -1071,15 +1168,10 @@ impl Runtime {
                 rollback.push((slot, committed.len()));
             }
             if count > 0 {
-                let confidence = proposals
-                    .iter()
-                    .filter(|p| p.owner == slot)
-                    .map(|p| p.value as f64)
-                    .collect::<Vec<_>>();
                 self.speculation_policy.observe_feedback(
                     slot,
                     &mut request.draft_feedback,
-                    &confidence,
+                    current_conf,
                     (count, committed.len() - 1),
                     block,
                 );

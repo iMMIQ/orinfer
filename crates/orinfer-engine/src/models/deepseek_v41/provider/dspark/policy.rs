@@ -14,11 +14,57 @@ pub(in crate::models::deepseek_v41::provider) struct Feedback {
     blocks: BTreeMap<usize, History>,
 }
 #[derive(Default)]
+struct ConfidenceCalibration {
+    bias: [f64; crate::execution::MAX_MTP_DRAFTS],
+    errors: [ForecastError; crate::execution::MAX_MTP_DRAFTS],
+    samples: [usize; crate::execution::MAX_MTP_DRAFTS],
+    acceptance: adaptive::Acceptance,
+}
+impl ConfidenceCalibration {
+    fn observe_same_round(&mut self, confidence: &[f64], proposed: usize, accepted: usize) {
+        for (i, &prediction) in confidence
+            .iter()
+            .take(
+                proposed
+                    .min(accepted.saturating_add(1))
+                    .min(self.bias.len()),
+            )
+            .enumerate()
+        {
+            if (0. ..=1.).contains(&prediction) {
+                let label = f64::from(i < accepted);
+                let actual = self.acceptance.rate(i, 0.7);
+                let calibrated = (prediction + self.bias[i]).clamp(0., 1.);
+                self.errors[i].observe(calibrated, actual, label);
+                self.bias[i] = adaptive::ema(self.bias[i], label - prediction);
+                self.samples[i] = self.samples[i].saturating_add(1);
+            }
+        }
+        self.acceptance.observe(proposed, accepted);
+    }
+    fn calibrated(&self, position: usize, prediction: f64, actual: f64) -> Option<f64> {
+        if !(0. ..=1.).contains(&prediction) || position >= self.bias.len() {
+            return None;
+        }
+        let error = self.errors[position];
+        if self.samples[position] < 4 || !error.useful() {
+            return None;
+        }
+        let calibrated = (prediction + self.bias[position]).clamp(0., 1.);
+        if error.head <= error.history * 0.92 {
+            Some(calibrated)
+        } else {
+            Some((0.25 * actual + 0.75 * calibrated).clamp(0., 1.))
+        }
+    }
+}
+#[derive(Default)]
 struct History {
     previous: Vec<f64>,
     bias: [f64; crate::execution::MAX_MTP_DRAFTS],
     errors: [ForecastError; crate::execution::MAX_MTP_DRAFTS],
     acceptance: adaptive::Acceptance,
+    current: ConfidenceCalibration,
 }
 #[derive(Clone, Copy, Default)]
 struct ForecastError {
@@ -78,8 +124,29 @@ impl History {
                 self.bias[i] = adaptive::ema(self.bias[i], label - prediction);
             }
         }
+        self.current
+            .observe_same_round(confidence, proposed, accepted);
         self.previous = confidence.to_vec();
         self.acceptance.observe(proposed, accepted);
+    }
+    fn rates_for_current(
+        &self,
+        maximum: usize,
+        confidence: &[f64],
+        prior: &[f64],
+        cohort: Option<&ConfidenceCalibration>,
+    ) -> Vec<f64> {
+        adaptive::prefix_survival((0..maximum).map(|i| {
+            let fallback = prior.get(i).copied().unwrap_or(0.7);
+            let actual = self.acceptance.rate(i, fallback);
+            let calibrated = confidence.get(i).copied().and_then(|p| {
+                self.current
+                    .calibrated(i, p, actual)
+                    .or_else(|| cohort.and_then(|c| c.calibrated(i, p, actual)))
+            });
+            calibrated.unwrap_or(actual).clamp(0., 1.)
+        }))
+        .collect()
     }
     fn rates(&self, maximum: usize, prior: &[f64]) -> Vec<f64> {
         adaptive::prefix_survival((0..maximum).map(|i| {
@@ -147,6 +214,7 @@ impl From<Vec<usize>> for Allocation {
 
 pub(in crate::models::deepseek_v41::provider) struct Policy {
     curves: BTreeMap<(usize, bool, bool), Curve>,
+    confidence_calibration: BTreeMap<usize, ConfidenceCalibration>,
     trace: bool,
     costs: Model,
     ledger: adaptive::Budget,
@@ -166,6 +234,7 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             curves: BTreeMap::new(),
+            confidence_calibration: BTreeMap::new(),
             trace: crate::models::deepseek_v41::diag().dspark_policy_trace,
             costs: Model::default(),
             ledger: adaptive::Budget::default(),
@@ -387,9 +456,18 @@ fn reuse_steps(
         .fold(f64::INFINITY, f64::min)
         .max(1.)
 }
+pub(in crate::models::deepseek_v41::provider) struct PostDraftPlan<'a> {
+    pub planned_depths: &'a [usize],
+    pub maxima: &'a [usize],
+    pub feedback: &'a [&'a Feedback],
+    pub confidences: &'a [Vec<f64>],
+    pub block: usize,
+    pub latency: bool,
+}
+
 impl Policy {
     pub fn observe_feedback(
-        &self,
+        &mut self,
         owner: usize,
         feedback: &mut Feedback,
         confidence: &[f64],
@@ -397,20 +475,115 @@ impl Policy {
         block: usize,
     ) {
         feedback.observe(confidence, counts.0, counts.1, block);
+        self.confidence_calibration
+            .entry(block)
+            .or_default()
+            .observe_same_round(confidence, counts.0, counts.1);
         if self.trace {
             let errors = &feedback.blocks[&block].errors[..block];
             let compared = errors.iter().filter(|e| e.observed).count();
+            let cur = &feedback.blocks[&block].current.errors[..block];
+            let cur_compared = cur.iter().filter(|e| e.observed).count();
             crate::models::deepseek_v41::log_async(format!(
                 "DSPARK_FEEDBACK {}",
                 serde_json::json!({
                     "owner":owner,"block":block,"proposed":counts.0,"accepted":counts.1,
                     "trusted_positions":errors.iter().filter(|e| e.useful()).count(),
                     "compared_positions":compared,
+                    "current_trusted":cur.iter().filter(|e| e.useful()).count(),
+                    "current_brier":cur.iter().filter(|e| e.observed).map(|e| e.head).sum::<f64>() / cur_compared.max(1) as f64,
                     "forecast_brier":errors.iter().filter(|e| e.observed).map(|e| e.head).sum::<f64>() / compared.max(1) as f64,
                     "history_brier":errors.iter().filter(|e| e.observed).map(|e| e.history).sum::<f64>() / compared.max(1) as f64,
                 })
             ));
         }
+    }
+    pub fn current_rates(
+        &self,
+        feedback: &Feedback,
+        confidence: &[f64],
+        maximum: usize,
+        block: usize,
+    ) -> Vec<f64> {
+        let cohort = self.confidence_calibration.get(&block);
+        let fallback_history = History::default();
+        let history = feedback.blocks.get(&block).unwrap_or(&fallback_history);
+        let prior = (0..maximum)
+            .map(|i| cohort.map_or(0.7, |c| c.acceptance.rate(i, 0.7)))
+            .collect::<Vec<_>>();
+        history.rates_for_current(maximum, confidence, &prior, cohort)
+    }
+    /// Reallocate per-request verification depths after `run_dspark_draft`
+    /// returns this round's trained `confidence_head` probabilities (DSpark
+    /// current-round MTPVarlen). Strictly preserves the planned verification
+    /// row count (zero ACL Graph bucket churn or extra misses) and redistributes
+    /// draft slots across drafted owners when the batch is budget-constrained.
+    pub fn reallocate_post_draft(&self, plan: PostDraftPlan<'_>) -> Vec<usize> {
+        let batch = plan.planned_depths.len();
+        if batch == 0
+            || plan.maxima.len() != batch
+            || plan.feedback.len() != batch
+            || plan.confidences.len() != batch
+        {
+            return plan.planned_depths.to_vec();
+        }
+        let drafted: Vec<bool> = (0..batch)
+            .map(|p| {
+                plan.planned_depths[p] > 0 && plan.maxima[p] > 0 && !plan.confidences[p].is_empty()
+            })
+            .collect();
+        let caps: Vec<usize> = (0..batch)
+            .map(|p| {
+                if drafted[p] {
+                    plan.maxima[p]
+                        .min(plan.block)
+                        .min(plan.confidences[p].len())
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let extra: usize = plan.planned_depths.iter().sum();
+        let total_caps: usize = caps.iter().sum();
+        if extra == 0 || total_caps <= extra {
+            return plan.planned_depths.to_vec();
+        }
+        let rates: Vec<Vec<f64>> = (0..batch)
+            .map(|p| {
+                if caps[p] > 0 {
+                    self.current_rates(plan.feedback[p], &plan.confidences[p], caps[p], plan.block)
+                } else {
+                    vec![]
+                }
+            })
+            .collect();
+        let mut depths = vec![0usize; batch];
+        let mut yields = vec![1.0f64; batch];
+        for _ in 0..extra {
+            let best = (0..batch)
+                .filter(|&i| depths[i] < caps[i])
+                .max_by(|&a, &b| {
+                    let gain = |i: usize| {
+                        let p = rates[i][depths[i]];
+                        if plan.latency {
+                            p / (yields[i] * (yields[i] + p))
+                        } else {
+                            p
+                        }
+                    };
+                    gain(a)
+                        .total_cmp(&gain(b))
+                        .then_with(|| depths[b].cmp(&depths[a]))
+                        .then_with(|| b.cmp(&a))
+                });
+            let Some(owner) = best else {
+                break;
+            };
+            let p = rates[owner][depths[owner]];
+            yields[owner] += p;
+            depths[owner] += 1;
+        }
+        depths
     }
     pub fn prepare_feedback(
         &self,

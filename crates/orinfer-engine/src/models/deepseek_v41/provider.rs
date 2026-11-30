@@ -1169,7 +1169,7 @@ impl Runtime {
             }
         }
         if !obsolete_ids.is_empty() {
-            self.team.exchange(Command::EvictMany(obsolete_ids))?;
+            self.team.defer_evict_many(obsolete_ids);
         }
         let cache = if host {
             &mut self.cache.host

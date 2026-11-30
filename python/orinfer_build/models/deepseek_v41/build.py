@@ -32,7 +32,6 @@ from kernels.ascend import (
     dense,
     engram,
     floating,
-    hc_prefill,
     indexer,
     indexer_cube,
     memory,
@@ -254,7 +253,7 @@ class Builder:
             weight={"kind": "pad", "name": name, "elements": math.prod(shape)},
         )
 
-    def kernel(self, module, name, arguments, tensors):
+    def kernel(self, module, name, arguments, tensors, *, grid_limit=None):
         specs = [operand(slot, dtype, shape, access) for slot, _, dtype, shape, access in tensors]
         symbolic = {}
         if self.dynamic:
@@ -266,9 +265,11 @@ class Builder:
                 value = arguments.get("table_rows", 0)
                 if value == self.rows:
                     symbolic["table_rows"] = 1
-        key = json.dumps([module.__name__, name, arguments, specs, symbolic], sort_keys=True)
+        key = json.dumps(
+            [module.__name__, name, arguments, specs, symbolic, grid_limit], sort_keys=True
+        )
         if key not in self.kernels:
-            self.kernels[key] = {
+            entry = {
                 "module": module.__name__,
                 "name": name,
                 "arguments": arguments,
@@ -277,6 +278,9 @@ class Builder:
                 "row_capacity": self.rows if symbolic else None,
                 "placeholder": f"@kernel{len(self.kernels)}",
             }
+            if grid_limit is not None:
+                entry["grid_limit"] = grid_limit
+            self.kernels[key] = entry
         for _, buffer, dtype, shape, _ in tensors:
             assert (
                 buffer in self.by_name
@@ -564,7 +568,6 @@ class Builder:
         base = self.pad(prefix + "_base", (32,))
         scale = self.pad(prefix + "_scale", (8,))
         partials = self.temp("hc.partials", (rows, 8, 32), "f32")
-        mixes = self.temp("hc.mixes", (rows, 32), "f32")
         next_mix = self.temp("pre.b" if incoming.endswith("pre.a") else "pre.a", (rows, 8), "f32")
         post = self.temp("hc.post", (rows, 8), "f32")
         combination = self.temp("hc.combination", (rows, 16), "f32")
@@ -583,26 +586,18 @@ class Builder:
                 ],
             )
         self.kernel(
-            hc_prefill if self.dynamic and self.prefill.batched_hc else vector,
-            "reduce" if self.dynamic and self.prefill.batched_hc else "mhc_prenorm_reduce",
-            {"rows": rows, "width": 5120},
-            [
-                ("partials", partials, "f32", (rows, 8, 32), "read"),
-                ("out", mixes, "f32", (rows, 32), "write"),
-            ],
-        )
-        self.kernel(
             vector,
-            "mhc_split_sinkhorn",
-            {"rows": rows},
+            "mhc_normalized_sinkhorn",
+            {"rows": rows, "width": 5120, "tile_rows": 4 if rows >= 4 else 2, "splits": 8},
             [
-                ("mixes", mixes, "f32", (rows, 32), "read"),
+                ("mixes", partials, "f32", (rows * 8, 32), "read"),
                 ("scale", scale, "f32", (8,), "read"),
                 ("base", base, "f32", (32,), "read"),
                 ("pre", next_mix, "f32", (rows, 8), "write"),
                 ("post", post, "f32", (rows, 8), "write"),
                 ("combination", combination, "f32", (rows, 16), "write"),
             ],
+            grid_limit=20,
         )
         self.steps.append({"op": "switch"})
         x = self.temp("collapsed", (rows, 5120))
@@ -708,17 +703,6 @@ class Builder:
                 ("second", value, "bf16", (rows, 5120), "write"),
             ],
         )
-        original = self.temp("engram.original", (rows, 4, 5120), "f32")
-        self.kernel(
-            engram,
-            "cast_fp32",
-            dict(rows=rows, width=5120, tile=2048),
-            [
-                ("hidden", hidden, "bf16", (rows * 4 * 5120,), "read"),
-                ("out", original, "f32", (rows * 4 * 5120,), "write"),
-            ],
-            grid_limit=20,
-        )
         channel = self.buffer(
             "w." + prefix + ".channel",
             (4, 5120),
@@ -734,17 +718,17 @@ class Builder:
         )
         self.kernel(
             engram,
-            "gate",
+            "gate_bf16",
             {"rows": rows, "width": 5120},
             [
                 ("hidden", hidden, "bf16", (rows, 4, 5120), "read"),
-                ("original", original, "f32", (rows, 4, 5120), "read"),
                 ("key", key, "bf16", (rows, 4, 5120), "read"),
                 ("value", value, "bf16", (rows, 5120), "read"),
                 ("channel_weight", channel, "f32", (4, 5120), "read"),
                 ("token_mask", mask, "i8", (rows,), "read"),
                 ("out", out, "bf16", (rows, 4, 5120), "write"),
             ],
+            grid_limit=20,
         )
         return out
 
