@@ -339,3 +339,81 @@ def unpack_pair_bf16(rows, width=512, ranks=8):
                     T.pipe_barrier("ALL")
 
     return main
+
+
+def pack_router_pair(rows, routes=8, ranks=8):
+    """Pack local router indices (i32) and weights (f32) into one AllGather buffer."""
+    if routes < 8 or routes % 8 or ranks < 1:
+        raise ValueError("Router pair transport requires aligned route width")
+    count = T.ceildiv(rows, ranks)
+    width2 = routes * 2
+    tile = 16
+
+    @T.prim_func
+    def main(
+        indices: T.Tensor((count, routes), "int32"),
+        weights: T.Tensor((count, routes), "float32"),
+        out: T.Tensor((count, width2), "int32"),
+    ):
+        with T.Kernel(20, is_npu=True) as (cid, vid):
+            ib = T.alloc_ub((tile, routes), "int32")
+            wb = T.alloc_ub((tile, routes), "float32")
+            wi = T.alloc_ub((tile, routes), "int32")
+            packed = T.alloc_ub((tile, width2), "int32")
+            T.reinterpretcast(wi, wb, "int32_t")
+            aiv = cid * 2 + vid
+            chunks = T.ceildiv(count, tile)
+            if aiv < chunks:
+                for step in T.serial(T.ceildiv(chunks - aiv, 40)):
+                    ch = aiv + step * 40
+                    base = ch * tile
+                    valid = T.min(tile, count - base)
+                    T.copy(indices[base : base + valid, :], ib[:valid, :])
+                    T.copy(weights[base : base + valid, :], wb[:valid, :])
+                    T.pipe_barrier("ALL")
+                    T.copy(ib, packed[:, :routes])
+                    T.copy(wi, packed[:, routes:])
+                    T.pipe_barrier("ALL")
+                    T.copy(packed[:valid, :], out[base : base + valid, :])
+                    T.pipe_barrier("ALL")
+
+    return main
+
+
+def unpack_router_pair(rows, routes=8, ranks=8):
+    """Unpack gathered router indices (i32) and weights (f32) from one combined buffer."""
+    if routes < 8 or routes % 8 or ranks < 1:
+        raise ValueError("Router pair transport requires aligned route width")
+    count = T.ceildiv(rows, ranks)
+    width2 = routes * 2
+    tile = 32
+
+    @T.prim_func
+    def main(
+        source: T.Tensor((ranks * count, width2), "int32"),
+        indices: T.Tensor((rows, routes), "int32"),
+        weights: T.Tensor((rows, routes), "float32"),
+    ):
+        with T.Kernel(20, is_npu=True) as (cid, vid):
+            packed = T.alloc_ub((tile, width2), "int32")
+            ib = T.alloc_ub((tile, routes), "int32")
+            wi = T.alloc_ub((tile, routes), "int32")
+            wb = T.alloc_ub((tile, routes), "float32")
+            T.reinterpretcast(wb, wi, "float")
+            aiv = cid * 2 + vid
+            chunks = T.ceildiv(rows, tile)
+            if aiv < chunks:
+                for step in T.serial(T.ceildiv(chunks - aiv, 40)):
+                    ch = aiv + step * 40
+                    base = ch * tile
+                    valid = T.min(tile, rows - base)
+                    T.copy(source[base : base + valid, :], packed[:valid, :])
+                    T.pipe_barrier("ALL")
+                    T.copy(packed[:, :routes], ib)
+                    T.copy(packed[:, routes:], wi)
+                    T.pipe_barrier("ALL")
+                    T.copy(ib[:valid, :], indices[base : base + valid, :])
+                    T.copy(wb[:valid, :], weights[base : base + valid, :])
+                    T.pipe_barrier("ALL")
+
+    return main

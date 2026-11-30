@@ -485,7 +485,10 @@ def validate_rows(model, base, *, model_dir=None):
             stride = column.get("row_partition", 1)
             if stride < 1:
                 raise ValueError("Invalid owner row partition")
-            rows = (family["rows"] + stride - 1) // stride
+            cap = column.get("max_rows", family["rows"])
+            if not 1 <= cap <= family["rows"]:
+                raise ValueError("Invalid owner column max_rows")
+            rows = (cap + stride - 1) // stride
             rows += contract["owners"] * (column.get("row_alignment", 1) - 1)
             if rows * column["row_bytes"] != buffers[column["buffer"]]:
                 raise ValueError("Owner column physical row stride differs")

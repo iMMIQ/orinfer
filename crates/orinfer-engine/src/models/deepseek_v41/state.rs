@@ -13,14 +13,20 @@ use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::BTreeMap, ops::Range, path::Path, rc::Rc};
 
 /// Batched 20-AIC pointer-table D2D copy engine replacing per-span aclrtMemcpyAsync.
+/// Uses a 4-slot pointer-table ring so consecutive async copies do not stall on
+/// host-side stream synchronization before reusing the device pointer buffer.
+const COPIER_RING_SLOTS: usize = 4;
+
 pub(super) struct SpanCopier {
     template: Rc<Template>,
     capacity: usize,
     chunk_bytes: usize,
     work: Buffer,
-    pointers: Buffer,
+    pointers: [Buffer; COPIER_RING_SLOTS],
     active: Buffer,
-    bindings: RefCell<BTreeMap<usize, Kernel>>,
+    ring_cursor: std::cell::Cell<usize>,
+    ring_tickets: RefCell<[Option<Ticket>; COPIER_RING_SLOTS]>,
+    bindings: RefCell<BTreeMap<(usize, usize), Kernel>>,
 }
 
 impl SpanCopier {
@@ -59,7 +65,12 @@ impl SpanCopier {
         let (capacity, chunk_bytes) = Self::preflight(base, manifest)?;
         let template = Template::load(session, &resolve_file(base, manifest)?)?;
         let work = session.allocate(capacity * 2 * 8)?;
-        let pointers = session.allocate(capacity * 3 * 8)?;
+        let pointers = [
+            session.allocate(capacity * 3 * 8)?,
+            session.allocate(capacity * 3 * 8)?,
+            session.allocate(capacity * 3 * 8)?,
+            session.allocate(capacity * 3 * 8)?,
+        ];
         let active = session.allocate(4)?;
         let mut work_bytes = Vec::with_capacity(capacity * 2 * 8);
         for i in 0..capacity {
@@ -83,6 +94,8 @@ impl SpanCopier {
             work,
             pointers,
             active,
+            ring_cursor: std::cell::Cell::new(0),
+            ring_tickets: RefCell::new([None, None, None, None]),
             bindings: RefCell::new(BTreeMap::new()),
         })
     }
@@ -131,10 +144,15 @@ impl SpanCopier {
                 table.extend_from_slice(&src0.to_le_bytes());
                 table.extend_from_slice(&dst0.to_le_bytes());
             }
-            session.upload_inputs(&[(self.pointers.slice(0, table.len())?, table)])?;
+            let slot = self.ring_cursor.get() % COPIER_RING_SLOTS;
+            self.ring_cursor.set(slot + 1);
+            if let Some(prev) = self.ring_tickets.borrow_mut()[slot].take() {
+                prev.wait()?;
+            }
+            session.upload_inputs(&[(self.pointers[slot].slice(0, table.len())?, table)])?;
             let kernel = {
                 let mut cache = self.bindings.borrow_mut();
-                if let Some(existing) = cache.get(&m) {
+                if let Some(existing) = cache.get(&(slot, m)) {
                     existing.clone()
                 } else {
                     let bound = Kernel::bind_rows(
@@ -142,18 +160,20 @@ impl SpanCopier {
                         &self.template,
                         &[
                             self.work.clone(),
-                            self.pointers.clone(),
+                            self.pointers[slot].clone(),
                             self.active.clone(),
                         ],
                         m,
                     )?;
-                    if cache.len() < 256 {
-                        cache.insert(m, bound.clone());
+                    if cache.len() < 256 * COPIER_RING_SLOTS {
+                        cache.insert((slot, m), bound.clone());
                     }
                     bound
                 }
             };
-            last = Some(kernel.enqueue_retaining(session, buffers.clone())?);
+            let ticket = kernel.enqueue_retaining(session, buffers.clone())?;
+            self.ring_tickets.borrow_mut()[slot] = Some(ticket.clone());
+            last = Some(ticket);
         }
         last.ok_or_else(|| "ACL device copy batch is empty".into())
     }
@@ -299,6 +319,15 @@ struct Piece<B = Buffer> {
 pub(super) struct Snapshot<B = DeviceBuffer> {
     history: Vec<u32>,
     pieces: Vec<Piece<B>>,
+}
+pub(super) enum PlanAndSaveOutcome {
+    Saved(Snapshot),
+    PlanOnly {
+        allocations: BTreeMap<u64, usize>,
+        device_free: usize,
+        session_free: usize,
+    },
+    Skipped(String),
 }
 pub(super) struct Journal {
     history: usize,
@@ -634,12 +663,22 @@ impl Snapshot {
         bank_id: u64,
         parent: Option<&Snapshot>,
     ) -> Result<Self> {
-        let layouts = layouts.collect::<Vec<_>>();
+        let plan = Self::plan_device(layouts, buffers, history, parent)?;
+        Self::capture_planned(session, copier, plan, buffers, history, bank_id)
+    }
+    fn capture_planned(
+        session: &Session,
+        copier: Option<&SpanCopier>,
+        plan: CapturePlan<DeviceBuffer>,
+        buffers: &BTreeMap<String, Buffer>,
+        history: &[u32],
+        bank_id: u64,
+    ) -> Result<Self> {
         let CapturePlan {
             pending,
             bytes,
             pieces: planned,
-        } = Self::plan_device(layouts.iter().copied(), buffers, history, parent)?;
+        } = plan;
         let shared = planned
             .iter()
             .filter(|p| p.buffer.allocation.handle.is_some())
@@ -649,15 +688,15 @@ impl Snapshot {
             .into_iter()
             .filter(|p| p.buffer.allocation.handle.is_none())
             .collect::<Vec<_>>();
-        // Enqueue mutable span copies on compute before publishing paged KV so
-        // publish_shared's synchronization also drains the copies (one fence
-        // instead of two) while preserving transfer-stream safety.
-        let mut copied = None;
-        if !pending.is_empty() {
+        // Allocate the mutable-state snapshot bank first so OOM fails cleanly
+        // before publishing KV, then publish shared paged KV while compute is
+        // already idle, and finally enqueue SpanCopier asynchronously on the
+        // 4-slot ring so publish_shared's synchronize() never blocks on copies.
+        let prepared_bank = if !pending.is_empty() {
             let bank = session.allocate(bytes.checked_add(255).ok_or("Snapshot size overflow")?)?;
             let base = (bank.pointer() as usize).div_ceil(256) * 256 - bank.pointer() as usize;
             let allocation = session.snapshot_allocation(&bank, kv::checkpoint_id(bank_id)?)?;
-            let mut copies = vec![];
+            let mut copies = Vec::with_capacity(pending.len());
             for (name, source, span, offset) in pending {
                 copies.push((source, span.start, bank.clone(), base + offset, span.len()));
                 pieces.push(Piece {
@@ -672,15 +711,17 @@ impl Snapshot {
                     },
                 });
             }
-            copied = Some(if let Some(copier) = copier {
-                copier.copy_many(session, &copies)?
-            } else {
-                session.copy_many(&copies)?
-            });
-        }
+            Some(copies)
+        } else {
+            None
+        };
         pieces.extend(publish_shared(session, buffers, &shared)?);
-        if let Some(ticket) = copied {
-            ticket.wait()?;
+        if let Some(copies) = prepared_bank {
+            if let Some(copier) = copier {
+                copier.copy_many(session, &copies)?;
+            } else {
+                session.copy_many(&copies)?.wait()?;
+            }
         }
         Ok(Self {
             history: history.to_vec(),
@@ -885,6 +926,54 @@ impl Worker {
             bank_id,
             parent,
         )
+    }
+    pub(super) fn plan_and_save_owner(
+        &self,
+        id: usize,
+        complete: bool,
+        bank_id: u64,
+        parent: Option<&Snapshot>,
+        max_incoming_bytes: usize,
+    ) -> Result<PlanAndSaveOutcome> {
+        let (
+            Owner {
+                buffers, history, ..
+            },
+            layouts,
+        ) = self.snapshot_state(id, complete)?;
+        let plan = Snapshot::plan_device(layouts.into_iter(), buffers, history, parent)?;
+        let allocations = plan.allocations(bank_id)?;
+        let incoming = allocations
+            .get(&kv::checkpoint_id(bank_id)?)
+            .copied()
+            .unwrap_or(0);
+        let (device_free, session_free) = if incoming != 0 {
+            self.available_memory()?
+        } else {
+            (usize::MAX, usize::MAX)
+        };
+        let fits = incoming <= max_incoming_bytes
+            && (incoming == 0
+                || super::memory::Requirement::snapshot(incoming)?.fits(device_free, session_free));
+        if !fits {
+            return Ok(PlanAndSaveOutcome::PlanOnly {
+                allocations,
+                device_free,
+                session_free,
+            });
+        }
+        match Snapshot::capture_planned(
+            &self.session,
+            self.span_copier.as_ref(),
+            plan,
+            buffers,
+            history,
+            bank_id,
+        ) {
+            Ok(saved) => Ok(PlanAndSaveOutcome::Saved(saved)),
+            Err(error) if !self.session.is_poisoned() => Ok(PlanAndSaveOutcome::Skipped(error)),
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn restore_owner(&mut self, id: usize, snapshot: &Snapshot) -> Result<()> {

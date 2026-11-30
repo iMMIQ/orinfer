@@ -1043,3 +1043,50 @@ fn newer_confidence_allocates_a_fixed_acceptance_budget_without_cross_owner_leak
     let reset = Feedback::default();
     assert!(reset.blocks.is_empty());
 }
+#[test]
+fn mixed_target_reuses_hot_calibration_across_full_flag_and_prefill_buckets() {
+    let mut p = Policy::default();
+    let feedback = Feedback::default();
+    let base_work = Work {
+        rows: 4096,
+        prefill_rows: 4032,
+        context: 65536,
+    };
+    for _ in 0..adaptive::CALIBRATION_ROUNDS {
+        p.costs.observe(Point {
+            shared: false,
+            shared_setup_s: 0.,
+            stage: Stage::Target,
+            block: 0,
+            full: false,
+            replay: true,
+            work: base_work,
+            seconds: 0.21,
+            setup_s: 0.,
+        });
+    }
+    p.start_iteration(0.4);
+    let short_full_work = Work {
+        rows: 1024,
+        prefill_rows: 960,
+        context: 131072,
+    };
+    assert!(
+        p.costs
+            .has_calibrated_neighbor(Stage::Target, true, short_full_work)
+    );
+    let selected = p
+        .select_requests(
+            true,
+            true,
+            Budget {
+                work: short_full_work,
+                ..budget(128)
+            },
+            &[5; 2],
+            &[&feedback; 2],
+            &[5],
+        )
+        .unwrap();
+    assert_eq!(selected, vec![5; 2]);
+}

@@ -278,3 +278,33 @@ fn incremental_accounting_matches_full_recomputation_at_scale() {
     assert_eq!(stats.resident_bytes, c.bytes);
     assert_eq!(stats.shared_bytes, logical - c.bytes);
 }
+#[test]
+fn active_lineage_eviction_protects_ancestors_without_penalizing_fresh_checkpoints() {
+    let mut c = Cache::new(1000);
+    let root = c.insert(entry(&[1, 2], &[(1, 50)], true));
+    let mid = c.insert(entry(&[1, 2, 3, 4], &[(2, 50)], false));
+    let leaf = c.insert(entry(&[1, 2, 3, 4, 5, 6], &[(3, 50)], false));
+    let mut diff_media = entry(&[1, 2, 3, 4], &[(4, 50)], true);
+    diff_media.media = Media(vec![(1, [9u8; 32])]);
+    let other_media = c.insert(diff_media);
+    let stale_other = c.insert(entry(&[7, 8], &[(5, 50)], true));
+    let fresh_ckpt = c.insert(entry(&[9, 10], &[(6, 50)], false));
+
+    let mut lineage = std::collections::HashSet::new();
+    c.ancestor_ids(leaf, &mut lineage);
+    assert!(lineage.contains(&leaf));
+    assert!(lineage.contains(&mid));
+    assert!(lineage.contains(&root));
+    assert!(!lineage.contains(&other_media));
+    assert!(!lineage.contains(&stale_other));
+
+    // Active lineage (root/mid/leaf) is never evicted while inactive entries exist.
+    // Unlike victim_for_capture, victim_except_with_active does not penalize the
+    // brand-new checkpoint (fresh_ckpt, hits==0, logits_valid==false) ahead of older
+    // inactive entries (other_media/stale_other).
+    let victim = c
+        .victim_except_with_active(None, |id| lineage.contains(&id))
+        .unwrap();
+    assert!(!lineage.contains(&victim));
+    assert_ne!(victim, fresh_ckpt);
+}

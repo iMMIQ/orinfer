@@ -91,6 +91,7 @@ def norm_quant(rows, width, eps=1e-20):
     row rounds through BF16 exactly as the standalone kernels do before the
     activation scale is fitted.
     """
+    from kernels.ascend.vector_math import div_127_fp32, div_fp32_scalar
 
     @T.prim_func
     def main(
@@ -100,34 +101,115 @@ def norm_quant(rows, width, eps=1e-20):
         scales: T.Tensor((rows,), "float32"),
     ):
         with T.Kernel(20, is_npu=True) as (cid, vid):
-            xb = T.alloc_ub((1, width), "bfloat16")
-            norm_a = T.alloc_ub((1, width), "float32")
-            w = T.alloc_ub((1, width), "float32")
-            squared = T.alloc_ub((1, width), "float32")
-            variance = T.alloc_ub((1, 1), "float32")
-            inverse = T.alloc_ub((1, 1), "float32")
-            correction = T.alloc_ub((1, 1), "float32")
-            y = T.alloc_ub((1, width), "bfloat16")
-            aiv = cid * 2 + vid
-            if aiv < rows:
-                T.copy(weight[:], w)
-                for step in T.serial(T.ceildiv(rows - aiv, 40)):
-                    row = aiv + step * 40
-                    T.copy(x[row, :], xb)
-                    T.tile.cast(norm_a, xb, "CAST_NONE", width)
-                    T.tile.mul(squared, norm_a, norm_a)
-                    T.reduce_sum(squared, variance, dim=1)
-                    T.tile.mul(variance, variance, 1.0 / width)
-                    T.tile.add(variance, variance, eps)
-                    rsqrt_fp32(variance, inverse, correction)
-                    T.tile.mul(norm_a, norm_a, inverse[0, 0])
-                    T.tile.mul(norm_a, norm_a, w)
-                    T.tile.cast(y, norm_a, "CAST_RINT", width)
-                    quantize_bf16_row(y, out, scales, row, width)
-                    T.set_flag("MTE3", "V", 7)
-                    T.wait_flag("MTE3", "V", 7)
+            with T.Scope("V"):
+                xb = T.alloc_ub((1, width), "bfloat16")
+                norm_a = T.alloc_ub((1, width), "float32")
+                w = T.alloc_ub((1, width), "float32")
+                squared = T.alloc_ub((1, width), "float32")
+                variance = T.alloc_ub((1, 1), "float32")
+                inverse = T.alloc_ub((1, 1), "float32")
+                correction = T.alloc_ub((1, 1), "float32")
+                y = T.alloc_ub((1, width), "bfloat16")
+                a = T.alloc_ub((1, width), "float32")
+                absolute = T.alloc_ub((1, width), "float32")
+                maximum = T.alloc_ub((1, 1), "float32")
+                divisor = T.alloc_ub((1, 1), "float32")
+                scale = T.alloc_ub((1, 1), "float32")
+                scale_residual = T.alloc_ub((1, 1), "float32")
+                scale_negative = T.alloc_ub((1, 1), "float32")
+                scale_high = T.alloc_ub((1, 1), "float32")
+                scale_low = T.alloc_ub((1, 1), "float32")
+                scale_tile = T.alloc_ub((1, width), "float32")
+                residual = T.alloc_ub((1, width), "float32")
+                quotient_low = T.alloc_ub((1, width), "float32")
+                product = T.alloc_ub((1, width), "float32")
+                rounded = T.alloc_ub((1, width), "float16")
+                yq = T.alloc_ub((1, width), "int8")
+                aiv = cid * 2 + vid
+                if aiv < rows:
+                    T.copy(weight[:], w)
+                    T.tile.fill(divisor, 127.0)
+                    T.set_flag("MTE2", "V", 0)
+                    T.wait_flag("MTE2", "V", 0)
+                    for step in T.serial(T.ceildiv(rows - aiv, 40)):
+                        row = aiv + step * 40
+                        T.copy(x[row, :], xb)
+                        T.set_flag("MTE2", "V", 1)
+                        T.wait_flag("MTE2", "V", 1)
+                        T.tile.cast(norm_a, xb, "CAST_NONE", width)
+                        T.set_flag("V", "MTE2", 1)
+                        T.wait_flag("V", "MTE2", 1)
+                        T.pipe_barrier("V")
+                        T.tile.mul(squared, norm_a, norm_a)
+                        T.pipe_barrier("V")
+                        T.reduce_sum(squared, variance, dim=1)
+                        T.pipe_barrier("V")
+                        T.tile.mul(variance, variance, 1.0 / width)
+                        T.pipe_barrier("V")
+                        T.tile.add(variance, variance, eps)
+                        T.pipe_barrier("V")
+                        rsqrt_fp32(variance, inverse, correction)
+                        T.set_flag("V", "S", 2)
+                        T.wait_flag("V", "S", 2)
+                        T.tile.mul(norm_a, norm_a, inverse[0, 0])
+                        T.pipe_barrier("V")
+                        T.tile.mul(norm_a, norm_a, w)
+                        T.pipe_barrier("V")
+                        T.tile.cast(y, norm_a, "CAST_RINT", width)
+                        T.pipe_barrier("V")
+                        T.tile.cast(a, y, "CAST_NONE", width)
+                        T.pipe_barrier("V")
+                        T.tile.abs(absolute, a)
+                        T.pipe_barrier("V")
+                        T.reduce_max(absolute, maximum, dim=1)
+                        T.pipe_barrier("V")
+                        T.tile.max(maximum, maximum, 1e-12)
+                        T.pipe_barrier("V")
+                        div_127_fp32(maximum, divisor, scale, scale_negative, scale_residual)
+                        T.set_flag("V", "S", 3)
+                        T.wait_flag("V", "S", 3)
+                        scale_high[0, 0] = T.reinterpret(
+                            "float32",
+                            T.bitwise_and(
+                                T.reinterpret("uint32", scale[0, 0]), T.uint32(4294963200)
+                            ),
+                        )
+                        T.set_flag("S", "V", 3)
+                        T.wait_flag("S", "V", 3)
+                        T.tile.sub(scale_low, scale, scale_high)
+                        T.tile.broadcast(scale_tile, scale)
+                        T.pipe_barrier("V")
+                        div_fp32_scalar(
+                            a,
+                            scale_tile,
+                            scale_high,
+                            scale_low,
+                            a,
+                            residual,
+                            absolute,
+                            quotient_low,
+                            product,
+                        )
+                        T.pipe_barrier("V")
+                        T.tile.min(a, a, 127.0)
+                        T.pipe_barrier("V")
+                        T.tile.max(a, a, -127.0)
+                        T.pipe_barrier("V")
+                        T.tile.round(a, a, width)
+                        T.pipe_barrier("V")
+                        T.tile.cast(rounded, a, "CAST_RINT", width)
+                        T.pipe_barrier("V")
+                        T.tile.cast(yq, rounded, "CAST_RINT", width)
+                        T.set_flag("V", "MTE3", 1)
+                        T.wait_flag("V", "MTE3", 1)
+                        T.copy(yq, out[row : row + 1, :])
+                        T.copy(scale, scales[row : row + 1])
+                        T.set_flag("MTE3", "V", 1)
+                        T.wait_flag("MTE3", "V", 1)
 
-    return main.with_attr("orinfer.component_sources", COMPONENT_SOURCES)
+    return main.with_attr("orinfer.component_sources", COMPONENT_SOURCES).with_attr(
+        "orinfer.explicit_sync", True
+    )
 
 
 def norm_quant_split(rows, width, eps=1e-20):
@@ -135,6 +217,7 @@ def norm_quant_split(rows, width, eps=1e-20):
 
     Bit-exact with norm -> (floating.split on precise FP32, vector.quantize on BF16).
     """
+    from kernels.ascend.vector_math import div_127_fp32, div_fp32_scalar
 
     @T.prim_func
     def main(
@@ -145,45 +228,136 @@ def norm_quant_split(rows, width, eps=1e-20):
         parts: T.Tensor((3, rows, width), "bfloat16"),
     ):
         with T.Kernel(20, is_npu=True) as (cid, vid):
-            xb = T.alloc_ub((1, width), "bfloat16")
-            norm_a = T.alloc_ub((1, width), "float32")
-            w = T.alloc_ub((1, width), "float32")
-            sq = T.alloc_ub((1, width), "float32")
-            var = T.alloc_ub((1, 1), "float32")
-            inv = T.alloc_ub((1, 1), "float32")
-            corr = T.alloc_ub((1, 1), "float32")
-            y = T.alloc_ub((1, width), "bfloat16")
-            p1 = T.alloc_ub((1, width), "bfloat16")
-            p2 = T.alloc_ub((1, width), "bfloat16")
-            aiv = cid * 2 + vid
-            if aiv < rows:
-                T.copy(weight[:], w[0, :])
-                for step in T.serial(T.ceildiv(rows - aiv, 40)):
-                    row = aiv + step * 40
-                    T.copy(x[row : row + 1, :], xb)
-                    T.tile.cast(norm_a, xb, "CAST_NONE", width)
-                    T.tile.mul(sq, norm_a, norm_a)
-                    T.reduce_sum(sq, var, dim=1)
-                    T.tile.mul(var, var, 1.0 / width)
-                    T.tile.add(var, var, eps)
-                    rsqrt_fp32(var, inv, corr)
-                    T.tile.mul(norm_a, norm_a, inv[0, 0])
-                    T.tile.mul(norm_a, norm_a, w)
-                    T.tile.cast(y, norm_a, "CAST_RINT", width)
-                    T.copy(y, parts[0, row : row + 1, :])
-                    T.tile.cast(sq, y, "CAST_NONE", width)
-                    T.tile.sub(norm_a, norm_a, sq)
-                    T.tile.cast(p1, norm_a, "CAST_RINT", width)
-                    T.copy(p1, parts[1, row : row + 1, :])
-                    T.tile.cast(sq, p1, "CAST_NONE", width)
-                    T.tile.sub(norm_a, norm_a, sq)
-                    T.tile.cast(p2, norm_a, "CAST_RINT", width)
-                    T.copy(p2, parts[2, row : row + 1, :])
-                    quantize_bf16_row(y, out, scales, row, width)
-                    T.set_flag("MTE3", "V", 7)
-                    T.wait_flag("MTE3", "V", 7)
+            with T.Scope("V"):
+                xb = T.alloc_ub((1, width), "bfloat16")
+                norm_a = T.alloc_ub((1, width), "float32")
+                w = T.alloc_ub((1, width), "float32")
+                sq = T.alloc_ub((1, width), "float32")
+                var = T.alloc_ub((1, 1), "float32")
+                inv = T.alloc_ub((1, 1), "float32")
+                corr = T.alloc_ub((1, 1), "float32")
+                y = T.alloc_ub((1, width), "bfloat16")
+                p1 = T.alloc_ub((1, width), "bfloat16")
+                p2 = T.alloc_ub((1, width), "bfloat16")
+                a = T.alloc_ub((1, width), "float32")
+                maximum = T.alloc_ub((1, 1), "float32")
+                divisor = T.alloc_ub((1, 1), "float32")
+                scale_residual = T.alloc_ub((1, 1), "float32")
+                scale_negative = T.alloc_ub((1, 1), "float32")
+                scale_high = T.alloc_ub((1, 1), "float32")
+                scale_low = T.alloc_ub((1, 1), "float32")
+                scale = T.alloc_ub((1, 1), "float32")
+                scale_tile = T.alloc_ub((1, width), "float32")
+                quotient_low = T.alloc_ub((1, width), "float32")
+                product = T.alloc_ub((1, width), "float32")
+                rounded = T.alloc_ub((1, width), "float16")
+                yq = T.alloc_ub((1, width), "int8")
+                aiv = cid * 2 + vid
+                if aiv < rows:
+                    T.copy(weight[:], w[0, :])
+                    T.tile.fill(divisor, 127.0)
+                    T.set_flag("MTE2", "V", 0)
+                    T.wait_flag("MTE2", "V", 0)
+                    for step in T.serial(T.ceildiv(rows - aiv, 40)):
+                        row = aiv + step * 40
+                        T.copy(x[row : row + 1, :], xb)
+                        T.set_flag("MTE2", "V", 1)
+                        T.wait_flag("MTE2", "V", 1)
+                        T.tile.cast(norm_a, xb, "CAST_NONE", width)
+                        T.set_flag("V", "MTE2", 1)
+                        T.wait_flag("V", "MTE2", 1)
+                        T.pipe_barrier("V")
+                        T.tile.mul(sq, norm_a, norm_a)
+                        T.pipe_barrier("V")
+                        T.reduce_sum(sq, var, dim=1)
+                        T.pipe_barrier("V")
+                        T.tile.mul(var, var, 1.0 / width)
+                        T.pipe_barrier("V")
+                        T.tile.add(var, var, eps)
+                        T.pipe_barrier("V")
+                        rsqrt_fp32(var, inv, corr)
+                        T.set_flag("V", "S", 2)
+                        T.wait_flag("V", "S", 2)
+                        T.tile.mul(norm_a, norm_a, inv[0, 0])
+                        T.pipe_barrier("V")
+                        T.tile.mul(norm_a, norm_a, w)
+                        T.pipe_barrier("V")
+                        T.tile.cast(y, norm_a, "CAST_RINT", width)
+                        T.set_flag("V", "MTE3", 1)
+                        T.pipe_barrier("V")
+                        T.tile.cast(a, y, "CAST_NONE", width)
+                        T.wait_flag("V", "MTE3", 1)
+                        T.copy(y, parts[0, row : row + 1, :])
+                        T.pipe_barrier("V")
+                        T.tile.sub(norm_a, norm_a, a)
+                        T.pipe_barrier("V")
+                        T.tile.cast(p1, norm_a, "CAST_RINT", width)
+                        T.set_flag("V", "MTE3", 2)
+                        T.pipe_barrier("V")
+                        T.tile.cast(sq, p1, "CAST_NONE", width)
+                        T.wait_flag("V", "MTE3", 2)
+                        T.copy(p1, parts[1, row : row + 1, :])
+                        T.pipe_barrier("V")
+                        T.tile.sub(norm_a, norm_a, sq)
+                        T.pipe_barrier("V")
+                        T.tile.cast(p2, norm_a, "CAST_RINT", width)
+                        T.set_flag("V", "MTE3", 3)
+                        T.pipe_barrier("V")
+                        T.tile.abs(sq, a)
+                        T.wait_flag("V", "MTE3", 3)
+                        T.copy(p2, parts[2, row : row + 1, :])
+                        T.set_flag("MTE3", "V", 3)
+                        T.pipe_barrier("V")
+                        T.reduce_max(sq, maximum, dim=1)
+                        T.pipe_barrier("V")
+                        T.tile.max(maximum, maximum, 1e-12)
+                        T.pipe_barrier("V")
+                        div_127_fp32(maximum, divisor, scale, scale_negative, scale_residual)
+                        T.set_flag("V", "S", 3)
+                        T.wait_flag("V", "S", 3)
+                        scale_high[0, 0] = T.reinterpret(
+                            "float32",
+                            T.bitwise_and(
+                                T.reinterpret("uint32", scale[0, 0]), T.uint32(4294963200)
+                            ),
+                        )
+                        T.set_flag("S", "V", 3)
+                        T.wait_flag("S", "V", 3)
+                        T.tile.sub(scale_low, scale, scale_high)
+                        T.tile.broadcast(scale_tile, scale)
+                        T.wait_flag("MTE3", "V", 3)
+                        T.pipe_barrier("V")
+                        div_fp32_scalar(
+                            a,
+                            scale_tile,
+                            scale_high,
+                            scale_low,
+                            a,
+                            norm_a,
+                            sq,
+                            quotient_low,
+                            product,
+                        )
+                        T.pipe_barrier("V")
+                        T.tile.min(a, a, 127.0)
+                        T.pipe_barrier("V")
+                        T.tile.max(a, a, -127.0)
+                        T.pipe_barrier("V")
+                        T.tile.round(a, a, width)
+                        T.pipe_barrier("V")
+                        T.tile.cast(rounded, a, "CAST_RINT", width)
+                        T.pipe_barrier("V")
+                        T.tile.cast(yq, rounded, "CAST_RINT", width)
+                        T.set_flag("V", "MTE3", 4)
+                        T.wait_flag("V", "MTE3", 4)
+                        T.copy(yq, out[row : row + 1, :])
+                        T.copy(scale, scales[row : row + 1])
+                        T.set_flag("MTE3", "V", 4)
+                        T.wait_flag("MTE3", "V", 4)
 
-    return main.with_attr("orinfer.component_sources", COMPONENT_SOURCES)
+    return main.with_attr("orinfer.explicit_sync", True).with_attr(
+        "orinfer.component_sources", COMPONENT_SOURCES
+    )
 
 
 def norm_partial_rope(rows, dimension=512, eps=1e-20):
@@ -445,6 +619,182 @@ def _partial_rope_heads(rows, heads, dimension, inverse):
                 # the complete head before replacing its rotary suffix.
                 T.copy(source, out[first : first + heads, :])
                 T.copy(y, out[first : first + heads, dimension - rotary :])
+                T.set_flag("MTE3", "V", 7)
+                T.wait_flag("MTE3", "V", 7)
+
+    return main
+
+
+def partial_rope_partition(rows, heads=8, dimension=512, stride=8, inverse=False):
+    """Fused partial RoPE + interleaved all-partition packing for query AllToAllv.
+
+    Bit-exact with model_ops.partial_rope(batch_heads=True) followed by
+    memory.partition_rows(all_partitions=True, dynamic_count=True, stride=stride).
+    """
+    if heads < 1 or dimension < 64 or stride < 1:
+        raise ValueError("Invalid fused partial RoPE partition geometry")
+    rotary, half = 64, 32
+    count_elems = heads * rotary
+    sign = -1.0 if inverse else 1.0
+    slots = 20
+    per_rank = T.ceildiv(rows, stride)
+    total_rows = per_rank * stride
+
+    @T.prim_func
+    def main(
+        x: T.Tensor((rows * heads, dimension), "bfloat16"),
+        cosine: T.Tensor((rows, half), "float32"),
+        sine: T.Tensor((rows, half), "float32"),
+        out: T.Tensor((total_rows * heads, dimension), "bfloat16"),
+    ):
+        with T.Kernel(slots, is_npu=True) as (cid, vid):
+            source = T.alloc_ub((heads, dimension), "bfloat16")
+            zeros = T.alloc_ub((heads, dimension), "bfloat16")
+            xb = T.alloc_ub((heads, rotary), "bfloat16")
+            a = T.alloc_ub((heads, rotary), "float32")
+            even = T.alloc_ub((heads, half), "float32")
+            odd = T.alloc_ub((heads, half), "float32")
+            co_row = T.alloc_ub((1, half), "float32")
+            si_row = T.alloc_ub((1, half), "float32")
+            co = T.alloc_ub((heads, half), "float32")
+            si = T.alloc_ub((heads, half), "float32")
+            product = T.alloc_ub((heads, half), "float32")
+            result = T.alloc_ub((2, heads, half), "float32")
+            offsets = T.alloc_ub((count_elems,), "uint32")
+            lane = T.alloc_ub((count_elems,), "float32")
+            half_index = T.alloc_ub((count_elems,), "float32")
+            floor_index = T.alloc_ub((count_elems,), "int32")
+            parity = T.alloc_ub((count_elems,), "float32")
+            y = T.alloc_ub((heads, rotary), "bfloat16")
+            lanes = slots * 2
+            lane_id = cid * 2 + vid
+            T.tile.createvecindex(lane, 0.0)
+            T.tile.mul(half_index, lane, 0.5)
+            T.tile.cast(floor_index, half_index, "CAST_FLOOR", count_elems)
+            T.tile.cast(half_index, floor_index, "CAST_NONE", count_elems)
+            T.tile.mul(parity, half_index, 2.0)
+            T.tile.sub(lane, lane, parity)
+            T.tile.mul(lane, lane, float(heads * half))
+            T.tile.add(lane, lane, half_index)
+            T.tile.mul(lane, lane, 4.0)
+            T.tile.cast(floor_index, lane, "CAST_RINT", count_elems)
+            T.reinterpretcast(offsets, floor_index, "uint32_t")
+            for step in T.serial(T.ceildiv(T.max(0, rows - lane_id), lanes)):
+                row = lane_id + step * lanes
+                src_first = row * heads
+                dst_row = (row % stride) * per_rank + (row // stride)
+                dst_first = dst_row * heads
+                T.copy(x[src_first : src_first + heads, :], source)
+                T.copy(source[:, dimension - rotary :], xb)
+                T.copy(cosine[row : row + 1, :], co_row)
+                T.copy(sine[row : row + 1, :], si_row)
+                T.tile.broadcast(co, co_row)
+                T.tile.broadcast(si, si_row)
+                T.tile.mul(si, si, sign)
+                T.tile.cast(a, xb, "CAST_NONE", count_elems)
+                T.tile.gather_mask(even, a, "P0101")
+                T.tile.gather_mask(odd, a, "P1010")
+                T.tile.mul(result[0, :, :], even, co)
+                T.tile.mul(product, odd, si)
+                T.tile.sub(result[0, :, :], result[0, :, :], product)
+                T.tile.mul(result[1, :, :], odd, co)
+                T.tile.mul(product, even, si)
+                T.tile.add(result[1, :, :], result[1, :, :], product)
+                T.tile.gather(a, result, offsets, 0)
+                T.tile.cast(y, a, "CAST_RINT", count_elems)
+                T.copy(source, out[dst_first : dst_first + heads, :])
+                T.copy(y, out[dst_first : dst_first + heads, dimension - rotary :])
+                T.set_flag("MTE3", "V", 7)
+                T.wait_flag("MTE3", "V", 7)
+            tail = total_rows - rows
+            if tail > 0 and lane_id < tail:
+                T.tile.fill(zeros, 0)
+                T.pipe_barrier("ALL")
+                pad_row = rows + lane_id
+                dst_row = (pad_row % stride) * per_rank + (pad_row // stride)
+                dst_first = dst_row * heads
+                T.copy(zeros, out[dst_first : dst_first + heads, :])
+
+    return main
+
+
+def interleave_partial_rope(rows, heads=8, dimension=512, ranks=8, inverse=True):
+    """Fused interleaved partition restore + inverse partial RoPE after attention AllToAllv.
+
+    Bit-exact with memory.interleave_rows(ranks=ranks, dynamic_count=True) followed by
+    model_ops.partial_rope(batch_heads=True, inverse=inverse).
+    """
+    if heads < 1 or dimension < 64 or ranks < 1:
+        raise ValueError("Invalid fused interleave partial RoPE geometry")
+    rotary, half = 64, 32
+    count_elems = heads * rotary
+    sign = -1.0 if inverse else 1.0
+    slots = 20
+    per_rank = T.ceildiv(rows, ranks)
+
+    @T.prim_func
+    def main(
+        x: T.Tensor((ranks * per_rank * heads, dimension), "bfloat16"),
+        cosine: T.Tensor((rows, half), "float32"),
+        sine: T.Tensor((rows, half), "float32"),
+        out: T.Tensor((rows * heads, dimension), "bfloat16"),
+    ):
+        with T.Kernel(slots, is_npu=True) as (cid, vid):
+            source = T.alloc_ub((heads, dimension), "bfloat16")
+            xb = T.alloc_ub((heads, rotary), "bfloat16")
+            a = T.alloc_ub((heads, rotary), "float32")
+            even = T.alloc_ub((heads, half), "float32")
+            odd = T.alloc_ub((heads, half), "float32")
+            co_row = T.alloc_ub((1, half), "float32")
+            si_row = T.alloc_ub((1, half), "float32")
+            co = T.alloc_ub((heads, half), "float32")
+            si = T.alloc_ub((heads, half), "float32")
+            product = T.alloc_ub((heads, half), "float32")
+            result = T.alloc_ub((2, heads, half), "float32")
+            offsets = T.alloc_ub((count_elems,), "uint32")
+            lane = T.alloc_ub((count_elems,), "float32")
+            half_index = T.alloc_ub((count_elems,), "float32")
+            floor_index = T.alloc_ub((count_elems,), "int32")
+            parity = T.alloc_ub((count_elems,), "float32")
+            y = T.alloc_ub((heads, rotary), "bfloat16")
+            lanes = slots * 2
+            lane_id = cid * 2 + vid
+            T.tile.createvecindex(lane, 0.0)
+            T.tile.mul(half_index, lane, 0.5)
+            T.tile.cast(floor_index, half_index, "CAST_FLOOR", count_elems)
+            T.tile.cast(half_index, floor_index, "CAST_NONE", count_elems)
+            T.tile.mul(parity, half_index, 2.0)
+            T.tile.sub(lane, lane, parity)
+            T.tile.mul(lane, lane, float(heads * half))
+            T.tile.add(lane, lane, half_index)
+            T.tile.mul(lane, lane, 4.0)
+            T.tile.cast(floor_index, lane, "CAST_RINT", count_elems)
+            T.reinterpretcast(offsets, floor_index, "uint32_t")
+            for step in T.serial(T.ceildiv(T.max(0, rows - lane_id), lanes)):
+                row = lane_id + step * lanes
+                src_row = (row % ranks) * per_rank + (row // ranks)
+                src_first = src_row * heads
+                dst_first = row * heads
+                T.copy(x[src_first : src_first + heads, :], source)
+                T.copy(source[:, dimension - rotary :], xb)
+                T.copy(cosine[row : row + 1, :], co_row)
+                T.copy(sine[row : row + 1, :], si_row)
+                T.tile.broadcast(co, co_row)
+                T.tile.broadcast(si, si_row)
+                T.tile.mul(si, si, sign)
+                T.tile.cast(a, xb, "CAST_NONE", count_elems)
+                T.tile.gather_mask(even, a, "P0101")
+                T.tile.gather_mask(odd, a, "P1010")
+                T.tile.mul(result[0, :, :], even, co)
+                T.tile.mul(product, odd, si)
+                T.tile.sub(result[0, :, :], result[0, :, :], product)
+                T.tile.mul(result[1, :, :], odd, co)
+                T.tile.mul(product, even, si)
+                T.tile.add(result[1, :, :], result[1, :, :], product)
+                T.tile.gather(a, result, offsets, 0)
+                T.tile.cast(y, a, "CAST_RINT", count_elems)
+                T.copy(source, out[dst_first : dst_first + heads, :])
+                T.copy(y, out[dst_first : dst_first + heads, dimension - rotary :])
                 T.set_flag("MTE3", "V", 7)
                 T.wait_flag("MTE3", "V", 7)
 
@@ -863,6 +1213,32 @@ def add_shared(rows, width):
 
 
 def split(rows, left, right):
+    total = left + right
+    if total * 2 <= 131072 and left % 16 == 0 and right % 16 == 0:
+
+        @T.prim_func
+        def main_fast(
+            packed: T.Tensor((rows, total), "bfloat16"),
+            first: T.Tensor((rows, left), "bfloat16"),
+            second: T.Tensor((rows, right), "bfloat16"),
+        ):
+            with T.Kernel(20, is_npu=True) as (cid, vid):
+                with T.Scope("V"):
+                    buf = T.alloc_ub((total,), "bfloat16")
+                    aiv = cid * 2 + vid
+                    if aiv < rows:
+                        for step in T.serial(T.ceildiv(rows - aiv, 40)):
+                            row = aiv + step * 40
+                            T.copy(packed[row, :], buf)
+                            T.set_flag("MTE2", "MTE3", 0)
+                            T.wait_flag("MTE2", "MTE3", 0)
+                            T.copy(buf[:left], first[row, :])
+                            T.copy(buf[left:], second[row, :])
+                            T.set_flag("MTE3", "MTE2", 0)
+                            T.wait_flag("MTE3", "MTE2", 0)
+
+        return main_fast.with_attr("orinfer.explicit_sync", True)
+
     block = math.gcd(math.gcd(left, right), 256)
     blocks = (left + right) // block
 

@@ -39,6 +39,588 @@ def _select_chunk_hoisted(
     T.tile.gather(pairs, pair_lanes, gather_offsets, 0)
 
 
+def _causal_topk_lanes64_fast(
+    rows,
+    length,
+    tile_rows,
+    tile_s,
+    chunk_size,
+    query_group,
+    emit_block_scores=False,
+    candidate_block_size=8,
+):
+    """Explicit-sync, ping-pong raw/staging/TopK causal TopK for tile_rows=8, query_group=4, block=4096."""
+    from kernels.ascend.kv_int8 import _contiguous_view
+
+    heads, dimension, block, selected, slots = 32, 128, chunk_size, 512, 64
+    result_stride = 2 * selected + (block // candidate_block_size if emit_block_scores else 0)
+    chunks, lanes = (length + block - 1) // block, tile_s // 2
+    vector_rows = query_group
+    stage_tiles = 4
+    stage_width = stage_tiles * tile_s
+    factor = dimension**-0.5 * heads**-0.5
+
+    @T.prim_func
+    def main(
+        query: T.Tensor((rows * heads, dimension), "int8"),
+        query_scale: T.Tensor((rows, heads), "float16"),
+        keys: T.Tensor((length, dimension), "int8"),
+        key_scale: T.Tensor((length,), "float16"),
+        weights: T.Tensor((rows, heads), "bfloat16"),
+        indices: T.Tensor((rows, 1), "int32"),
+        candidates: T.Tensor((rows, chunks, result_stride), "float32"),
+        cube_workspace: T.Tensor((slots, tile_rows * heads, tile_s), "int32"),
+        score_workspace: T.Tensor((slots, tile_rows, block), "float32"),
+    ):
+        with T.Kernel(slots, is_npu=True) as (cid, vid):
+            work_slots = 20
+            T.reads(
+                query[:, :],
+                query_scale[:, :],
+                keys[:, :],
+                key_scale[:],
+                weights[:, :],
+                indices[:, :],
+                cube_workspace[:, :, :],
+                score_workspace[:, :, :],
+            )
+            T.writes(candidates[:, :, :], cube_workspace[:, :, :], score_workspace[:, :, :])
+            if cid < work_slots:
+                live_chunks = T.max(
+                    1, T.ceildiv(T.min(length, T.max(0, indices[rows - 1, 0])), block)
+                )
+                row_groups = T.ceildiv(rows, tile_rows)
+                total_iters = T.ceildiv(row_groups * live_chunks - cid, work_slots)
+                with T.Scope("C"):
+                    a = T.alloc_L1((tile_rows * heads, dimension), "int8")
+                    b = T.alloc_L1((tile_s, dimension), "int8")
+                    c = T.alloc_L0C((tile_rows * heads, tile_s), "int32")
+                    for iteration in T.serial(total_iters):
+                        logical = cid + iteration * work_slots
+                        chunk = logical // row_groups
+                        first = (logical % row_groups) * tile_rows
+                        valid_rows = T.min(tile_rows, rows - first)
+                        start = chunk * block
+                        valid_keys = T.min(
+                            block,
+                            T.max(0, T.min(length, indices[first + valid_rows - 1, 0]) - start),
+                        )
+                        if valid_keys > 0:
+                            T.copy(
+                                query[first * heads : (first + valid_rows) * heads, :],
+                                a[: valid_rows * heads, :],
+                            )
+                        n_tiles = T.ceildiv(valid_keys, tile_s)
+                        for tile in T.serial(n_tiles):
+                            column = start + tile * tile_s
+                            valid = T.min(tile_s, length - column)
+                            T.copy(keys[column : column + valid, :], b[:valid, :])
+                            T.set_flag("MTE2", "MTE1", 0)
+                            T.wait_flag("MTE2", "MTE1", 0)
+                            T.gemm_v0(a, b, c, transpose_B=True, init=True)
+                            T.set_flag("MTE1", "MTE2", 1)
+                            T.wait_flag("MTE1", "MTE2", 1)
+                            T.set_flag("M", "FIX", 0)
+                            T.wait_flag("M", "FIX", 0)
+                            if tile >= 2:
+                                if tile % 2 == 0:
+                                    T.wait_cross_flag(1)
+                                else:
+                                    T.wait_cross_flag(3)
+                            if tile % 2 == 0:
+                                T.copy(
+                                    c[: valid_rows * heads, :],
+                                    cube_workspace[cid * 2, : valid_rows * heads, :],
+                                )
+                                T.set_cross_flag("FIX", 0)
+                            else:
+                                T.copy(
+                                    c[: valid_rows * heads, :],
+                                    cube_workspace[cid * 2 + 1, : valid_rows * heads, :],
+                                )
+                                T.set_cross_flag("FIX", 2)
+                            T.set_flag("FIX", "M", 1)
+                            T.wait_flag("FIX", "M", 1)
+                        if n_tiles >= 2:
+                            T.wait_cross_flag(1)
+                            T.wait_cross_flag(3)
+                        elif n_tiles == 1:
+                            T.wait_cross_flag(1)
+                with T.Scope("V"):
+                    phase = T.alloc_ub((4 * block,), "int32")
+                    raw_pp = _contiguous_view(phase, (2, vector_rows * heads, lanes))
+                    raw_1row = _contiguous_view(phase, (heads, lanes))
+                    dots = T.alloc_ub((vector_rows * heads, lanes), "float32")
+                    dots_h = _contiguous_view(dots, (heads, vector_rows * lanes))
+                    dots_1row = _contiguous_view(dots, (heads, lanes))
+                    x0 = _contiguous_view(dots, (block,))
+                    qs_exp = T.alloc_ub((vector_rows * heads, lanes), "float32")
+                    qs_exp_1row = _contiguous_view(qs_exp, (heads, lanes))
+                    positions = _contiguous_view(qs_exp, (block,))
+                    scores_stage = T.alloc_ub((2, vector_rows, stage_width), "float32")
+                    qs_half = T.alloc_ub((vector_rows, heads), "float16")
+                    qs_half_1d = _contiguous_view(qs_half, (vector_rows * heads, 1))
+                    qs = T.alloc_ub((vector_rows * heads, 1), "float32")
+                    w_bf = T.alloc_ub((vector_rows, heads), "bfloat16")
+                    w_bf_1d = _contiguous_view(w_bf, (vector_rows * heads, 1))
+                    w_half = T.alloc_ub((vector_rows * heads, 1), "float16")
+                    w = T.alloc_ub((vector_rows * heads, 1), "float32")
+                    ks_half = T.alloc_ub((tile_s,), "float16")
+                    ks = T.alloc_ub((tile_s,), "float32")
+                    total = T.alloc_ub((vector_rows, lanes), "float32")
+                    total_h = _contiguous_view(total, (1, vector_rows * lanes))
+                    total_1row = _contiguous_view(total, (1, lanes))
+                    row_ends = T.alloc_ub((vector_rows,), "int32")
+                    mask = T.alloc_ub((block // 8,), "uint8")
+                    pairs0 = T.alloc_ub((2 * selected,), "float32")
+                    pairs1 = T.alloc_ub((2 * selected,), "float32")
+                    empty_pairs = T.alloc_ub((2 * selected,), "float32")
+                    pair_lanes = T.alloc_ub((2 * selected,), "float32")
+                    gather_offsets = T.alloc_ub((2 * selected,), "uint32")
+                    selected_indices = T.alloc_ub((selected,), "float32")
+                    selected_values = T.alloc_ub((selected,), "float32")
+                    selected_mask = T.alloc_ub((256,), "uint8")
+                    block_maxima = T.alloc_ub(
+                        (block // candidate_block_size if emit_block_scores else 1,), "float32"
+                    )
+                    block_view = _contiguous_view(
+                        x0, (block // candidate_block_size, candidate_block_size)
+                    )
+
+                    halves = _contiguous_view(dots, (2 * selected,))
+                    floor_int = _contiguous_view(phase, (2 * selected,))
+                    floor_float = _contiguous_view(qs_exp, (2 * selected,))
+                    T.tile.createvecindex(pair_lanes, T.float32(0.0))
+                    T.pipe_barrier("V")
+                    T.tile.mul(halves, pair_lanes, 0.5)
+                    T.pipe_barrier("V")
+                    T.tile.cast(floor_int, halves, "CAST_FLOOR", 2 * selected)
+                    T.pipe_barrier("V")
+                    T.tile.cast(floor_float, floor_int, "CAST_NONE", 2 * selected)
+                    T.pipe_barrier("V")
+                    T.tile.mul(halves, floor_float, 2.0)
+                    T.pipe_barrier("V")
+                    T.tile.sub(halves, pair_lanes, halves)
+                    T.pipe_barrier("V")
+                    T.tile.mul(halves, halves, float(selected))
+                    T.pipe_barrier("V")
+                    T.tile.add(halves, halves, floor_float)
+                    T.pipe_barrier("V")
+                    T.tile.mul(halves, halves, 4.0)
+                    T.pipe_barrier("V")
+                    T.tile.cast(floor_int, halves, "CAST_RINT", 2 * selected)
+                    T.pipe_barrier("V")
+                    gather_tmp = T.alloc_ub((2 * selected,), "uint32")
+                    T.reinterpretcast(gather_tmp, floor_int, "uint32_t")
+                    T.copy(gather_tmp, gather_offsets)
+                    T.tile.fill(pair_lanes[:selected], -T.infinity("float32"))
+                    T.tile.fill(pair_lanes[selected:], -1.0)
+                    T.pipe_barrier("V")
+                    T.tile.gather(empty_pairs, pair_lanes, gather_offsets, 0)
+                    T.set_flag("V", "MTE3", 0)
+                    T.wait_flag("V", "MTE3", 0)
+
+                    for item in T.serial(
+                        T.ceildiv(rows * (chunks - live_chunks) - cid * 2 - vid, work_slots * 2)
+                    ):
+                        flat = cid * 2 + vid + item * work_slots * 2
+                        row = flat // T.max(1, chunks - live_chunks)
+                        ch = live_chunks + flat % T.max(1, chunks - live_chunks)
+                        T.copy(empty_pairs, candidates[row, ch, : 2 * selected])
+
+                    for iteration in T.serial(total_iters):
+                        logical = cid + iteration * work_slots
+                        chunk = logical // row_groups
+                        first = (logical % row_groups) * tile_rows
+                        valid_rows = T.min(tile_rows, rows - first)
+                        start = chunk * block
+                        valid_keys = T.min(
+                            block,
+                            T.max(0, T.min(length, indices[first + valid_rows - 1, 0]) - start),
+                        )
+                        my_base = first + vid * vector_rows
+                        my_rows = T.max(0, T.min(vector_rows, rows - my_base))
+                        for r_i in T.serial(my_rows):
+                            row_ends[r_i] = T.min(length, indices[my_base + r_i, 0])
+
+                        if valid_keys > 0 and my_rows > 0:
+                            T.set_flag("V", "MTE2", 0)
+                            T.wait_flag("V", "MTE2", 0)
+                            T.copy(
+                                query_scale[my_base : my_base + my_rows, :], qs_half[:my_rows, :]
+                            )
+                            T.copy(weights[my_base : my_base + my_rows, :], w_bf[:my_rows, :])
+                            T.set_flag("MTE2", "V", 0)
+                            T.wait_flag("MTE2", "V", 0)
+                            T.tile.cast(qs, qs_half_1d, "CAST_NONE", vector_rows * heads)
+                            T.tile.cast(w, w_bf_1d, "CAST_NONE", vector_rows * heads)
+                            T.pipe_barrier("V")
+                            T.tile.mul(w, w, factor)
+                            T.pipe_barrier("V")
+                            T.tile.cast(w_half, w, "CAST_RINT", vector_rows * heads)
+                            T.pipe_barrier("V")
+                            T.tile.cast(w, w_half, "CAST_NONE", vector_rows * heads)
+                            T.pipe_barrier("V")
+                            T.tile.mul(qs, qs, w)
+                            T.pipe_barrier("V")
+                            if my_rows == vector_rows:
+                                T.tile.broadcast(qs_exp, qs, tmp=phase)
+                                T.pipe_barrier("V")
+
+                        n_tiles = T.ceildiv(valid_keys, tile_s)
+                        row0 = vid * vector_rows * heads
+                        for tile in T.serial(n_tiles):
+                            tile_col = start + tile * tile_s
+                            blk = tile // stage_tiles
+                            in_blk = tile % stage_tiles
+                            sbuf = blk % 2
+                            if tile % 2 == 0:
+                                T.wait_cross_flag(0)
+                            else:
+                                T.wait_cross_flag(2)
+                            if my_rows == vector_rows:
+                                live_tile = T.min(tile_s, T.max(0, valid_keys - tile * tile_s))
+                                T.tile.fill(ks_half, 0.0)
+                                T.set_flag("V", "MTE2", 1)
+                                T.wait_flag("V", "MTE2", 1)
+                                if live_tile > 0:
+                                    T.copy(
+                                        key_scale[tile_col : tile_col + live_tile],
+                                        ks_half[:live_tile],
+                                    )
+                                if tile % 2 == 0:
+                                    T.copy(
+                                        cube_workspace[cid * 2, row0 : row0 + 128, 0:64],
+                                        raw_pp[0, :, :],
+                                    )
+                                else:
+                                    T.copy(
+                                        cube_workspace[cid * 2 + 1, row0 : row0 + 128, 0:64],
+                                        raw_pp[0, :, :],
+                                    )
+                                T.set_flag("MTE2", "V", 0)
+                                if tile % 2 == 0:
+                                    T.copy(
+                                        cube_workspace[cid * 2, row0 : row0 + 128, 64:128],
+                                        raw_pp[1, :, :],
+                                    )
+                                else:
+                                    T.copy(
+                                        cube_workspace[cid * 2 + 1, row0 : row0 + 128, 64:128],
+                                        raw_pp[1, :, :],
+                                    )
+                                T.set_flag("MTE2", "V", 1)
+                                if tile % 2 == 0:
+                                    T.set_cross_flag("MTE2", 1)
+                                else:
+                                    T.set_cross_flag("MTE2", 3)
+
+                                if in_blk == 0 and blk >= 2:
+                                    if sbuf == 0:
+                                        T.wait_flag("MTE3", "V", 4)
+                                    else:
+                                        T.wait_flag("MTE3", "V", 5)
+
+                                for half in T.unroll(2):
+                                    T.wait_flag("MTE2", "V", half)
+                                    T.pipe_barrier("V")
+                                    if half == 0:
+                                        T.tile.cast(ks, ks_half, "CAST_NONE", tile_s)
+                                    T.tile.cast(
+                                        dots,
+                                        raw_pp[half, :, :],
+                                        "CAST_RINT",
+                                        vector_rows * heads * lanes,
+                                    )
+                                    T.pipe_barrier("V")
+                                    T.tile.max(dots, dots, 0.0)
+                                    T.pipe_barrier("V")
+                                    T.tile.mul(dots, dots, qs_exp)
+                                    T.pipe_barrier("V")
+                                    T.tile.add(dots_h[0:16, :], dots_h[0:16, :], dots_h[16:32, :])
+                                    T.pipe_barrier("V")
+                                    T.tile.add(dots_h[0:8, :], dots_h[0:8, :], dots_h[8:16, :])
+                                    T.pipe_barrier("V")
+                                    T.tile.add(dots_h[0:4, :], dots_h[0:4, :], dots_h[4:8, :])
+                                    T.pipe_barrier("V")
+                                    T.tile.add(dots_h[0:2, :], dots_h[0:2, :], dots_h[2:4, :])
+                                    T.pipe_barrier("V")
+                                    T.tile.add(total_h[0, :], dots_h[0, :], dots_h[1, :])
+                                    T.pipe_barrier("V")
+                                    st_off = in_blk * tile_s + half * lanes
+                                    for r_i in T.unroll(vector_rows):
+                                        T.tile.mul(
+                                            scores_stage[sbuf, r_i, st_off : st_off + lanes],
+                                            total[r_i, :],
+                                            ks[half * lanes : (half + 1) * lanes],
+                                        )
+                                if in_blk == stage_tiles - 1 or tile == n_tiles - 1:
+                                    if sbuf == 0:
+                                        T.set_flag("V", "MTE3", 4)
+                                        T.wait_flag("V", "MTE3", 4)
+                                    else:
+                                        T.set_flag("V", "MTE3", 5)
+                                        T.wait_flag("V", "MTE3", 5)
+                                    for r_i in T.serial(vector_rows):
+                                        T.copy(
+                                            scores_stage[sbuf, r_i, :],
+                                            score_workspace[
+                                                cid,
+                                                vid * vector_rows + r_i,
+                                                blk * stage_width : (blk + 1) * stage_width,
+                                            ],
+                                        )
+                                    if (blk + 2) * stage_tiles < n_tiles:
+                                        if sbuf == 0:
+                                            T.set_flag("MTE3", "V", 4)
+                                        else:
+                                            T.set_flag("MTE3", "V", 5)
+                            elif my_rows > 0:
+                                live_tile = T.min(tile_s, T.max(0, valid_keys - tile * tile_s))
+                                T.tile.fill(ks_half, 0.0)
+                                T.set_flag("V", "MTE2", 1)
+                                T.wait_flag("V", "MTE2", 1)
+                                if live_tile > 0:
+                                    T.copy(
+                                        key_scale[tile_col : tile_col + live_tile],
+                                        ks_half[:live_tile],
+                                    )
+                                T.set_flag("MTE2", "V", 1)
+                                T.wait_flag("MTE2", "V", 1)
+                                T.tile.cast(ks, ks_half, "CAST_NONE", tile_s)
+                                T.pipe_barrier("V")
+                                for r_i in T.serial(my_rows):
+                                    T.tile.broadcast(
+                                        qs_exp_1row,
+                                        qs[r_i * heads : (r_i + 1) * heads, :],
+                                        tmp=phase,
+                                    )
+                                    T.pipe_barrier("V")
+                                    for half in T.unroll(2):
+                                        T.set_flag("V", "MTE2", 0)
+                                        T.wait_flag("V", "MTE2", 0)
+                                        if tile % 2 == 0:
+                                            T.copy(
+                                                cube_workspace[
+                                                    cid * 2,
+                                                    row0 + r_i * heads : row0 + (r_i + 1) * heads,
+                                                    half * lanes : (half + 1) * lanes,
+                                                ],
+                                                raw_1row,
+                                            )
+                                        else:
+                                            T.copy(
+                                                cube_workspace[
+                                                    cid * 2 + 1,
+                                                    row0 + r_i * heads : row0 + (r_i + 1) * heads,
+                                                    half * lanes : (half + 1) * lanes,
+                                                ],
+                                                raw_1row,
+                                            )
+                                        T.set_flag("MTE2", "V", 0)
+                                        T.wait_flag("MTE2", "V", 0)
+                                        T.tile.cast(dots_1row, raw_1row, "CAST_RINT", heads * lanes)
+                                        T.pipe_barrier("V")
+                                        T.tile.max(dots_1row, dots_1row, 0.0)
+                                        T.pipe_barrier("V")
+                                        T.tile.mul(dots_1row, dots_1row, qs_exp_1row)
+                                        T.pipe_barrier("V")
+                                        T.tile.add(
+                                            dots_1row[0:16, :],
+                                            dots_1row[0:16, :],
+                                            dots_1row[16:32, :],
+                                        )
+                                        T.pipe_barrier("V")
+                                        T.tile.add(
+                                            dots_1row[0:8, :],
+                                            dots_1row[0:8, :],
+                                            dots_1row[8:16, :],
+                                        )
+                                        T.pipe_barrier("V")
+                                        T.tile.add(
+                                            dots_1row[0:4, :],
+                                            dots_1row[0:4, :],
+                                            dots_1row[4:8, :],
+                                        )
+                                        T.pipe_barrier("V")
+                                        T.tile.add(
+                                            dots_1row[0:2, :],
+                                            dots_1row[0:2, :],
+                                            dots_1row[2:4, :],
+                                        )
+                                        T.pipe_barrier("V")
+                                        T.tile.add(
+                                            total_1row[0, :], dots_1row[0, :], dots_1row[1, :]
+                                        )
+                                        T.pipe_barrier("V")
+                                        T.tile.mul(
+                                            total_1row[0, :],
+                                            total_1row[0, :],
+                                            ks[half * lanes : (half + 1) * lanes],
+                                        )
+                                        T.set_flag("V", "MTE3", 4)
+                                        T.wait_flag("V", "MTE3", 4)
+                                        T.copy(
+                                            total_1row[0, :],
+                                            score_workspace[
+                                                cid,
+                                                vid * vector_rows + r_i,
+                                                tile * tile_s + half * lanes : tile * tile_s
+                                                + (half + 1) * lanes,
+                                            ],
+                                        )
+                                        T.set_flag("MTE3", "V", 4)
+                                        T.wait_flag("MTE3", "V", 4)
+                                if tile % 2 == 0:
+                                    T.set_cross_flag("MTE2", 1)
+                                else:
+                                    T.set_cross_flag("MTE2", 3)
+                            else:
+                                if tile % 2 == 0:
+                                    T.set_cross_flag("MTE2", 1)
+                                else:
+                                    T.set_cross_flag("MTE2", 3)
+
+                        if n_tiles > 0:
+                            T.pipe_barrier("ALL")
+                        if valid_keys > 0 and my_rows > 0 and row_ends[0] - start < block:
+                            T.tile.createvecindex(positions, T.float32(0.0))
+                            T.pipe_barrier("V")
+
+                        for r_i in T.serial(my_rows):
+                            row = my_base + r_i
+                            valid = T.min(block, T.max(0, row_ends[r_i] - start))
+                            pbuf = r_i % 2
+                            if valid > 0:
+                                T.set_flag("V", "MTE2", 6)
+                                T.wait_flag("V", "MTE2", 6)
+                                T.copy(score_workspace[cid, vid * vector_rows + r_i, :], x0)
+                                T.set_flag("MTE2", "V", 6)
+                                T.wait_flag("MTE2", "V", 6)
+                                if valid < block:
+                                    T.tile.compare(mask, positions, T.cast(valid, "float32"), "LT")
+                                    T.pipe_barrier("V")
+                                    T.tile.select(
+                                        x0,
+                                        mask,
+                                        x0,
+                                        -T.infinity("float32"),
+                                        "VSEL_TENSOR_SCALAR_MODE",
+                                    )
+                                    T.pipe_barrier("V")
+                                if emit_block_scores:
+                                    T.reduce_max(block_view, block_maxima, dim=1)
+                                    T.set_flag("V", "MTE3", 7)
+                                    T.wait_flag("V", "MTE3", 7)
+                                    T.copy(block_maxima, candidates[row, chunk, 2 * selected :])
+                                    T.set_flag("MTE3", "V", 7)
+                                    T.wait_flag("MTE3", "V", 7)
+                                if r_i >= 2:
+                                    if pbuf == 0:
+                                        T.wait_flag("MTE3", "V", 2)
+                                    else:
+                                        T.wait_flag("MTE3", "V", 3)
+                                if pbuf == 0:
+                                    if valid <= 512:
+                                        T.tile.topk(pairs0, x0, selected, 512, tmp=phase)
+                                    elif valid <= 1024:
+                                        T.tile.topk(pairs0, x0, selected, 1024, tmp=phase)
+                                    elif valid <= 2048:
+                                        T.tile.topk(pairs0, x0, selected, 2048, tmp=phase)
+                                    else:
+                                        T.tile.topk(pairs0, x0, selected, block, tmp=phase)
+                                    T.pipe_barrier("V")
+                                    T.tile.gather_mask(selected_indices, pairs0, "P1010")
+                                    T.tile.gather_mask(selected_values, pairs0, "P0101")
+                                else:
+                                    if valid <= 512:
+                                        T.tile.topk(pairs1, x0, selected, 512, tmp=phase)
+                                    elif valid <= 1024:
+                                        T.tile.topk(pairs1, x0, selected, 1024, tmp=phase)
+                                    elif valid <= 2048:
+                                        T.tile.topk(pairs1, x0, selected, 2048, tmp=phase)
+                                    else:
+                                        T.tile.topk(pairs1, x0, selected, block, tmp=phase)
+                                    T.pipe_barrier("V")
+                                    T.tile.gather_mask(selected_indices, pairs1, "P1010")
+                                    T.tile.gather_mask(selected_values, pairs1, "P0101")
+                                T.pipe_barrier("V")
+                                T.tile.add(
+                                    selected_indices,
+                                    selected_indices,
+                                    T.cast(start, "float32"),
+                                )
+                                if valid < selected:
+                                    T.tile.compare(
+                                        selected_mask,
+                                        selected_values,
+                                        -T.infinity("float32"),
+                                        "GT",
+                                    )
+                                    T.pipe_barrier("V")
+                                    T.tile.select(
+                                        selected_indices,
+                                        selected_mask,
+                                        selected_indices,
+                                        -1.0,
+                                        "VSEL_TENSOR_SCALAR_MODE",
+                                    )
+                                T.pipe_barrier("V")
+                                T.copy(selected_values, pair_lanes[:selected])
+                                T.copy(selected_indices, pair_lanes[selected:])
+                                T.pipe_barrier("V")
+                                if pbuf == 0:
+                                    T.tile.gather(pairs0, pair_lanes, gather_offsets, 0)
+                                    T.set_flag("V", "MTE3", 2)
+                                    T.wait_flag("V", "MTE3", 2)
+                                    T.copy(pairs0, candidates[row, chunk, : 2 * selected])
+                                    if r_i + 2 < my_rows:
+                                        T.set_flag("MTE3", "V", 2)
+                                else:
+                                    T.tile.gather(pairs1, pair_lanes, gather_offsets, 0)
+                                    T.set_flag("V", "MTE3", 3)
+                                    T.wait_flag("V", "MTE3", 3)
+                                    T.copy(pairs1, candidates[row, chunk, : 2 * selected])
+                                    if r_i + 2 < my_rows:
+                                        T.set_flag("MTE3", "V", 3)
+                            else:
+                                if r_i >= 2:
+                                    if pbuf == 0:
+                                        T.wait_flag("MTE3", "V", 2)
+                                    else:
+                                        T.wait_flag("MTE3", "V", 3)
+                                T.copy(empty_pairs, candidates[row, chunk, : 2 * selected])
+                                if r_i + 2 < my_rows:
+                                    if pbuf == 0:
+                                        T.set_flag("MTE3", "V", 2)
+                                    else:
+                                        T.set_flag("MTE3", "V", 3)
+                                if emit_block_scores:
+                                    T.tile.fill(block_maxima, -T.infinity("float32"))
+                                    T.set_flag("V", "MTE3", 7)
+                                    T.wait_flag("V", "MTE3", 7)
+                                    T.copy(block_maxima, candidates[row, chunk, 2 * selected :])
+                                    T.set_flag("MTE3", "V", 7)
+                                    T.wait_flag("MTE3", "V", 7)
+                        if my_rows > 0:
+                            T.pipe_barrier("ALL")
+
+    return (
+        main.with_attr("orinfer.coupled_resources", True)
+        .with_attr("orinfer.explicit_cross_sync", True)
+        .with_attr("orinfer.explicit_sync", True)
+        .with_attr(
+            "orinfer.component_sources",
+            [
+                "kernels/ascend/indexer_cube.py",
+                "kernels/ascend/topk.py",
+                "kernels/ascend/candidate.py",
+                "kernels/ascend/kv_int8.py",
+            ],
+        )
+    )
+
+
 def _causal_topk_grouped_fast(
     rows,
     length,
@@ -50,6 +632,17 @@ def _causal_topk_grouped_fast(
     candidate_block_size=8,
 ):
     """Key-stationary, Cube/TopK-decoupled, reduce_sum-accelerated causal TopK."""
+    if tile_rows == 8 and query_group == 4 and tile_s == 128 and chunk_size == 4096:
+        return _causal_topk_lanes64_fast(
+            rows,
+            length,
+            tile_rows,
+            tile_s,
+            chunk_size,
+            query_group,
+            emit_block_scores=emit_block_scores,
+            candidate_block_size=candidate_block_size,
+        )
     from kernels.ascend.indexer_cube import weighted_head_sum
     from kernels.ascend.kv_int8 import _contiguous_view
 

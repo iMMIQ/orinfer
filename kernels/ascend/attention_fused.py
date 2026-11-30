@@ -368,6 +368,7 @@ def selected_int8(
     overlap_qk=False,
     rows_per_cta=1,
     cross_row_pipe=False,
+    balanced_ctas=0,
 ):
     """One paired-core selected-KV gather/QK/softmax/PV invocation per query.
 
@@ -389,8 +390,11 @@ def selected_int8(
         raise ValueError("Invalid selected attention cache/reuse geometry")
     if long_selected not in (128, 512):
         raise ValueError("Selected long KV must contain128or512slots")
-    if rows_per_cta < 1 or (cross_row_pipe and (rows_per_cta < 2 or not direct_bf16)):
-        raise ValueError("Cross-row attention pipeline requires rows_per_cta >= 2 and direct_bf16")
+    balanced = balanced_ctas > 0
+    if rows_per_cta < 1 or balanced_ctas < 0:
+        raise ValueError("Selected attention rows_per_cta must be >= 1 and balanced_ctas >= 0")
+    if cross_row_pipe and (not direct_bf16 or (not balanced and rows_per_cta < 2)):
+        raise ValueError("Cross-row attention pipeline requires grouped rows and direct_bf16")
     padded_heads = (heads + 15) // 16 * 16
     dimension, tile_k = 512, 128
     if tile_d not in (128, 256) or pv_l0_k not in (64, 128):
@@ -410,8 +414,12 @@ def selected_int8(
         overlap_qk and (not reuse_long) and (tile_k % (2 * tile_slots) == 0) and (selected > tile_k)
     )
     reuse_overlap = overlap_qk and reuse_long and (selected > tile_k)
-    grouped = rows_per_cta > 1
-    grid_extent = T.ceildiv(rows, rows_per_cta) if grouped else rows
+    grouped = balanced or rows_per_cta > 1
+    grid_extent = (
+        T.min(balanced_ctas, rows)
+        if balanced
+        else (T.ceildiv(rows, rows_per_cta) if grouped else rows)
+    )
 
     @T.macro
     def run(
@@ -457,8 +465,16 @@ def selected_int8(
                 output_workspace[0:rows, :, :],
             )
             if grouped:
-                base_row = cid * rows_per_cta
-                cnt = T.min(rows_per_cta, T.max(0, rows - base_row))
+                base_row = (
+                    cid * (rows // balanced_ctas) + T.min(cid, rows % balanced_ctas)
+                    if balanced
+                    else cid * rows_per_cta
+                )
+                cnt = (
+                    (rows // balanced_ctas) + T.if_then_else(cid < (rows % balanced_ctas), 1, 0)
+                    if balanced
+                    else T.min(rows_per_cta, T.max(0, rows - base_row))
+                )
                 if cnt > 0:
                     steps = (cnt + 1) if cross_row_pipe else cnt
                     with T.Scope("C"):

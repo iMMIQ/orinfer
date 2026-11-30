@@ -52,12 +52,16 @@ struct RoundMetrics<'a> {
 impl Runtime {
     /// Fill unused verification bucket slack (pad_slot rows) with extra verified
     /// drafts from the already-computed parallel draft block at zero extra NPU cost.
+    /// Applies to both pure-verification buckets and mixed producer+decoder Tail
+    /// buckets (<= 127) where bucket_selection would otherwise pad the same rows.
     fn expand_verify_bucket_slack(
         &self,
         depths: &mut [usize],
         maxima: &[usize],
         feedback: &[&Feedback],
         capacity: usize,
+        mixed: bool,
+        row_budget: usize,
     ) -> bool {
         let Some(&max_depth) = depths.iter().max() else {
             return false;
@@ -81,9 +85,12 @@ impl Runtime {
             .batch
             .as_ref()
             .map_or(capacity, |c| c.output_capacity());
-        let target = packet::bucket_verify_rows(total)
-            .min(capacity)
-            .min(output_cap);
+        let bucket = if mixed {
+            packet::bucket_mixed_decoder_rows(total)
+        } else {
+            packet::bucket_verify_rows(total)
+        };
+        let target = bucket.min(capacity).min(output_cap).min(row_budget);
         if total > 127 || target <= total {
             return false;
         }
@@ -603,10 +610,13 @@ impl Runtime {
             costs: &self.prefill_costs,
             capacity,
         };
-        let ceiling_s = options.prefill_budget_ms / 1000.;
+        let ceiling_s = self.mixed_prefill_ceiling_s(options);
         let mut budgets = BTreeMap::<(usize, usize, bool), usize>::new();
         let mut retained_cache = BTreeMap::<Vec<usize>, (Layout, super::super::batch::Key)>::new();
         let mut verification_budget = |rows: &[usize]| {
+            if baseline.prefill_rows == 0 {
+                return baseline.budget;
+            }
             let mut sum = 0usize;
             let mut max_decode_context = 0usize;
             let mut any_needs_logits = false;
@@ -726,12 +736,74 @@ impl Runtime {
             },
         )?;
         let mut depths = allocation.depths;
-        let expanded_bucket = baseline.prefill_rows == 0
-            && self.expand_verify_bucket_slack(&mut depths, &maxima, &feedback, capacity);
         for (&i, &depth) in indices.iter().zip(&depths) {
             decode_rows[i] = depth + 1;
         }
-        let packet_budget = verification_budget(&decode_rows);
+        let mut packet_budget = verification_budget(&decode_rows);
+        let expanded_bucket = if baseline.prefill_rows == 0 {
+            let expanded = self.expand_verify_bucket_slack(
+                &mut depths,
+                &maxima,
+                &feedback,
+                capacity,
+                false,
+                row_budget,
+            );
+            if expanded {
+                for (&i, &depth) in indices.iter().zip(&depths) {
+                    decode_rows[i] = depth + 1;
+                }
+                packet_budget = verification_budget(&decode_rows);
+            }
+            expanded
+        } else if keep > 0 {
+            // On mixed producer-only packets (no final prompt window), fill unused
+            // MIXED_DECODER_BUCKETS pad slack with extra verified drafts as long as
+            // the mixed packet budget does not shrink.
+            let (_, selected_now) = packet::select_rows(
+                requests,
+                &baseline.order,
+                Some(&decode_rows),
+                packet_budget,
+                keep,
+                capacity,
+            );
+            let has_final_prompt = selected_now.iter().any(|&(i, count)| {
+                let r = &requests[i];
+                r.prefilling && r.offset + count == r.input.len()
+            });
+            if !has_final_prompt {
+                let mut candidate_depths = depths.clone();
+                if self.expand_verify_bucket_slack(
+                    &mut candidate_depths,
+                    &maxima,
+                    &feedback,
+                    capacity,
+                    true,
+                    row_budget,
+                ) {
+                    let mut candidate_rows = decode_rows.clone();
+                    for (&i, &depth) in indices.iter().zip(&candidate_depths) {
+                        candidate_rows[i] = depth + 1;
+                    }
+                    let candidate_budget = verification_budget(&candidate_rows);
+                    if candidate_budget >= packet_budget {
+                        depths = candidate_depths;
+                        decode_rows = candidate_rows;
+                        packet_budget = candidate_budget;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let retained_work =
             if let Some(reference) = allocation.reference.filter(|_| !expanded_bucket) {
                 if super::super::diag().dspark_policy_trace {
@@ -797,6 +869,34 @@ impl Runtime {
             .find(|&block| block >= maximum)
             .ok_or("Missing DSpark block capacity")?;
         let depths = selected.iter().copied().collect::<BTreeMap<_, _>>();
+        // Kick off Layer-1 Engram host-RAM prefetch for any un-cached prefill window
+        // before launching the 5.5ms DSpark draft so RAM gathers overlap the draft pass.
+        if mixed {
+            for &(i, _) in &baseline.selected {
+                let r = &requests[i];
+                if !r.prefilling || r.offset >= r.input.len() {
+                    continue;
+                }
+                if r.pending_images
+                    .front()
+                    .is_some_and(|image| image.start <= r.offset)
+                {
+                    continue;
+                }
+                let covered = self.input_windows.iter().any(|w| {
+                    w.owner == r.slot && r.offset >= w.offset && r.offset < w.offset + w.rows
+                });
+                if !covered
+                    && let Some(window) = self.team.forecast_input(r.slot, r.offset, &r.input)
+                {
+                    window.start();
+                    if self.input_windows.len() >= 8 {
+                        self.input_windows.remove(0);
+                    }
+                    self.input_windows.push(window);
+                }
+            }
+        }
         let DraftOutcome {
             proposals,
             timing: draft_timing,

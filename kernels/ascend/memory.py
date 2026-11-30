@@ -436,6 +436,64 @@ def scatter_rows(rows, table_rows, width, dtype="bfloat16", index_dtype="int64")
 
 def dequant_rows(rows, width, group=32):
     groups = width // group
+    if width <= 512 and group == 32 and groups * 4 % 32 == 0:
+        tile_rows = 16 if width <= 256 else 8
+        total_elems = tile_rows * width
+
+        @T.prim_func
+        def main_gather(
+            values: T.Tensor((rows, width), "int8"),
+            scales: T.Tensor((rows, groups), "float32"),
+            out: T.Tensor((rows, width), "bfloat16"),
+        ):
+            with T.Kernel(20, is_npu=True) as (cid, vid):
+                q = T.alloc_ub((tile_rows, width), "int8")
+                q_flat = T.alloc_ub((total_elems,), "int8")
+                half_values = T.alloc_ub((total_elems,), "float16")
+                a = T.alloc_ub((total_elems,), "float32")
+                scale = T.alloc_ub((tile_rows, groups), "float32")
+                s_flat = T.alloc_ub((tile_rows * groups,), "float32")
+                s_bcast = T.alloc_ub((total_elems,), "float32")
+                idx_f = T.alloc_ub((total_elems,), "float32")
+                idx_i = T.alloc_ub((total_elems,), "int32")
+                gather_idx = T.alloc_ub((total_elems,), "uint32")
+                y = T.alloc_ub((tile_rows, width), "bfloat16")
+                y_flat = T.alloc_ub((total_elems,), "bfloat16")
+                T.reinterpretcast(q_flat, q, "int8_t")
+                T.reinterpretcast(s_flat, scale, "float")
+                T.reinterpretcast(y_flat, y, "bfloat16_t")
+                T.tile.createvecindex(idx_f, T.float32(0.0))
+                T.tile.mul(idx_f, idx_f, T.float32(1.0 / float(group)))
+                T.tile.cast(idx_i, idx_f, "CAST_FLOOR", total_elems)
+                T.tile.cast(idx_f, idx_i, "CAST_NONE", total_elems)
+                T.tile.mul(idx_f, idx_f, T.float32(4.0))
+                T.tile.cast(idx_i, idx_f, "CAST_RINT", total_elems)
+                T.reinterpretcast(gather_idx, idx_i, "uint32_t")
+                aiv = cid * 2 + vid
+                tiles = T.ceildiv(rows, tile_rows)
+                if aiv < tiles:
+                    for step in T.serial(T.ceildiv(tiles - aiv, 40)):
+                        first = (aiv + step * 40) * tile_rows
+                        valid = T.min(tile_rows, rows - first)
+                        T.copy(values[first : first + valid, :], q[:valid, :])
+                        T.copy(scales[first : first + valid, :], scale[:valid, :])
+                        T.set_flag("MTE2", "V", 6)
+                        T.wait_flag("MTE2", "V", 6)
+                        T.tile.cast(half_values, q_flat, "CAST_NONE", total_elems)
+                        T.tile.cast(a, half_values, "CAST_NONE", total_elems)
+                        T.tile.gather(s_bcast, s_flat, gather_idx, 0)
+                        T.tile.mul(a, a, s_bcast)
+                        T.tile.cast(y_flat, a, "CAST_RINT", total_elems)
+                        T.set_flag("V", "MTE3", 6)
+                        T.wait_flag("V", "MTE3", 6)
+                        T.copy(y[:valid, :], out[first : first + valid, :])
+                        T.set_flag("MTE3", "V", 7)
+                        T.wait_flag("MTE3", "V", 7)
+                        T.set_flag("V", "MTE2", 7)
+                        T.wait_flag("V", "MTE2", 7)
+
+        return main_gather
+
     tile_rows = 8 if width <= 512 and groups * 4 % 32 == 0 else 1
 
     @T.prim_func

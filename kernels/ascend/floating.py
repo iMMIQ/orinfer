@@ -81,10 +81,16 @@ def partials(
         raise ValueError("Floating pipeline requires enough K/part iterations for its stages")
     if max(1, pipeline_stages) * block_k * (tile_m + tile_n) * 2 > 524032:
         raise ValueError("Floating pipeline exceeds the A2 L1 allocation")
-    variance_chunk = math.gcd(reduction // splits, 256)
+    slice_k = reduction // splits
+    variance_chunk = math.gcd(slice_k, 256)
     if variance_rows not in (1, 8, 16):
         raise ValueError("Variance row tile must be 1, 8 or 16")
     batch_rows = min(variance_rows, tile_m // 2)
+    if not variance_prefetch:
+        for candidate in (1024, 512):
+            if slice_k % candidate == 0 and batch_rows * candidate * 6 <= 131072:
+                variance_chunk = candidate
+                break
 
     @T.prim_func
     def main(
@@ -172,10 +178,9 @@ def partials(
                 with T.Scope("V"):
                     xb = T.alloc_ub((batch_rows, variance_chunk), "bfloat16")
                     bank = T.alloc_ub(
-                        (batch_rows, reduction // splits if variance_prefetch else 16), "bfloat16"
+                        (batch_rows, slice_k if variance_prefetch else 16), "bfloat16"
                     )
                     x = T.alloc_ub((batch_rows, variance_chunk), "float32")
-                    square = T.alloc_ub((batch_rows, variance_chunk), "float32")
                     partial = T.alloc_ub((batch_rows, 1), "float32")
                     total = T.alloc_ub((batch_rows, 1), "float32")
                     padded = T.alloc_ub((batch_rows, 8), "float32")
@@ -183,6 +188,14 @@ def partials(
                     row_f = T.alloc_ub((batch_rows * 8,), "float32")
                     row_i = T.alloc_ub((batch_rows * 8,), "int32")
                     mask = T.alloc_ub((batch_rows,), "uint8")
+                    if batch_rows > 1:
+                        # Build the aligned eight-lane suffix mask once per core.
+                        T.tile.createvecindex(lane, 0.0)
+                        T.tile.mul(row_f, lane, 0.125)
+                        T.tile.cast(row_i, row_f, "CAST_FLOOR", batch_rows * 8)
+                        T.tile.cast(row_f, row_i, "CAST_NONE", batch_rows * 8)
+                        T.tile.mul(row_f, row_f, 8.0)
+                        T.tile.compare(mask, lane, row_f, "EQ")
                     for part in T.serial(tile_m // (2 * batch_rows)):
                         row = first + vid * (tile_m // 2) + part * batch_rows
                         if row < rows:
@@ -193,13 +206,12 @@ def partials(
                                     activation[
                                         0,
                                         row : row + valid_rows,
-                                        split_id * (reduction // splits) : (split_id + 1)
-                                        * (reduction // splits),
+                                        split_id * slice_k : (split_id + 1) * slice_k,
                                     ],
-                                    bank,
+                                    bank[:valid_rows, :],
                                 )
-                            for k in T.serial(reduction // splits // variance_chunk):
-                                column = split_id * (reduction // splits) + k * variance_chunk
+                            for k in T.serial(slice_k // variance_chunk):
+                                column = split_id * slice_k + k * variance_chunk
                                 if variance_prefetch:
                                     T.copy(
                                         bank[:, k * variance_chunk : (k + 1) * variance_chunk], xb
@@ -211,11 +223,11 @@ def partials(
                                             row : row + valid_rows,
                                             column : column + variance_chunk,
                                         ],
-                                        xb,
+                                        xb[:valid_rows, :],
                                     )
                                 T.tile.cast(x, xb, "CAST_NONE", batch_rows * variance_chunk)
-                                T.tile.mul(square, x, x)
-                                T.reduce_sum(square, partial, dim=1)
+                                T.tile.mul(x, x, x)
+                                T.reduce_sum(x, partial, dim=1)
                                 T.tile.add(total, total, partial)
                             if batch_rows == 1:
                                 T.copy(
@@ -225,12 +237,6 @@ def partials(
                                 # Each row stores a complete aligned eight-lane
                                 # suffix: variance followed by reserved zeros.
                                 T.tile.broadcast(padded, total)
-                                T.tile.createvecindex(lane, 0.0)
-                                T.tile.mul(row_f, lane, 0.125)
-                                T.tile.cast(row_i, row_f, "CAST_FLOOR", batch_rows * 8)
-                                T.tile.cast(row_f, row_i, "CAST_NONE", batch_rows * 8)
-                                T.tile.mul(row_f, row_f, 8.0)
-                                T.tile.compare(mask, lane, row_f, "EQ")
                                 T.tile.select(padded, mask, padded, 0.0, "VSEL_TENSOR_SCALAR_MODE")
                                 T.copy(
                                     padded[:valid_rows, :],

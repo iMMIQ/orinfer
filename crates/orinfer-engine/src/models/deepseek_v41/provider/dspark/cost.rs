@@ -244,6 +244,14 @@ impl Model {
             .map(|&(replay, _)| replay)
             .unwrap_or(false);
         self.predict_mode(stage, block, full, work, replay)
+            .or_else(|| {
+                (!replay && !self.modes.contains_key(&(requested, work.rows)))
+                    .then(|| {
+                        self.predict_mode(stage, block, full, work, true)
+                            .filter(|p| p.observations > 0)
+                    })
+                    .flatten()
+            })
     }
     pub fn profiled(&self, stage: Stage, block: usize, full: bool, work: Work) -> bool {
         let group = family(stage, block, full, work);
@@ -256,17 +264,27 @@ impl Model {
     /// confirm this batch's ordinary cost without repeating full warmup.
     pub fn has_calibrated_neighbor(&self, stage: Stage, full: bool, work: Work) -> bool {
         let requested = family(stage, 0, full, work);
+        let is_mixed_target = stage == Stage::Target && requested.3 && work.rows >= 128;
+        let max_ctx_diff = if is_mixed_target {
+            4
+        } else if stage == Stage::Decode {
+            3
+        } else {
+            1
+        };
+        let max_prefill_diff = if is_mixed_target { 32 } else { 2 };
         self.cells.iter().any(|(Key(f, rows, _, _), cell)| {
             f.0 == stage
                 && f.1 == 0
-                && f.2 == full
+                && (is_mixed_target || f.2 == full)
                 && f.3 == requested.3
                 && cell.time.samples() >= crate::mtp::adaptive::HOT_SAMPLES
                 && (*rows >= 128) == (work.rows >= 128)
-                && work.rows <= rows.saturating_mul(2)
-                && *rows <= work.rows.saturating_mul(2)
-                && f.4.ilog2().abs_diff(requested.4.ilog2()) <= 1
-                && f.5.abs_diff(requested.5) <= 2
+                && (is_mixed_target
+                    || (work.rows <= rows.saturating_mul(2)
+                        && *rows <= work.rows.saturating_mul(2)))
+                && f.4.ilog2().abs_diff(requested.4.ilog2()) <= max_ctx_diff
+                && f.5.abs_diff(requested.5) <= max_prefill_diff
         })
     }
     /// Actual local observations; LRU eviction keeps the bounded surface able

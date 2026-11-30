@@ -5,7 +5,7 @@ use orinfer_engine::{
     model::{AdmissionInput, GenerationInput, RequestState},
     scheduler,
 };
-use std::{collections::VecDeque, sync::atomic::AtomicUsize};
+use std::{collections::VecDeque, sync::atomic::AtomicUsize, time::Duration};
 
 const MAX_COMPLETED_MAILBOXES: usize = 512;
 
@@ -464,19 +464,23 @@ pub(super) fn worker(
     let mut output_lengths = scheduler::OutputLengths::default();
     let defer_output = std::env::var("ORINFER_ASYNC_OUTPUT").as_deref() != Ok("0");
     let mut output_pipeline = pipeline::Statistics::default();
+    let mut last_stats_publish = Instant::now();
+    let mut last_published_active = 0usize;
     loop {
         if shutdown.load(Ordering::Relaxed) || !lifecycle.is_ready() {
             break;
         }
         completed.retain_mut(|box_| box_.flush() && !box_.pending.is_empty());
         receive_waiting(&mut waiting, &mut jobs);
-        let barrier = !waiting.is_empty()
-            || active.iter().any(|a| {
-                a.finished()
-                    || a.request.has_pending_host_images()
-                    || (a.request.is_prefilling()
-                        && !a.output.mailbox.job.prepared.audios.is_empty())
-            });
+        // Do not force synchronous output drains on every iteration solely
+        // because deferred cold prompts sit in `waiting`; only drain ahead of
+        // actual admission (inside the admission loop) or for finished/media
+        // requests so steady-state token decoding stays overlapped in maintenance.
+        let media_barrier = active.iter().any(|a| {
+            a.finished()
+                || a.request.has_pending_host_images()
+                || (a.request.is_prefilling() && !a.output.mailbox.job.prepared.audios.is_empty())
+        });
         for a in &mut active {
             if !a.output.mailbox.flush()
                 || a.output.mailbox.failed
@@ -484,10 +488,7 @@ pub(super) fn worker(
             {
                 a.output.ending = Some(Ending::Cancelled);
             }
-            // Admission can restore a long prefix or prepare an encoder. Do
-            // not hold a completed response behind that work. Pending state
-            // belongs to this request, never to an index in the active vector.
-            if barrier || a.finished() {
+            if media_barrier || a.finished() {
                 a.output.drain(false, codec, model_id, &mut output_pipeline);
             }
         }
@@ -548,6 +549,7 @@ pub(super) fn worker(
         let mut admitted_count = 0;
         let mut cached_count = 0;
         let mut cold_deferrals = 0;
+        let mut drained_for_admission = media_barrier;
         let cold_prompt_capacity = if latency {
             model.latency_prefill_capacity()
         } else {
@@ -741,6 +743,14 @@ pub(super) fn worker(
                 };
                 match model.can_admit_borrowed(&probe, &options) {
                     Ok(true) => {
+                        // Drain any deferred output deltas once before the first
+                        // actual prefix restore/owner startup in this round.
+                        if !drained_for_admission {
+                            for a in &mut active {
+                                a.output.drain(false, codec, model_id, &mut output_pipeline);
+                            }
+                            drained_for_admission = true;
+                        }
                         let mut job = waiting.remove(i);
                         if memory_guard.as_ref() == Some(&job.id) {
                             memory_guard = None;
@@ -970,6 +980,20 @@ pub(super) fn worker(
                     }
                 }
             }
+            if active.len() != last_published_active
+                || last_stats_publish.elapsed() >= Duration::from_millis(100)
+            {
+                let after = model.scheduler_statistics();
+                if let Ok(mut statistics) = activity.statistics.lock() {
+                    *statistics = after;
+                }
+                if let Ok(mut statistics) = activity.output_pipeline.lock() {
+                    *statistics = output_pipeline.clone();
+                }
+                last_stats_publish = Instant::now();
+                last_published_active = active.len();
+            }
+        } else if waiting.is_empty() && completed.is_empty() {
             let after = model.scheduler_statistics();
             if let Ok(mut statistics) = activity.statistics.lock() {
                 *statistics = after;
@@ -977,7 +1001,8 @@ pub(super) fn worker(
             if let Ok(mut statistics) = activity.output_pipeline.lock() {
                 *statistics = output_pipeline.clone();
             }
-        } else if waiting.is_empty() && completed.is_empty() {
+            last_stats_publish = Instant::now();
+            last_published_active = 0;
             let Some(job) = jobs.blocking_recv() else {
                 break;
             };

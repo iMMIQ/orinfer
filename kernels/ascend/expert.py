@@ -165,25 +165,33 @@ def gather_split(rows, table_rows, width, experts, table_stride=0, slots=20):
                                 T.copy(table[index, :width], x)
                                 T.copy(scales[index : index + 1], scale[:1])
                                 T.set_flag("MTE2", "V", 3)
-                                T.wait_flag("MTE2", "V", 3)
                                 T.set_flag("MTE2", "S", 3)
+                                T.wait_flag("MTE2", "V", 3)
+                                T.tile.cast(xf, x, "CAST_NONE", width)
                                 T.wait_flag("MTE2", "S", 3)
                                 scale_ub[j] = scale[0]
                                 T.set_flag("S", "MTE2", 1)
                                 T.wait_flag("S", "MTE2", 1)
+                                T.set_flag("V", "MTE2", 1)
+                                T.wait_flag("V", "MTE2", 1)
                             else:
                                 T.tile.fill(zeros, 0)
                                 err_ub[j] = 1
                                 T.pipe_barrier("V")
-                            T.tile.cast(xf, x, "CAST_NONE", width)
-                            T.set_flag("V", "MTE2", 1)
-                            T.wait_flag("V", "MTE2", 1)
+                                T.tile.cast(xf, x, "CAST_NONE", width)
+                            T.pipe_barrier("V")
                             T.tile.mul(high, xf, 0.0625)
+                            T.pipe_barrier("V")
                             T.tile.cast(high4, high, "CAST_FLOOR", width)
+                            T.pipe_barrier("V")
                             T.tile.cast(high, high4, "CAST_NONE", width)
+                            T.pipe_barrier("V")
                             T.tile.mul(high, high, 16.0)
+                            T.pipe_barrier("V")
                             T.tile.sub(xf, xf, high)
+                            T.pipe_barrier("V")
                             T.tile.add(xf, xf, -8.0)
+                            T.pipe_barrier("V")
                             T.tile.cast(low4, xf, "CAST_NONE", width)
                             T.set_flag("V", "MTE3", 7)
                             T.wait_flag("V", "MTE3", 7)
@@ -215,7 +223,7 @@ def gather_split(rows, table_rows, width, experts, table_stride=0, slots=20):
                         T.copy(zero_f[:tv], out_scales[tb : tb + tv])
                         T.copy(zero_i[:tv], errors[tb : tb + tv])
 
-    return main.with_attr("orinfer.explicit_cross_sync", True).with_attr(
+    return main.with_attr("orinfer.explicit_sync", True).with_attr(
         "orinfer.component_sources", COMPONENT_SOURCES
     )
 
@@ -402,12 +410,11 @@ def finish_split(rows, width, experts, slots=20):
             with T.Scope("V"):
                 prefix = T.alloc_ub((8,), "int32")
                 prefix[0] = 0
-                ri0 = T.alloc_ub((1, width * 2), "float16")
-                ri1 = T.alloc_ub((1, width * 2), "float16")
+                grp_ub = T.alloc_ub((experts,), "int64")
+                ri = T.alloc_ub((2, width * 2), "float16")
                 high = T.alloc_ub((1, width * 2), "float32")
                 low = T.alloc_ub((1, width * 2), "float32")
                 bias = T.alloc_ub((1, width * 2), "float32")
-                projected = T.alloc_ub((1, width * 2), "bfloat16")
                 gb = T.alloc_ub((1, width), "bfloat16")
                 ub = T.alloc_ub((1, width), "bfloat16")
                 gate = T.alloc_ub((1, width), "float32")
@@ -433,12 +440,17 @@ def finish_split(rows, width, experts, slots=20):
                 lo4 = T.alloc_ub((width,), "int4")
                 hi_b = T.alloc_ub((width // 2,), "int8")
                 lo_b = T.alloc_ub((width // 2,), "int8")
+                ts_ub = T.alloc_ub((8,), "float32")
+                T.tile.fill(divisor, 127.0)
+                T.copy(groups, grp_ub)
+                T.set_flag("MTE2", "S", 4)
+                T.wait_flag("MTE2", "S", 4)
                 lane = cid * 2 + vid
                 lanes = launch_slots * 2
                 for expert_idx in T.serial(experts):
                     start = prefix[0]
                     cursor = start % lanes
-                    count = T.min(rows - start, T.max(0, T.cast(groups[expert_idx], "int32")))
+                    count = T.min(rows - start, T.max(0, T.cast(grp_ub[expert_idx], "int32")))
                     if lane >= cursor:
                         prefix[1] = lane - cursor
                     else:
@@ -447,40 +459,76 @@ def finish_split(rows, width, experts, slots=20):
                     items = T.ceildiv(T.max(0, count - first), lanes)
                     if items > 0:
                         T.copy(assist[expert_idx : expert_idx + 1, :], bias)
+                        T.set_flag("MTE2", "V", 0)
+                        T.wait_flag("MTE2", "V", 0)
                     for item in T.serial(items):
                         row = start + first + item * lanes
-                        _dequant_swiglu_row(
-                            raw,
-                            bias,
-                            token_scale,
-                            row,
-                            width,
-                            ri0,
-                            ri1,
-                            high,
-                            low,
-                            projected,
-                            gb,
-                            ub,
-                            gate,
-                            up,
-                            exponential,
-                            gated,
-                        )
+                        T.copy(raw[row * 2 : row * 2 + 2, :], ri)
+                        T.copy(token_scale[row : row + 1], ts_ub[:1])
+                        T.set_flag("MTE2", "V", 1)
+                        T.set_flag("MTE2", "S", 1)
+                        T.wait_flag("MTE2", "V", 1)
+                        T.tile.cast(high, ri[0:1, :], "CAST_NONE", width * 2)
+                        T.tile.cast(low, ri[1:2, :], "CAST_NONE", width * 2)
+                        T.set_flag("V", "MTE2", 1)
+                        T.wait_flag("V", "MTE2", 1)
+                        T.pipe_barrier("V")
+                        T.tile.mul(high, high, 16.0)
+                        T.pipe_barrier("V")
+                        T.tile.add(high, high, low)
+                        T.pipe_barrier("V")
+                        T.tile.add(high, high, bias)
+                        T.wait_flag("MTE2", "S", 1)
+                        T.pipe_barrier("V")
+                        T.tile.mul(high, high, ts_ub[0])
+                        T.set_flag("S", "MTE2", 1)
+                        T.wait_flag("S", "MTE2", 1)
+                        T.pipe_barrier("V")
+                        T.tile.cast(gb, high[:, :width], "CAST_RINT", width)
+                        T.tile.cast(ub, high[:, width:], "CAST_RINT", width)
+                        T.pipe_barrier("V")
+                        T.tile.cast(gate, gb, "CAST_NONE", width)
+                        T.tile.cast(up, ub, "CAST_NONE", width)
+                        T.pipe_barrier("V")
+                        T.tile.min(gate, gate, 10.0)
+                        T.tile.min(up, up, 10.0)
+                        T.pipe_barrier("V")
+                        T.tile.max(up, up, -10.0)
+                        T.tile.mul(exponential, gate, -1.0)
+                        T.pipe_barrier("V")
+                        T.tile.exp(exponential, exponential)
+                        T.pipe_barrier("V")
+                        T.tile.add(exponential, exponential, 1.0)
+                        T.pipe_barrier("V")
+                        T.tile.div(gate, gate, exponential)
+                        T.pipe_barrier("V")
+                        T.tile.mul(up, up, gate)
+                        T.pipe_barrier("V")
+                        T.tile.cast(gated, up, "CAST_RINT", width)
+                        T.pipe_barrier("V")
                         T.tile.cast(a, gated, "CAST_NONE", width)
+                        T.pipe_barrier("V")
                         T.tile.abs(absolute, a)
+                        T.pipe_barrier("V")
                         T.reduce_max(absolute, maximum, dim=1)
+                        T.pipe_barrier("V")
                         T.tile.max(maximum, maximum, 1e-12)
-                        T.tile.fill(divisor, 127.0)
+                        T.pipe_barrier("V")
                         div_127_fp32(maximum, divisor, scale, scale_negative, scale_residual)
+                        T.set_flag("V", "S", 2)
+                        T.wait_flag("V", "S", 2)
                         scale_high[0, 0] = T.reinterpret(
                             "float32",
                             T.bitwise_and(
                                 T.reinterpret("uint32", scale[0, 0]), T.uint32(4294963200)
                             ),
                         )
+                        T.set_flag("S", "V", 2)
+                        T.wait_flag("S", "V", 2)
                         T.tile.sub(scale_low, scale, scale_high)
                         T.tile.broadcast(scale_tile, scale)
+                        T.set_flag("V", "MTE3", 2)
+                        T.pipe_barrier("V")
                         div_fp32_scalar(
                             a,
                             scale_tile,
@@ -492,28 +540,43 @@ def finish_split(rows, width, experts, slots=20):
                             quotient_low,
                             product,
                         )
-                        T.tile.min(a, a, 127.0)
-                        T.tile.max(a, a, -127.0)
-                        T.tile.round(a, a, width)
-                        T.tile.cast(rounded, a[0, :], "CAST_RINT", width)
+                        T.wait_flag("V", "MTE3", 2)
                         T.copy(scale, scales[row : row + 1])
+                        T.pipe_barrier("V")
+                        T.tile.min(a, a, 127.0)
+                        T.pipe_barrier("V")
+                        T.tile.max(a, a, -127.0)
+                        T.pipe_barrier("V")
+                        T.tile.round(a, a, width)
+                        T.pipe_barrier("V")
+                        T.tile.cast(rounded, a[0, :], "CAST_RINT", width)
+                        T.pipe_barrier("V")
                         T.tile.mul(hi_f, rounded, 0.0625)
+                        T.pipe_barrier("V")
                         T.tile.cast(hi4, hi_f, "CAST_FLOOR", width)
+                        T.pipe_barrier("V")
                         T.tile.cast(hi_f, hi4, "CAST_NONE", width)
+                        T.pipe_barrier("V")
                         T.tile.mul(hi_f, hi_f, 16.0)
+                        T.pipe_barrier("V")
                         T.tile.sub(rounded, rounded, hi_f)
+                        T.pipe_barrier("V")
                         T.tile.add(rounded, rounded, -8.0)
+                        T.pipe_barrier("V")
                         T.tile.cast(lo4, rounded, "CAST_NONE", width)
-                        T.set_flag("V", "MTE3", 7)
-                        T.wait_flag("V", "MTE3", 7)
+                        T.set_flag("V", "MTE3", 3)
+                        T.wait_flag("V", "MTE3", 3)
                         T.reinterpretcast(hi_b, hi4, "int8_t")
                         T.reinterpretcast(lo_b, lo4, "int8_t")
                         T.copy(hi_b, packed[row * 2, :])
                         T.copy(lo_b, packed[row * 2 + 1, :])
-                        T.set_flag("MTE3", "V", 6)
-                        T.wait_flag("MTE3", "V", 6)
+                        T.set_flag("MTE3", "V", 3)
+                        T.wait_flag("MTE3", "V", 3)
+                    if items > 0:
+                        T.set_flag("V", "MTE2", 0)
+                        T.wait_flag("V", "MTE2", 0)
                     prefix[0] = start + count
 
-    return main.with_attr("orinfer.explicit_cross_sync", True).with_attr(
+    return main.with_attr("orinfer.explicit_sync", True).with_attr(
         "orinfer.component_sources", COMPONENT_SOURCES
     )

@@ -141,6 +141,7 @@ pub(crate) struct Runtime {
     cache_reclamation: CacheReclamation,
     statistics: scheduler::Statistics,
     active: BTreeSet<usize>,
+    active_prefixes: BTreeMap<usize, u64>,
     resident: BTreeSet<usize>,
     pad_slot: Option<usize>,
     producer_pad_slot: Option<usize>,
@@ -411,6 +412,7 @@ impl Runtime {
             cache_reclamation: Default::default(),
             statistics: Default::default(),
             active: Default::default(),
+            active_prefixes: Default::default(),
             resident: Default::default(),
             pad_slot: None,
             producer_pad_slot: None,
@@ -614,6 +616,7 @@ impl Runtime {
         );
         for slot in abandoned {
             if self.active.remove(&slot) {
+                self.active_prefixes.remove(&slot);
                 self.release_resident(slot)?;
             }
         }
@@ -906,6 +909,9 @@ impl Runtime {
             self.resident.insert(slot);
         }
         self.active.insert(slot);
+        if let Some((false, key)) = matched {
+            self.active_prefixes.insert(slot, key);
+        }
         self.statistics.admissions += 1;
         self.statistics.request_start_s += started.elapsed().as_secs_f64();
         self.statistics.prefix_restore_s += prefix.restore_s;
@@ -1170,7 +1176,7 @@ impl Runtime {
         } else {
             &mut self.cache.device
         };
-        cache.insert(Entry::new(
+        let inserted = cache.insert(Entry::new(
             request.history[..count].to_vec(),
             request.media.clone(),
             snapshot,
@@ -1178,6 +1184,9 @@ impl Runtime {
             0,
             output.is_some(),
         ));
+        if !host && self.active.contains(&request.slot) {
+            self.active_prefixes.insert(request.slot, inserted);
+        }
         if host {
             request.prefix.host_stores += 1;
         }
@@ -1203,7 +1212,8 @@ impl Runtime {
         let cached = self
             .matched_hint(hint)
             .map_or(0, |hit| self.entry(hit).tokens.len());
-        if request.offset > cached
+        if request.offset >= 256
+            && request.offset > cached
             && request.media.common_tokens(&hint.media, request.offset) == request.offset
             && request.input[..request.offset]
                 == hint.tokens[..hint.tokens.len().min(request.offset)]
@@ -1273,12 +1283,11 @@ impl Runtime {
         if result.is_ok() && self.statistics.iterations > before_iterations {
             let seconds = started.elapsed().as_secs_f64();
             if self.statistics.prefill_tokens > before_prefill {
-                // Keep DecodeBurst active for large decoder cohorts (>= 8) or
-                // when decoders were held back by a pure-prefill step or an
-                // over-budget mixed step, while prioritizing full mixed prefill
-                // for smaller cohorts (1..7) so cold waves drain quickly.
+                // Keep DecodeBurst active for decoder cohorts (>= 4) or when
+                // decoders were held back by a pure-prefill or over-budget step.
+                // Short cached prefills still bypass DecodeBurst in packet.rs.
                 if self.statistics.mixed_iterations == before_mixed
-                    || decoding.len() >= 8
+                    || decoding.len() >= 4
                     || seconds > options.target_tpot_ms / 1000.
                 {
                     self.decode_burst.after_prefill(
@@ -1540,7 +1549,9 @@ impl Runtime {
                 && request.cache_prompt
                 && (request.offset == 4096
                     || request.offset.is_multiple_of(16384)
-                    || keep > 0 && request.input.len() - request.offset == keep)
+                    || keep > 0
+                        && request.offset >= 512
+                        && request.input.len() - request.offset == keep)
             {
                 self.store(request, None)?;
             }
@@ -1559,6 +1570,7 @@ impl Runtime {
         }
         self.release_resident(request.slot)?;
         self.active.remove(&request.slot);
+        self.active_prefixes.remove(&request.slot);
         self.input_windows.retain(|w| w.owner != request.slot);
         if self.active.is_empty() {
             self.capture_credit_s = 0.;

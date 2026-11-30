@@ -25,6 +25,8 @@ pub(super) struct Column {
     #[serde(default)]
     pub row_partition: Option<usize>,
     #[serde(default)]
+    pub max_rows: Option<usize>,
+    #[serde(default)]
     pub decoder: bool,
 }
 #[derive(Clone, Deserialize)]
@@ -3173,7 +3175,14 @@ pub(super) fn validate(model: &super::Model) -> Result<()> {
                         .iter()
                         .find(|p| p.role == column.role && p.batch_decode == decode)
                         .ok_or("Missing owner column packet family")?;
-                    if p.rows
+                    let cap = match column.max_rows {
+                        Some(m) if m == 0 || m > p.rows => {
+                            return Err("Owner column max_rows exceeds packet family".into());
+                        }
+                        Some(m) => m,
+                        None => p.rows,
+                    };
+                    if cap
                         .div_ceil(column.row_partition.unwrap_or(1))
                         .checked_add(c.owners * (column.row_alignment - 1))
                         .and_then(|q| stride.checked_mul(q))

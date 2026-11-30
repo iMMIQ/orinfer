@@ -462,16 +462,24 @@ impl Policy {
             preparation_s: 0.,
             calibrating: width > 1 && self.next_calibrating,
             normal: None,
-            normal_s: self
-                .costs
-                .predict(stage, 0, full, work)
-                .filter(|p| {
-                    p.samples >= adaptive::HOT_SAMPLES
-                        || (p.observations >= 1
-                            && (self.costs.has_calibrated_neighbor(stage, full, work)
-                                || self.costs.profiled(stage, 0, full, work)))
-                })
-                .map_or(0., |p| p.seconds),
+            normal_s: {
+                let calibrated = self.costs.has_calibrated_neighbor(stage, full, work);
+                let mixed = work.prefill_rows > 0;
+                self.costs
+                    .predict(stage, 0, full, work)
+                    .or_else(|| {
+                        (mixed && calibrated)
+                            .then(|| self.costs.predict(stage, 0, !full, work))
+                            .flatten()
+                    })
+                    .filter(|p| {
+                        p.samples >= adaptive::HOT_SAMPLES
+                            || (mixed && calibrated)
+                            || (p.observations >= 1
+                                && (calibrated || self.costs.profiled(stage, 0, full, work)))
+                    })
+                    .map_or(0., |p| p.seconds)
+            },
         });
     }
     pub fn finish_iteration(&mut self, seconds: f64, deltas: &[(usize, usize)]) {
@@ -734,18 +742,23 @@ impl Policy {
         {
             return Ok(ordinary.into());
         }
-        let Some(normal) = self.costs.predict(stage, 0, full, work) else {
+        let calibrated_neighbor = self.costs.has_calibrated_neighbor(stage, full, work);
+        let Some(normal) = self.costs.predict(stage, 0, full, work).or_else(|| {
+            (mixed && calibrated_neighbor)
+                .then(|| self.costs.predict(stage, 0, !full, work))
+                .flatten()
+        }) else {
             return Ok(ordinary.into());
         };
         // Establish a hot ordinary baseline before pricing savings. The first
         // direct call may be far slower than the eventual Graph replay.
         // Once a nearby cohort in the same stage is already hot-calibrated (or
-        // an offline prior matches this work), a single local observation
-        // confirms this batch's baseline without repeating 4 direct rounds.
+        // an offline prior matches this work), reuse that calibration instead
+        // of burning extra non-speculative rounds on every chunk/context bucket.
         let baseline_ready = normal.samples >= adaptive::HOT_SAMPLES
+            || (mixed && calibrated_neighbor)
             || (normal.observations >= 1
-                && (self.costs.has_calibrated_neighbor(stage, full, work)
-                    || self.costs.profiled(stage, 0, full, work)));
+                && (calibrated_neighbor || self.costs.profiled(stage, 0, full, work)));
         if limit <= batch || !baseline_ready {
             return Ok(ordinary.into());
         }

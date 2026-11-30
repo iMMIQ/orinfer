@@ -119,7 +119,7 @@ struct Model {
     graph_launches: std::collections::BTreeSet<batch::WorkLaunch>,
 }
 fn default_packet_cache_capacity() -> usize {
-    256
+    512
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -888,6 +888,20 @@ impl Worker {
                     .collect::<Result<Vec<_>>>()?;
                 self.phases.kernel_geometry_s += geometry_started.elapsed().as_secs_f64();
                 let template = self.template(base, &manifest)?;
+                // `memory.zero_row_tail` with `partitions > 0` zeroes `[rows..ceil(rows/p)*p)`
+                // (or `[ceil((rows-first)/p)..ceil(rows/p))`), which is an exact empty range
+                // whenever `rows % partitions == 0`. Elide the no-op kernel launch from graphs.
+                if template.spec().op == "memory.zero_row_tail" {
+                    let partitions = template
+                        .spec()
+                        .parameters
+                        .get("partitions")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize;
+                    if partitions > 0 && rows.is_multiple_of(partitions) {
+                        continue;
+                    }
+                }
                 let t = Instant::now();
                 for (buffer, operand) in operands.iter_mut().zip(&template.spec().operands) {
                     if operand.access == crate::backend::ascend::kernels::Access::Scratch {

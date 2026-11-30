@@ -241,7 +241,7 @@ fn order_snapshot(
 }
 /// The ordinary packet, verification forecast and real verification use the
 /// same admissions, atomic final windows, checkpoint and media boundaries.
-fn select_rows(
+pub(super) fn select_rows(
     requests: &[&mut Request],
     order: &[usize],
     decode_rows: Option<&[usize]>,
@@ -308,10 +308,17 @@ fn select_rows(
 // Stable scheduling capacities reuse Graph and DSpark calibration; actual
 // tails and owner segments still use the same arbitrary-row packet.
 fn windows(capacity: usize) -> impl Iterator<Item = usize> {
-    (7..usize::BITS)
+    let mut vals: Vec<usize> = (7..usize::BITS)
         .map(|bits| 1usize << bits)
         .take_while(move |&rows| rows < capacity)
-        .chain([capacity])
+        .collect();
+    for extra in [2560usize, 3072, 3584] {
+        if extra < capacity {
+            vals.push(extra);
+        }
+    }
+    vals.push(capacity);
+    vals.into_iter()
 }
 
 /// Price the same selected rows that will execute, including speculative
@@ -381,7 +388,8 @@ const MIXED_DECODER_BUCKETS: &[usize] = &[12, 20, 24, 32, 64, 96, 127, 192, 256,
 
 /// Canonical pure-prefill Trunk row buckets to prevent odd prompt chunk sizes
 /// from missing prewarmed ACL Graphs and falling back to direct execution.
-const PURE_PREFILL_BUCKETS: &[usize] = &[128, 256, 512, 768, 1024, 1536, 2048];
+const PURE_PREFILL_BUCKETS: &[usize] =
+    &[128, 256, 512, 768, 1024, 1536, 2048, 2560, 3072, 3584, 4096];
 
 pub(super) fn bucket_verify_rows(rows: usize) -> usize {
     VERIFY_BUCKETS
@@ -717,6 +725,18 @@ impl Runtime {
         )
     }
 
+    /// Scale the latency mixed-prefill ceiling modestly for 4096-row SP8
+    /// packages whose steady-state 4096-row mixed tiles (~220-238 ms) sit above
+    /// the 200 ms 2048-row default, preventing lock-out down to 3584/3072 rows
+    /// while still capping heavy long-context packets.
+    pub(super) fn mixed_prefill_ceiling_s(&self, options: &scheduler::Options) -> f64 {
+        let base = options.prefill_budget_ms / 1000.;
+        if self.team.rows >= 4096 {
+            base * 1.20
+        } else {
+            base
+        }
+    }
     pub(super) fn select_packet(
         &self,
         requests: &[&mut Request],
@@ -726,12 +746,22 @@ impl Runtime {
         let has_prefill = requests
             .iter()
             .any(|r| !r.is_finished() && r.ready_output.is_none() && r.prefilling);
+        // Short cached continuations that finish prefill in one mixed step
+        // bypass DecodeBurst so they immediately enter the active decode cohort.
+        let has_short_prefill = has_prefill
+            && requests.iter().any(|r| {
+                !r.is_finished()
+                    && r.ready_output.is_none()
+                    && r.prefilling
+                    && r.remaining_prefill_tokens() <= self.team.rows
+            });
         let decoders = requests
             .iter()
             .filter(|r| !r.is_finished() && r.ready_output.is_none() && !r.prefilling)
             .count();
         let has_decode = decoders > 0;
         let decode_round = has_prefill
+            && !has_short_prefill
             && has_decode
             && options.policy == scheduler::Policy::Latency
             && self.decode_burst.allows(Instant::now(), decoders);
@@ -747,7 +777,7 @@ impl Runtime {
                     None,
                     self.final_decoder_window(),
                     self.team.rows,
-                    options.prefill_budget_ms / 1000.,
+                    self.mixed_prefill_ceiling_s(options),
                     |selected| {
                         let full = self.packet_full(selected, requests);
                         let work = self.prefill_work(selected, requests, full, false);
@@ -973,6 +1003,10 @@ mod tests {
     #[test]
     fn scheduling_windows_keep_stable_tiers_and_the_native_capacity_tail() {
         assert_eq!(
+            windows(4096).collect::<Vec<_>>(),
+            [128, 256, 512, 1024, 2048, 2560, 3072, 3584, 4096]
+        );
+        assert_eq!(
             windows(2048).collect::<Vec<_>>(),
             [128, 256, 512, 1024, 2048]
         );
@@ -981,6 +1015,9 @@ mod tests {
             [128, 256, 512, 1024, 1792]
         );
         assert_eq!(windows(64).collect::<Vec<_>>(), [64]);
+        assert_eq!(bucket_pure_prefill_rows(2049), 2560);
+        assert_eq!(bucket_pure_prefill_rows(3500), 3584);
+        assert_eq!(bucket_pure_prefill_rows(4000), 4096);
     }
     fn request(prefill: bool, offset: usize, left: usize) -> Request {
         let mut r = super::super::tests::request(Arc::new(Output::default()), Default::default());

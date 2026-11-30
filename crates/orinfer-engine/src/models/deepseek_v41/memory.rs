@@ -45,7 +45,10 @@ pub(super) fn growth_layouts(
     Ok(growth)
 }
 
-pub(super) const DEVICE_WORKSPACE: usize = 3 << 30;
+// Graphs are prewarmed ahead of serving; 1.5 GiB per rank preserves >4x
+// headroom for dynamic captures, vision waves, and CANN scratch while expanding
+// resident prefix-cache capacity under M=4096 prefill workspaces.
+pub(super) const DEVICE_WORKSPACE: usize = 1536 << 20;
 pub(super) const SESSION_WORKSPACE: usize = 1 << 30;
 const PAGE: usize = 2 << 20;
 

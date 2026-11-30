@@ -50,8 +50,14 @@ pub(super) enum Command {
     Shared(Layout),
     CaptureShared(Layout, String),
     Forward(Layout, Vec<Vec<u32>>, Readout, Vec<String>),
-    FastForward(Layout, Vec<Vec<u32>>, Readout),
-    FastVerifyForward(Layout, Vec<(usize, usize)>, Vec<Vec<u32>>, Readout),
+    FastForward(Layout, Vec<Vec<u32>>, Readout, Option<Vec<(usize, usize)>>),
+    FastVerifyForward(
+        Layout,
+        Vec<(usize, usize)>,
+        Vec<Vec<u32>>,
+        Readout,
+        Option<Vec<(usize, usize)>>,
+    ),
     BeginVerification(Vec<(usize, usize)>),
     FinishVerification(Vec<(usize, usize)>),
     Save {
@@ -331,6 +337,13 @@ pub(super) struct Team {
     resident_graphs: std::cell::RefCell<BTreeSet<ResidentKey>>,
     /// Per-owner maximum verification rows already backed by a pooled journal slab.
     verified_journal_rows: std::cell::RefCell<BTreeMap<usize, usize>>,
+    /// Recycled journal slab capacities mirrored from worker `idle_journals` so
+    /// newly admitted decoders take FastVerifyForward on their very first round.
+    idle_journal_rows: std::cell::RefCell<Vec<usize>>,
+    /// Deferred DSpark journal rollback piggybacked onto the next forward command
+    /// (or flushed before any state-mutating/saving command) to avoid a dedicated
+    /// synchronous 8-rank IPC round-trip after every speculative round.
+    pending_finish_verification: std::cell::RefCell<Option<Vec<(usize, usize)>>>,
 }
 
 /// Execution mode and preparation are measured separately; direct is a valid steady path.
@@ -488,6 +501,8 @@ impl Team {
             cached_owner_req: std::cell::RefCell::new(BTreeMap::new()),
             resident_graphs: std::cell::RefCell::new(BTreeSet::new()),
             verified_journal_rows: std::cell::RefCell::new(BTreeMap::new()),
+            idle_journal_rows: std::cell::RefCell::new(Vec::new()),
+            pending_finish_verification: std::cell::RefCell::new(None),
         };
         // One shared CPU load owns no ACL handles. Join it with rank workers
         // on every startup/teardown path, including partial rank failures.
@@ -570,7 +585,7 @@ impl Team {
                     let mut journal = BTreeMap::new();
                     let mut journal_pool = BTreeMap::new();
                     let mut idle_journals: Vec<super::Buffer> = vec![];
-                    const MAX_IDLE_JOURNALS: usize = 4;
+                    const MAX_IDLE_JOURNALS: usize = 16;
                     let recycle_journal =
                         |j: super::state::Journal, pool: &mut Vec<super::Buffer>| {
                             if pool.len() < MAX_IDLE_JOURNALS {
@@ -706,53 +721,37 @@ impl Team {
                                 complete,
                                 max_incoming_bytes,
                             } => {
-                                let planned = {
+                                let outcome = {
                                     let parent =
                                         lineage.get(&owner).and_then(|id| snapshots.get(id));
-                                    worker.plan_owner_snapshot(owner, complete, snapshot, parent)
+                                    worker.plan_and_save_owner(
+                                        owner,
+                                        complete,
+                                        snapshot,
+                                        parent,
+                                        max_incoming_bytes,
+                                    )
                                 };
-                                match planned {
+                                match outcome {
                                     Err(error) => Err(error),
-                                    Ok(allocations) => (|| {
-                                        let incoming = allocations
-                                            .get(&crate::backend::kv::checkpoint_id(snapshot)?)
-                                            .copied()
-                                            .unwrap_or(0);
-                                        let (device_free, session_free) = if incoming != 0 {
-                                            worker.available_memory()?
-                                        } else {
-                                            (usize::MAX, usize::MAX)
-                                        };
-                                        let fits = incoming <= max_incoming_bytes
-                                            && (incoming == 0
-                                                || super::memory::Requirement::snapshot(incoming)?
-                                                    .fits(device_free, session_free));
-                                        if !fits {
-                                            return Ok(Reply::SnapshotPlan {
-                                                allocations,
-                                                device_free,
-                                                session_free,
-                                            });
-                                        }
-                                        let saved = {
-                                            let parent = lineage
-                                                .get(&owner)
-                                                .and_then(|id| snapshots.get(id));
-                                            worker.save_owner(owner, complete, snapshot, parent)
-                                        };
-                                        match saved {
-                                            Ok(saved) => {
-                                                let saved_allocs = saved.allocations();
-                                                snapshots.insert(snapshot, saved);
-                                                lineage.insert(owner, snapshot);
-                                                Ok(Reply::Allocations(saved_allocs))
-                                            }
-                                            Err(error) if !worker.session.is_poisoned() => {
-                                                Ok(Reply::SaveSkipped(error))
-                                            }
-                                            Err(error) => Err(error),
-                                        }
-                                    })(),
+                                    Ok(super::state::PlanAndSaveOutcome::PlanOnly {
+                                        allocations,
+                                        device_free,
+                                        session_free,
+                                    }) => Ok(Reply::SnapshotPlan {
+                                        allocations,
+                                        device_free,
+                                        session_free,
+                                    }),
+                                    Ok(super::state::PlanAndSaveOutcome::Saved(saved)) => {
+                                        let saved_allocs = saved.allocations();
+                                        snapshots.insert(snapshot, saved);
+                                        lineage.insert(owner, snapshot);
+                                        Ok(Reply::Allocations(saved_allocs))
+                                    }
+                                    Ok(super::state::PlanAndSaveOutcome::Skipped(error)) => {
+                                        Ok(Reply::SaveSkipped(error))
+                                    }
                                 }
                             }
                             Command::PlanHost {
@@ -1038,44 +1037,104 @@ impl Team {
                                 .select_shared(&layout, &shared)
                                 .and_then(|()| worker.forward_batch(&layout, &tokens, &readout))
                                 .map(|values| Reply::Outputs(values, !shared.is_empty())),
-                            Command::FastForward(layout, tokens, readout) => worker
-                                .layout_protection(&layout)
-                                .and_then(|(mono, split)| {
-                                    let protected = super::batch::ProtectedKeys::for_layout(
-                                        mono.as_ref(),
-                                        split.as_ref(),
-                                    );
-                                    worker.grow_batch_protected(&layout, &protected)?;
-                                    worker.forward_batch(&layout, &tokens, &readout)
-                                })
-                                .map(|values| Reply::Outputs(values, false)),
-                            Command::FastVerifyForward(layout, owners, tokens, readout) => worker
-                                .layout_protection(&layout)
-                                .and_then(|(mono, split)| {
-                                    let protected = super::batch::ProtectedKeys::for_layout(
-                                        mono.as_ref(),
-                                        split.as_ref(),
-                                    );
-                                    worker.grow_batch_protected(&layout, &protected)?;
-                                    journal.clear();
+                            Command::FastForward(layout, tokens, readout, rollback) => {
+                                let rb_res = if let Some(rb) = rollback {
                                     let mut copies = vec![];
-                                    for (id, rows) in owners {
-                                        let saved = worker.save_mutable_protected(
-                                            id,
-                                            rows,
-                                            journal_pool.remove(&id),
-                                            &mut idle_journals,
-                                            &mut copies,
-                                            &protected,
-                                        )?;
-                                        journal.insert(id, saved);
-                                    }
-                                    if !copies.is_empty() {
-                                        worker.copy_many(&copies)?;
-                                    }
-                                    worker.forward_batch(&layout, &tokens, &readout)
-                                })
-                                .map(|values| Reply::Outputs(values, false)),
+                                    let r = rb
+                                        .into_iter()
+                                        .try_for_each(|(id, keep)| {
+                                            worker.restore_mutable(
+                                                id,
+                                                journal
+                                                    .get(&id)
+                                                    .ok_or("Missing DSpark state journal")?,
+                                                keep,
+                                                &mut copies,
+                                            )
+                                        })
+                                        .and_then(|_| {
+                                            if !copies.is_empty() {
+                                                worker.copy_many(&copies)?;
+                                            }
+                                            Ok(())
+                                        });
+                                    journal_pool.append(&mut journal);
+                                    r
+                                } else {
+                                    Ok(())
+                                };
+                                rb_res
+                                    .and_then(|()| worker.layout_protection(&layout))
+                                    .and_then(|(mono, split)| {
+                                        let protected = super::batch::ProtectedKeys::for_layout(
+                                            mono.as_ref(),
+                                            split.as_ref(),
+                                        );
+                                        worker.grow_batch_protected(&layout, &protected)?;
+                                        worker.forward_batch(&layout, &tokens, &readout)
+                                    })
+                                    .map(|values| Reply::Outputs(values, false))
+                            }
+                            Command::FastVerifyForward(
+                                layout,
+                                owners,
+                                tokens,
+                                readout,
+                                rollback,
+                            ) => {
+                                let rb_res = if let Some(rb) = rollback {
+                                    let mut copies = vec![];
+                                    let r = rb
+                                        .into_iter()
+                                        .try_for_each(|(id, keep)| {
+                                            worker.restore_mutable(
+                                                id,
+                                                journal
+                                                    .get(&id)
+                                                    .ok_or("Missing DSpark state journal")?,
+                                                keep,
+                                                &mut copies,
+                                            )
+                                        })
+                                        .and_then(|_| {
+                                            if !copies.is_empty() {
+                                                worker.copy_many(&copies)?;
+                                            }
+                                            Ok(())
+                                        });
+                                    journal_pool.append(&mut journal);
+                                    r
+                                } else {
+                                    Ok(())
+                                };
+                                rb_res
+                                    .and_then(|()| worker.layout_protection(&layout))
+                                    .and_then(|(mono, split)| {
+                                        let protected = super::batch::ProtectedKeys::for_layout(
+                                            mono.as_ref(),
+                                            split.as_ref(),
+                                        );
+                                        worker.grow_batch_protected(&layout, &protected)?;
+                                        journal.clear();
+                                        let mut copies = vec![];
+                                        for (id, rows) in owners {
+                                            let saved = worker.save_mutable_protected(
+                                                id,
+                                                rows,
+                                                journal_pool.remove(&id),
+                                                &mut idle_journals,
+                                                &mut copies,
+                                                &protected,
+                                            )?;
+                                            journal.insert(id, saved);
+                                        }
+                                        if !copies.is_empty() {
+                                            worker.copy_many(&copies)?;
+                                        }
+                                        worker.forward_batch(&layout, &tokens, &readout)
+                                    })
+                                    .map(|values| Reply::Outputs(values, false))
+                            }
                             Command::Save {
                                 owner,
                                 snapshot,
@@ -1172,7 +1231,20 @@ impl Team {
             self.resident_graphs.borrow_mut().clear();
         }
     }
+    fn flush_pending_verification(&self) -> Result<()> {
+        if let Some(rollback) = self.pending_finish_verification.borrow_mut().take() {
+            exchange(&self.peers, Command::FinishVerification(rollback))?;
+            self.sync_resident_graphs();
+        }
+        Ok(())
+    }
     pub fn exchange(&self, command: Command) -> Result<Vec<Reply>> {
+        if !matches!(
+            command,
+            Command::Budget(_) | Command::OwnerRequirement(_, _, _) | Command::RoutingGroups(_)
+        ) {
+            self.flush_pending_verification()?;
+        }
         #[cfg(test)]
         if matches!(command, Command::Prepare(_, _) | Command::Invalidate(_)) {
             self.resident_graphs.borrow_mut().clear();
@@ -1196,22 +1268,42 @@ impl Team {
             }
             _ => {}
         }
-        match &command {
-            Command::Release(None) => self.verified_journal_rows.borrow_mut().clear(),
-            Command::Release(Some(slot)) => {
-                self.verified_journal_rows.borrow_mut().remove(slot);
-            }
-            Command::Reset(ids) => {
-                let mut rows = self.verified_journal_rows.borrow_mut();
-                for id in ids {
-                    rows.remove(id);
-                }
-            }
-            _ => {}
-        }
+        self.track_journal_command(&command);
         let replies = exchange(&self.peers, command)?;
         self.sync_resident_graphs();
         Ok(replies)
+    }
+    fn track_journal_command(&self, command: &Command) {
+        const MAX_IDLE_JOURNALS: usize = 16;
+        match command {
+            Command::Release(None) => {
+                self.verified_journal_rows.borrow_mut().clear();
+                self.idle_journal_rows.borrow_mut().clear();
+            }
+            Command::Release(Some(slot)) => {
+                if let Some(cap) = self.verified_journal_rows.borrow_mut().remove(slot) {
+                    let mut idle = self.idle_journal_rows.borrow_mut();
+                    if idle.len() < MAX_IDLE_JOURNALS {
+                        idle.push(cap);
+                    }
+                }
+            }
+            Command::Reset(ids) => {
+                let mut rows = self.verified_journal_rows.borrow_mut();
+                let mut idle = self.idle_journal_rows.borrow_mut();
+                for id in ids {
+                    if let Some(cap) = rows.remove(id)
+                        && idle.len() < MAX_IDLE_JOURNALS
+                    {
+                        idle.push(cap);
+                    }
+                }
+            }
+            Command::Reclaim | Command::ReclaimForAdmission => {
+                self.idle_journal_rows.borrow_mut().pop();
+            }
+            _ => {}
+        }
     }
     pub fn has_fused_small_target(&self) -> bool {
         self.target_domains
@@ -1223,26 +1315,42 @@ impl Team {
             return false;
         }
         let pooled = self.verified_journal_rows.borrow();
-        journal
-            .iter()
-            .all(|&(slot, rows)| pooled.get(&slot).is_some_and(|&cap| cap >= rows))
+        let mut idle = self.idle_journal_rows.borrow().clone();
+        journal.iter().all(|&(slot, rows)| {
+            if pooled.get(&slot).is_some_and(|&cap| cap >= rows) {
+                true
+            } else if let Some(pos) = idle.iter().position(|&cap| cap >= rows) {
+                idle.swap_remove(pos);
+                true
+            } else {
+                false
+            }
+        })
     }
     pub fn finish_verification(
         &self,
         rollback: Vec<(usize, usize)>,
         verified: &[(usize, usize)],
     ) -> Result<()> {
-        self.exchange(Command::FinishVerification(rollback))?;
+        self.flush_pending_verification()?;
+        *self.pending_finish_verification.borrow_mut() = Some(rollback);
         let mut pooled = self.verified_journal_rows.borrow_mut();
+        let mut idle = self.idle_journal_rows.borrow_mut();
         for &(slot, rows) in verified {
-            pooled
-                .entry(slot)
-                .and_modify(|cap| *cap = (*cap).max(rows))
-                .or_insert(rows);
+            if pooled.get(&slot).is_some_and(|&cap| cap >= rows) {
+                continue;
+            }
+            let cap = if let Some(pos) = idle.iter().position(|&c| c >= rows) {
+                idle.swap_remove(pos).max(rows)
+            } else {
+                rows
+            };
+            pooled.insert(slot, cap);
         }
         Ok(())
     }
     pub fn exchange_heavy(&self, command: Command) -> Result<Vec<Reply>> {
+        self.flush_pending_verification()?;
         self.cached_budget.set(None);
         if matches!(
             command,
@@ -1253,6 +1361,7 @@ impl Team {
         ) {
             self.cached_owner_req.borrow_mut().clear();
         }
+        self.track_journal_command(&command);
         let replies = self.peers.exchange_heavy(command)?;
         self.sync_resident_graphs();
         Ok(replies)
@@ -1533,12 +1642,14 @@ impl Team {
         };
         let mut captured = 0usize;
         // 1. Pure prefill canonical Trunk buckets (also pays one-time ACLNN/TileLang load).
-        for pure_rows in [
-            capacity, 1536usize, 1024usize, 768usize, 512usize, 256usize, 128usize,
-        ] {
-            if pure_rows > capacity {
-                continue;
-            }
+        let mut pure_list = vec![
+            capacity, 3584usize, 3072usize, 2560usize, 2048usize, 1536usize, 1024usize, 768usize,
+            512usize, 256usize, 128usize,
+        ];
+        pure_list.retain(|&r| r <= capacity);
+        pure_list.sort_unstable_by(|a, b| b.cmp(a));
+        pure_list.dedup();
+        for pure_rows in pure_list {
             let pure = Layout::new(
                 vec![orinfer_model_sdk::architecture::BatchSegment {
                     slot: 0,
@@ -1556,10 +1667,12 @@ impl Team {
                 }
             }
         }
-        // 2. Decode-only canonical verification buckets (1, 6, 8, 9, 12, 16, 20, 24, 32, 48, 64, 80, 96),
-        // plus 9-owner (WorkPad::Bucketed=1024) decode verification buckets (64, 80, 96).
+        // 2. Decode-only canonical verification buckets (1..127),
+        // plus 9-owner (WorkPad::Bucketed=1024) decode verification buckets (48..127).
         let output_cap = contract.output_capacity();
-        for rows in [1usize, 6, 8, 9, 12, 16, 20, 24, 32, 48, 64, 80, 96] {
+        for rows in [
+            1usize, 6, 8, 9, 12, 16, 20, 24, 32, 48, 64, 80, 96, 112, 127,
+        ] {
             if rows > capacity || rows > output_cap {
                 continue;
             }
@@ -1578,7 +1691,7 @@ impl Team {
             }
         }
         if draft_owners >= 9 {
-            for rows in [48usize, 64, 80, 96] {
+            for rows in [16usize, 20, 24, 32, 48, 64, 80, 96, 112, 127] {
                 if rows > capacity || rows > output_cap {
                     continue;
                 }
@@ -1600,120 +1713,94 @@ impl Team {
         }
         // 3. Mixed canonical Trunks + Tail/Head buckets (both <=8 and >8 owners).
         if let Some(replay) = contract.decoder_replay.as_ref() {
-            for (total_rows, dec_rows) in [
-                (capacity, 12usize),
-                (capacity, 20usize),
-                (capacity, 24usize),
-                (capacity, 32usize),
-                (capacity, 64usize),
-                (capacity, 96usize),
-                (capacity, 127usize),
-                (1536usize, 32usize),
-                (1536usize, 64usize),
-                (1536usize, 96usize),
-                (1536usize, 127usize),
-                (1024usize, 24usize),
-                (1024usize, 32usize),
-                (1024usize, 64usize),
-                (1024usize, 96usize),
-                (1024usize, 127usize),
-                (768usize, 32usize),
-                (768usize, 64usize),
-                (768usize, 96usize),
-                (768usize, 127usize),
-                (512usize, 32usize),
-                (512usize, 64usize),
-                (512usize, 96usize),
-                (512usize, 127usize),
-                (256usize, 32usize),
-                (256usize, 64usize),
-                (256usize, 96usize),
-            ] {
-                if total_rows > capacity || dec_rows >= total_rows || dec_rows > output_cap {
-                    continue;
-                }
-                if let Ok(mut mixed) = Layout::new(
-                    vec![orinfer_model_sdk::architecture::BatchSegment {
-                        slot: 0,
-                        tokens: total_rows - dec_rows,
-                    }],
-                    vec![],
-                    false,
-                    capacity,
-                    owners,
-                ) && mixed
-                    .append_pad(1, dec_rows, dec_rows, None, capacity, owners)
-                    .is_ok()
-                    && capture_one(mixed).unwrap_or(false)
-                {
-                    captured += 1;
+            let mut mixed_totals = vec![
+                capacity, 3584usize, 3072usize, 2560usize, 2048usize, 1536usize, 1024usize,
+                768usize, 512usize, 256usize,
+            ];
+            mixed_totals.retain(|&r| r <= capacity);
+            mixed_totals.sort_unstable_by(|a, b| b.cmp(a));
+            mixed_totals.dedup();
+            for &total_rows in &mixed_totals {
+                let decs: &[usize] = if total_rows >= 512 {
+                    &[12, 20, 24, 32, 64, 96, 127]
+                } else {
+                    &[12, 20, 24, 32, 64, 96]
+                };
+                for &dec_rows in decs {
+                    if total_rows > capacity || dec_rows >= total_rows || dec_rows > output_cap {
+                        continue;
+                    }
+                    if let Ok(mut mixed) = Layout::new(
+                        vec![orinfer_model_sdk::architecture::BatchSegment {
+                            slot: 0,
+                            tokens: total_rows - dec_rows,
+                        }],
+                        vec![],
+                        false,
+                        capacity,
+                        owners,
+                    ) && mixed
+                        .append_pad(1, dec_rows, dec_rows, None, capacity, owners)
+                        .is_ok()
+                        && capture_one(mixed).unwrap_or(false)
+                    {
+                        captured += 1;
+                    }
                 }
             }
             // 9- and 10-owner mixed Trunks capture WorkPad::Bucketed=1024 graphs
             // (with both <=8 and >8 decoder Tail graphs) when >8 owners are active.
             if draft_owners >= 9 {
-                for (total_rows, dec_rows) in [
-                    (capacity, 32usize),
-                    (capacity, 64usize),
-                    (capacity, 96usize),
-                    (capacity, 127usize),
-                    (1536usize, 32usize),
-                    (1536usize, 64usize),
-                    (1536usize, 96usize),
-                    (1536usize, 127usize),
-                    (1024usize, 32usize),
-                    (1024usize, 64usize),
-                    (1024usize, 96usize),
-                    (1024usize, 127usize),
-                    (768usize, 64usize),
-                    (768usize, 96usize),
-                    (768usize, 127usize),
-                    (512usize, 64usize),
-                    (512usize, 96usize),
-                    (512usize, 127usize),
-                    (256usize, 64usize),
-                    (256usize, 96usize),
-                ] {
-                    if total_rows > capacity || dec_rows >= total_rows || dec_rows > output_cap {
-                        continue;
-                    }
-                    for total_owners in [9usize, 10usize] {
-                        if total_owners > draft_owners {
-                            continue;
-                        }
-                        let dec_owners = total_owners - 1;
-                        let real_dec = dec_owners - 1;
-                        let per = (dec_rows / dec_owners).max(1);
-                        let rem = dec_rows.saturating_sub(per * real_dec);
-                        if rem == 0 {
-                            continue;
-                        }
-                        let mut segs = Vec::with_capacity(real_dec + 1);
-                        segs.push(orinfer_model_sdk::architecture::BatchSegment {
-                            slot: 0,
-                            tokens: total_rows - dec_rows,
-                        });
-                        for slot in 1..=real_dec {
-                            segs.push(orinfer_model_sdk::architecture::BatchSegment {
-                                slot,
-                                tokens: per,
-                            });
-                        }
-                        if let Ok(mut mixed_n) = Layout::new(segs, vec![], false, capacity, owners)
+                for &total_rows in &mixed_totals {
+                    let decs: &[usize] = if total_rows >= 512 {
+                        &[20, 24, 32, 64, 96, 127]
+                    } else {
+                        &[24, 32, 64, 96]
+                    };
+                    for &dec_rows in decs {
+                        if total_rows > capacity || dec_rows >= total_rows || dec_rows > output_cap
                         {
-                            for lane in 1..=real_dec {
-                                mixed_n.decoder_roles[lane] = super::replay::Role::Continue;
-                                for pos in 0..per {
-                                    mixed_n.outputs.push(lane);
-                                    mixed_n.output_positions.push(pos);
-                                }
+                            continue;
+                        }
+                        for total_owners in [9usize, 10usize] {
+                            if total_owners > draft_owners {
+                                continue;
                             }
-                            if mixed_n
-                                .append_pad(real_dec + 1, rem, rem, None, capacity, owners)
-                                .is_ok()
-                                && capture_one(mixed_n).unwrap_or(false)
+                            let dec_owners = total_owners - 1;
+                            let real_dec = dec_owners - 1;
+                            let per = (dec_rows / dec_owners).max(1);
+                            let rem = dec_rows.saturating_sub(per * real_dec);
+                            if rem == 0 {
+                                continue;
+                            }
+                            let mut segs = Vec::with_capacity(real_dec + 1);
+                            segs.push(orinfer_model_sdk::architecture::BatchSegment {
+                                slot: 0,
+                                tokens: total_rows - dec_rows,
+                            });
+                            for slot in 1..=real_dec {
+                                segs.push(orinfer_model_sdk::architecture::BatchSegment {
+                                    slot,
+                                    tokens: per,
+                                });
+                            }
+                            if let Ok(mut mixed_n) =
+                                Layout::new(segs, vec![], false, capacity, owners)
                             {
-                                captured += 1;
+                                for lane in 1..=real_dec {
+                                    mixed_n.decoder_roles[lane] = super::replay::Role::Continue;
+                                    for pos in 0..per {
+                                        mixed_n.outputs.push(lane);
+                                        mixed_n.output_positions.push(pos);
+                                    }
+                                }
+                                if mixed_n
+                                    .append_pad(real_dec + 1, rem, rem, None, capacity, owners)
+                                    .is_ok()
+                                    && capture_one(mixed_n).unwrap_or(false)
+                                {
+                                    captured += 1;
+                                }
                             }
                         }
                     }
@@ -1722,8 +1809,11 @@ impl Team {
             // Final-window mixed buckets (1 Final prefill keeping `keep` decoder rows + decode/pad).
             let keep = replay.keep;
             if replay.final_prompt_only && keep > 0 && keep < capacity {
-                for total_rows in [capacity, 1536usize, 1024usize, 768usize, 512usize, 256usize] {
+                for &total_rows in &mixed_totals {
                     for (target_dec, target_out) in [
+                        (192usize, 12usize),
+                        (192usize, 20usize),
+                        (192usize, 24usize),
                         (192usize, 32usize),
                         (192usize, 64usize),
                         (256usize, 64usize),
@@ -1775,9 +1865,9 @@ impl Team {
                 // 9-owner Final-window mixed buckets capture WorkPad::Bucketed=1024
                 // graphs (both >8 decoder owners and Producer+>8 total/<=8 decoder owners).
                 if draft_owners >= 9 {
-                    for total_rows in [capacity, 1536usize, 1024usize, 768usize, 512usize, 256usize]
-                    {
+                    for &total_rows in &mixed_totals {
                         for (target_dec, target_out) in [
+                            (192usize, 24usize),
                             (192usize, 32usize),
                             (192usize, 64usize),
                             (256usize, 64usize),
@@ -1876,15 +1966,25 @@ impl Team {
                 // Two-final-window mixed buckets (384 decoder rows = 2x128 Final + 128 decode/pad)
                 // for both <=8 and >8 owners remove Direct fallbacks when two short final prefills pack together.
                 if capacity >= 2048 && keep * 3 <= capacity {
-                    for (total_rows, target_out) in [
+                    let mut two_final = vec![
                         (capacity, 64usize),
                         (capacity, 96usize),
                         (capacity, 127usize),
+                        (3072usize, 64usize),
+                        (3072usize, 96usize),
+                        (3072usize, 127usize),
+                        (2048usize, 64usize),
+                        (2048usize, 96usize),
+                        (2048usize, 127usize),
                         (1536usize, 64usize),
                         (1536usize, 96usize),
                         (1024usize, 64usize),
                         (1024usize, 96usize),
-                    ] {
+                    ];
+                    two_final.retain(|&(r, _)| r <= capacity);
+                    two_final.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                    two_final.dedup();
+                    for (total_rows, target_out) in two_final {
                         if total_rows > capacity || target_out > output_cap {
                             continue;
                         }
@@ -2028,8 +2128,9 @@ impl Team {
         let has_rejection = !readout.rejection.is_empty();
         let parameters = Arc::clone(&readout.parameters);
         let first_input = readout.first_input.clone();
+        let rollback = self.pending_finish_verification.borrow_mut().take();
         self.peers
-            .send(Command::FastForward(layout, tokens, readout))?;
+            .send(Command::FastForward(layout, tokens, readout, rollback))?;
         maintenance();
         let results = self.peers.collect()?;
         self.sync_resident_graphs();
@@ -2067,8 +2168,10 @@ impl Team {
         let has_rejection = !readout.rejection.is_empty();
         let parameters = Arc::clone(&readout.parameters);
         let first_input = readout.first_input.clone();
-        self.peers
-            .send(Command::FastVerifyForward(layout, journal, tokens, readout))?;
+        let rollback = self.pending_finish_verification.borrow_mut().take();
+        self.peers.send(Command::FastVerifyForward(
+            layout, journal, tokens, readout, rollback,
+        ))?;
         let results = self.peers.collect()?;
         self.sync_resident_graphs();
         collect_forward_outputs(
@@ -2092,6 +2195,7 @@ impl Team {
         )
     }
     pub fn begin_forward(&self, layout: &Layout) -> Result<PreparedForward> {
+        self.flush_pending_verification()?;
         self.cached_budget.set(None);
         let prepared = begin_forward(&self.peers, layout)?;
         self.sync_resident_graphs();
@@ -2107,6 +2211,7 @@ impl Team {
         layout: &Layout,
         journal: Vec<(usize, usize)>,
     ) -> Result<Instant> {
+        self.flush_pending_verification()?;
         self.cached_budget.set(None);
         let started = Instant::now();
         self.peers.send(Command::GrowCachedAndBeginVerification(

@@ -91,16 +91,31 @@ impl Runtime {
             .max(started.elapsed().as_secs_f64());
         Ok(true)
     }
-    /// Reclaim a batch of stale device prefixes directly on device without
-    /// synchronous PCIe host offload, for latency-critical HBM pressure paths.
+    fn active_device_lineage(&self) -> std::collections::HashSet<u64> {
+        let mut active = std::collections::HashSet::new();
+        for &key in self.active_prefixes.values() {
+            self.cache.device.ancestor_ids(key, &mut active);
+        }
+        active
+    }
+    /// Reclaim stale device prefixes directly on device without synchronous
+    /// PCIe host offload, protecting active conversation lineages and stopping
+    /// once a bounded HBM quantum has been reclaimed to avoid cache overshoot.
     pub(super) fn evict_fast_except(
         &mut self,
         protected: Option<u64>,
         max_batch: usize,
     ) -> Result<bool> {
+        const TARGET_FREED_BYTES: usize = 64 << 20;
+        let active = self.active_device_lineage();
+        let before_bytes = self.cache.device.bytes;
         let mut victims = Vec::with_capacity(max_batch.max(1));
         for _ in 0..max_batch.max(1) {
-            let Some(key) = self.cache.device.victim_except(protected) else {
+            let Some(key) = self
+                .cache
+                .device
+                .victim_except_with_active(protected, |id| active.contains(&id))
+            else {
                 break;
             };
             let entry = self
@@ -109,6 +124,9 @@ impl Runtime {
                 .remove(key)
                 .ok_or("Missing device prefix")?;
             victims.push(entry.snapshot.id);
+            if before_bytes.saturating_sub(self.cache.device.bytes) >= TARGET_FREED_BYTES {
+                break;
+            }
         }
         if victims.is_empty() {
             return Ok(false);
@@ -124,7 +142,12 @@ impl Runtime {
         self.evict_except(None)
     }
     pub(super) fn evict_except(&mut self, protected: Option<u64>) -> Result<bool> {
-        let Some(key) = self.cache.device.victim_except(protected) else {
+        let active = self.active_device_lineage();
+        let Some(key) = self
+            .cache
+            .device
+            .victim_except_with_active(protected, |id| active.contains(&id))
+        else {
             return Ok(false);
         };
         let entry = &self.cache.device.entries[&key];
@@ -190,10 +213,12 @@ fn matched_tier(
     media: &Media,
     reserve: usize,
 ) -> Option<Hit> {
+    // Restoring a tiny prefix snapshot on a multi-token prompt costs ~10–40 ms
+    // of 8-rank VMM/DMA work; only restore partial prefixes once the saved
+    // prefill exceeds restore latency (>= 256 tokens when reserve >= 64).
+    let min_partial = if reserve >= 64 { 256 } else { 2 };
     let score = |entry: &Entry<Snapshot>| {
-        // Restoring a 1-token BOS-only snapshot on a multi-token prompt costs
-        // ~18 ms of 8-rank IPC/DMA to save 1 token (~0.07 ms of prefill).
-        ((entry.tokens.len() > 1 || entry.tokens.len() == input.len())
+        ((entry.tokens.len() >= min_partial || entry.tokens.len() == input.len())
             && (entry.tokens.len() <= input.len().saturating_sub(reserve)
                 || entry.tokens.len() == input.len() && entry.snapshot.output.is_some()))
         .then_some(-(entry.tokens.len() as f64))
@@ -275,5 +300,32 @@ mod tests {
         assert_eq!(stats.host_resident_bytes, 160 * 8);
         assert_eq!(stats.host_entries, 2);
         assert!(cache.host.bytes * 8 <= cache.host.budget * 8);
+    }
+    #[test]
+    fn partial_prefix_restore_requires_minimum_saved_tokens_when_reserving_decoder_window() {
+        let mut cache = Tiered::new(4096, 4096);
+        let short_prefix: Vec<u32> = (0..128).collect();
+        let long_prefix: Vec<u32> = (0..256).collect();
+        let query: Vec<u32> = (0..512).collect();
+
+        cache.device.insert(entry(&short_prefix, 1));
+        assert_eq!(matched_tier(&cache, &query, &Media::default(), 128), None);
+
+        // Exact complete prompt with cached output head still matches even below 256 tokens.
+        let mut exact = entry(&short_prefix, 2);
+        exact.snapshot.output = Some(Arc::new(Output::default()));
+        exact.logits_valid = true;
+        cache.device.insert(exact);
+        assert_eq!(
+            matched_tier(&cache, &short_prefix, &Media::default(), 128),
+            Some((false, 2))
+        );
+
+        // Partial prefixes at or above 256 tokens restore normally.
+        cache.device.insert(entry(&long_prefix, 3));
+        assert_eq!(
+            matched_tier(&cache, &query, &Media::default(), 128),
+            Some((false, 3))
+        );
     }
 }

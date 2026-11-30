@@ -430,10 +430,48 @@ impl<T: Resident> Cache<T> {
         let victim = self.victim_except(protected)?;
         self.remove(victim)
     }
+    /// Collect `id` and all media-compatible ancestor endpoint IDs along its
+    /// radix path so eviction can protect active conversation lineages.
+    pub fn ancestor_ids(&self, id: u64, out: &mut std::collections::HashSet<u64>) {
+        let Some(entry) = self.entries.get(&id) else {
+            return;
+        };
+        out.insert(id);
+        let (mut node, mut depth) = (&self.root, 0);
+        while let Some(child) = entry
+            .tokens
+            .get(depth)
+            .and_then(|tok| node.children.get(tok))
+        {
+            depth += child.label.len();
+            if depth > entry.tokens.len() {
+                break;
+            }
+            for &eid in &child.endpoints {
+                if self.entries[&eid].media.common_tokens(&entry.media, depth) == depth {
+                    out.insert(eid);
+                }
+            }
+            if depth == entry.tokens.len() {
+                break;
+            }
+            node = child;
+        }
+    }
     /// Select without unpublishing the source. Tier transfers commit removal
     /// only after the adapter reports successful completion.
     pub fn victim_except(&self, protected: Option<u64>) -> Option<u64> {
         self.victim_with_priority(protected, false, |_| false)
+    }
+    /// Protect active conversation lineages during eviction unless no inactive
+    /// victims remain, without penalizing newly stored prompt checkpoints
+    /// (`hits == 0`, `logits_valid == false`) behind stale multi-hit entries.
+    pub fn victim_except_with_active(
+        &self,
+        protected: Option<u64>,
+        active_prompt: impl Fn(u64) -> bool,
+    ) -> Option<u64> {
+        self.victim_with_priority(protected, false, active_prompt)
     }
 
     /// GPU capture preserves live prompts first, then favors prompt

@@ -382,6 +382,9 @@ pub(super) fn preflight(model: &Model, base: &Path) -> Result<()> {
                                     || c.columns[mapping[a.column]]
                                         .decode
                                         .is_some_and(|d| d != packet.batch_decode)
+                                    || c.columns[mapping[a.column]]
+                                        .max_rows
+                                        .is_some_and(|cap| packet.dispatch_max() > cap)
                             })
                         {
                             return Err("Invalid owner pointee access contract".into());
