@@ -15,7 +15,7 @@ impl memory::Pressure for Runtime {
         self.team.has_budget(requirement)
     }
     fn evict_prefix(&mut self) -> Result<bool> {
-        self.evict_fast_except(None, 16, 64 << 20)
+        self.evict_for_pressure(None)
     }
     fn evict_program(&mut self) -> Result<bool> {
         let reclaimed = self.team.reclaim_programs()?;
@@ -37,7 +37,7 @@ impl memory::Pressure for AdmissionPressure<'_> {
         self.runtime.team.has_budget(requirement)
     }
     fn evict_prefix(&mut self) -> Result<bool> {
-        self.runtime.evict_fast_except(self.protected, 16, 64 << 20)
+        self.runtime.evict_for_pressure(self.protected)
     }
     fn evict_program(&mut self) -> Result<bool> {
         let reclaimed = self.runtime.team.reclaim_programs_for_admission()?;
@@ -163,6 +163,8 @@ pub struct Runtime {
 #[derive(Default)]
 struct HealthCounters {
     host_evict_max_s: f64,
+    prefix_evictions: usize,
+    host_prefix_evictions: usize,
     prefix_save_skips: usize,
     program_reclaims: usize,
     sampling_request_failures: usize,
@@ -461,8 +463,8 @@ impl Runtime {
             device_prefix_bytes: self.cache.device.bytes,
             host_prefix_entries: self.cache.host.entries.len(),
             host_prefix_bytes: self.cache.host.bytes.saturating_mul(self.team.ranks()),
-            prefix_evictions: self.prefix.evictions + self.cache_reclamation.device,
-            host_prefix_evictions: self.prefix.host_evictions + self.cache_reclamation.host,
+            prefix_evictions: self.health.prefix_evictions,
+            host_prefix_evictions: self.health.host_prefix_evictions,
             host_evict_max_s: self.health.host_evict_max_s,
             prefix_save_skips: self.health.prefix_save_skips,
             program_reclaims: self.health.program_reclaims,
@@ -759,9 +761,12 @@ impl Runtime {
                         .cached_deficit(needed)
                         .saturating_add(32 << 20)
                         .max(64 << 20);
-                    if spill_start.elapsed().as_secs_f64() >= 0.02
-                        || !self.evict_fast_except(protected, 64, target)?
-                    {
+                    let evicted = if self.cache.host.budget > 0 {
+                        self.evict_for_pressure(protected)?
+                    } else {
+                        self.evict_fast_except(protected, 64, target)?
+                    };
+                    if spill_start.elapsed().as_secs_f64() >= 0.02 || !evicted {
                         break;
                     }
                     if self.team.has_budget(needed)? {
@@ -873,6 +878,8 @@ impl Runtime {
         } else {
             None
         };
+        let pending_images =
+            self.pending_images(&input.input_tokens, input.images, offset, &media)?;
         let mut admit_s = 0.;
         if resident {
             let limit = input
@@ -917,8 +924,6 @@ impl Runtime {
                 })
             ));
         }
-        let pending_images =
-            self.pending_images(&input.input_tokens, input.images, offset, &media)?;
         // Kick off background Engram gather on admission for text prompts with
         // uncached prefill tokens so short continuations hit prepared rows on
         // their very first mixed packet.

@@ -1024,7 +1024,10 @@ impl Team {
                                     Ok(saved) => {
                                         host_snapshots.insert(id, saved);
                                         snapshots.remove(&id);
-                                        Ok(Reply::Ready)
+                                        let removed = BTreeSet::from([id]);
+                                        worker
+                                            .prune_orphaned_idle_pages(&removed)
+                                            .map(|()| Reply::Ready)
                                     }
                                     Err(error) if !worker.session.is_poisoned() => {
                                         Ok(Reply::SaveSkipped(error))
@@ -1716,6 +1719,16 @@ impl Team {
         if !self.is_resident(layout) {
             return false;
         }
+        // Under tight HBM, prefer the coordinated slow verification path so any
+        // journal/growth OOM falls back to ordinary decode before entering HCCL.
+        if !journal.is_empty()
+            && self
+                .cached_budget
+                .get()
+                .is_some_and(|(min_dev, _, _)| min_dev < (512 << 20))
+        {
+            return false;
+        }
         let pooled = self.verified_journal_rows.borrow();
         if journal
             .iter()
@@ -1874,8 +1887,10 @@ impl Team {
         if all_valid && min_free != usize::MAX {
             self.rank_free_range.set((min_free, max_free));
             self.cached_budget.set(Some((min_free, min_sess, false)));
-        } else if let (Some((min_dev, min_sess, _)), Some((delta_dev, delta_sess))) =
-            (prev_budget, self.local_owner_delta(limit))
+        } else if !heavy
+            && snapshot.is_none()
+            && let (Some((min_dev, min_sess, _)), Some((delta_dev, delta_sess))) =
+                (prev_budget, self.local_owner_delta(limit))
         {
             self.cached_budget.set(Some((
                 min_dev.saturating_sub(delta_dev),

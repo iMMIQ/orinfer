@@ -482,7 +482,7 @@ impl Worker {
             trunk: split_keys.as_ref().map(|s| &s.trunk),
             tail: split_keys.as_ref().and_then(|s| s.tail.as_ref()),
             head: split_keys.as_ref().and_then(|s| s.head.as_ref()),
-            keep_idle_owner: false,
+            min_idle_owners: 0,
         };
         self.reserve_batch_memory_protected(
             memory::Requirement::workspace(),

@@ -376,7 +376,7 @@ impl Worker {
         &mut self,
     ) -> Result<bool> {
         self.evict_batch_program_protected(&ProtectedKeys {
-            keep_idle_owner: true,
+            min_idle_owners: 1,
             ..ProtectedKeys::default()
         })
     }
@@ -389,7 +389,7 @@ impl Worker {
             self.session.trim_device_caches();
             return Ok(true);
         }
-        let min_idle = usize::from(protected.keep_idle_owner);
+        let min_idle = protected.min_idle_owners;
         let dropped_idle = {
             let runtime = self.batch.as_mut().ok_or("Missing batch runtime")?;
             if runtime.idle_owners.len() > min_idle {
@@ -499,11 +499,19 @@ impl Worker {
             .filter(|id| *id != 0 && !runtime.owners.contains_key(id))
             .collect::<std::collections::BTreeSet<_>>()
             .len();
-        let new_banks = count.saturating_sub(runtime.idle_owners.len());
+        let reused_idle = count.min(runtime.idle_owners.len());
+        let new_banks = count.saturating_sub(reused_idle);
         let (arena, allocation) = self.fixed_owner_layout()?;
         let arena_bytes = allocation.bytes;
         let needed = Requirement::owners(allocation, new_banks, 0)?;
-        self.reserve_batch_memory(needed, "owner admission")?;
+        self.reserve_batch_memory_protected(
+            needed,
+            "owner admission",
+            &ProtectedKeys {
+                min_idle_owners: reused_idle,
+                ..ProtectedKeys::default()
+            },
+        )?;
         for &id in ids {
             if self.batch.as_ref().unwrap().owners.contains_key(&id) {
                 continue;

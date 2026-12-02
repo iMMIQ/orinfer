@@ -85,6 +85,7 @@ impl Runtime {
         let count = victims.len();
         self.team.exchange(Command::EvictMany(victims))?;
         self.cache_reclamation.host += count;
+        self.health.host_prefix_evictions += count;
         self.health.host_evict_max_s = self
             .health
             .host_evict_max_s
@@ -135,9 +136,85 @@ impl Runtime {
         let count = victims.len();
         self.team.exchange(Command::EvictMany(victims))?;
         self.cache_reclamation.device += count;
+        self.health.prefix_evictions += count;
         self.cache
             .update_statistics(self.team.ranks(), &mut self.prefix);
         Ok(true)
+    }
+    /// Reclaim device prefix entries under HBM pressure. When CPU host offload is
+    /// configured (`--kv-offload-mib > 0`), demote reusable bounded victims to
+    /// host RAM while batch-discarding tiny or oversize COW leaves quickly.
+    pub(super) fn evict_for_pressure(&mut self, protected: Option<u64>) -> Result<bool> {
+        if self.cache.host.budget == 0 {
+            return self.evict_fast_except(protected, 16, 64 << 20);
+        }
+        let active = self.active_device_lineage();
+        let Some(first_key) = self
+            .cache
+            .device
+            .victim_except_with_active(protected, |id| active.contains(&id))
+        else {
+            return Ok(false);
+        };
+        if self.should_offload_entry(first_key) {
+            return self.evict_except(protected);
+        }
+        // Batch-evict consecutive non-offloadable entries without discarding
+        // offload-eligible entries behind them.
+        let before_bytes = self.cache.device.bytes;
+        let mut victims = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let Some(key) = self
+                .cache
+                .device
+                .victim_except_with_active(protected, |id| active.contains(&id))
+            else {
+                break;
+            };
+            if !victims.is_empty() && self.should_offload_entry(key) {
+                break;
+            }
+            let entry = self
+                .cache
+                .device
+                .remove(key)
+                .ok_or("Missing device prefix")?;
+            victims.push(entry.snapshot.id);
+            if before_bytes.saturating_sub(self.cache.device.bytes) >= (64 << 20) {
+                break;
+            }
+        }
+        if victims.is_empty() {
+            return Ok(false);
+        }
+        let count = victims.len();
+        self.team.exchange(Command::EvictMany(victims))?;
+        self.cache_reclamation.device += count;
+        self.health.prefix_evictions += count;
+        self.cache
+            .update_statistics(self.team.ranks(), &mut self.prefix);
+        Ok(true)
+    }
+    fn should_offload_entry(&self, key: u64) -> bool {
+        if self.cache.host.budget == 0 {
+            return false;
+        }
+        let Some(entry) = self.cache.device.entries.get(&key) else {
+            return false;
+        };
+        if entry.tokens.len() < 256 && entry.snapshot.output.is_none() {
+            return false;
+        }
+        let freed_device = self.cache.device.unique_bytes(key);
+        let new_host_bytes: usize = entry
+            .snapshot
+            .banks
+            .iter()
+            .filter(|(bank_id, _)| !self.cache.host.contains_bank(bank_id.saturating_mul(2)))
+            .map(|(_, bytes)| *bytes)
+            .sum();
+        self.active.is_empty()
+            || (new_host_bytes <= (64 << 20) && new_host_bytes <= freed_device.saturating_mul(4))
     }
     pub(super) fn evict(&mut self) -> Result<bool> {
         self.evict_except(None)
@@ -151,23 +228,11 @@ impl Runtime {
         else {
             return Ok(false);
         };
+        let allow_offload = self.should_offload_entry(key);
         let entry = &self.cache.device.entries[&key];
         let id = entry.snapshot.id;
-        let freed_device = self.cache.device.unique_bytes(key);
-        let new_host_bytes: usize = entry
-            .snapshot
-            .banks
-            .iter()
-            .filter(|(bank_id, _)| !self.cache.host.contains_bank(**bank_id))
-            .map(|(_, bytes)| *bytes)
-            .sum();
-        // During active serving, skip synchronous PCIe offload when a COW leaf
-        // would copy far more shared ancestor bytes than it frees on device (or
-        // exceed a bounded per-rank transfer), avoiding multi-second stalls.
-        let allow_offload = self.active.is_empty()
-            || (new_host_bytes <= (32 << 20) && new_host_bytes <= freed_device.saturating_mul(4));
         let mut host_snapshot = None;
-        if self.cache.host.budget > 0 && allow_offload {
+        if allow_offload {
             let banks = self.team.offload_allocations(id)?;
             let snapshot = Snapshot {
                 id,
@@ -203,6 +268,7 @@ impl Runtime {
             self.cache_reclamation.demotions += 1;
         }
         self.cache_reclamation.device += 1;
+        self.health.prefix_evictions += 1;
         self.cache
             .update_statistics(self.team.ranks(), &mut self.prefix);
         Ok(true)
@@ -304,7 +370,7 @@ mod tests {
     }
     #[test]
     fn partial_prefix_restore_requires_minimum_saved_tokens_when_reserving_decoder_window() {
-        let mut cache = Tiered::new(4096, 4096);
+        let mut cache = Tiered::<Snapshot, Snapshot>::new(4096, 4096);
         let short_prefix: Vec<u32> = (0..128).collect();
         let long_prefix: Vec<u32> = (0..256).collect();
         let query: Vec<u32> = (0..512).collect();
@@ -328,5 +394,26 @@ mod tests {
             matched_tier(&cache, &query, &Media::default(), 128),
             Some((false, 3))
         );
+    }
+    #[test]
+    fn host_bank_deduplication_uses_even_allocation_key_space() {
+        let mut cache = Tiered::<Snapshot, Snapshot>::new(4096, 4096);
+        let bank_id = 7u64;
+        cache.host.insert(Entry::new(
+            (0..256).collect(),
+            Media::default(),
+            Snapshot {
+                id: 1,
+                banks: [(bank_id, 64)].into(),
+                output: None,
+                host_overhead: 16,
+            },
+            80,
+            0,
+            false,
+        ));
+        // `Resident::allocations` maps device/host bank IDs into even keys (`bank_id * 2`).
+        assert!(!cache.host.contains_bank(bank_id));
+        assert!(cache.host.contains_bank(bank_id.saturating_mul(2)));
     }
 }

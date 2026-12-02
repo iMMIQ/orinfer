@@ -1182,7 +1182,10 @@ impl Runtime {
                 );
             }
             let Some(committed) = self.verify_request_tokens(requests[i], &draft, target)? else {
-                rollback.push((slot, 0));
+                // Failed requests already marked `decoder.failure()` (`is_finished() == true`)
+                // and will be released immediately without saving a snapshot or running another
+                // step. Never push `(slot, 0)` into `rollback` (rejected by `restore_mutable`,
+                // and unjournaled whenever `count == 0`).
                 continue;
             };
             let request = &mut requests[i];

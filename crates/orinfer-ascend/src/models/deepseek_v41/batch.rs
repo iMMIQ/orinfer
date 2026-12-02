@@ -360,7 +360,7 @@ pub(in crate::models::deepseek_v41) struct ProtectedKeys<'a> {
     pub trunk: Option<&'a TrunkKey>,
     pub tail: Option<&'a TailKey>,
     pub head: Option<&'a HeadKey>,
-    pub keep_idle_owner: bool,
+    pub min_idle_owners: usize,
 }
 impl<'a> ProtectedKeys<'a> {
     pub(in crate::models::deepseek_v41) fn for_layout(
@@ -372,7 +372,7 @@ impl<'a> ProtectedKeys<'a> {
             trunk: split.map(|s| &s.trunk),
             tail: split.and_then(|s| s.tail.as_ref()),
             head: split.and_then(|s| s.head.as_ref()),
-            keep_idle_owner: false,
+            min_idle_owners: 0,
         }
     }
 }
@@ -1790,7 +1790,7 @@ impl Worker {
                 .as_ref()
                 .filter(|_| !head)
                 .and_then(|s| s.head.as_ref()),
-            keep_idle_owner: false,
+            min_idle_owners: 0,
         };
         self.reserve_batch_memory_protected(
             super::memory::Requirement::workspace(),
@@ -2000,7 +2000,7 @@ impl Worker {
                     trunk: Some(&split.trunk),
                     tail: split.tail.as_ref(),
                     head: split.head.as_ref(),
-                    keep_idle_owner: false,
+                    min_idle_owners: 0,
                 },
             )?;
             let packet = self
@@ -2170,7 +2170,7 @@ impl Worker {
             trunk: Some(&split.trunk),
             tail: split.tail.as_ref(),
             head: split.head.as_ref(),
-            keep_idle_owner: false,
+            min_idle_owners: 0,
         });
         self.w4.retain(|_, w| w.strong_count() > 0);
         Ok(())

@@ -370,11 +370,22 @@ impl Session {
                 });
             growth[index].1 = growth[index].1.max(end);
         }
-        let additional = growth.iter().try_fold(0usize, |sum, (buffer, end)| {
-            let memory = buffer.allocation.virtual_memory.as_ref().unwrap().borrow();
-            sum.checked_add(memory.region.extent(*end)? - memory.region.mapped)
-                .ok_or_else(|| "ACL demand growth extent overflow".to_string())
-        })?;
+        let (additional, pool_eligible) =
+            growth
+                .iter()
+                .try_fold((0usize, 0usize), |(sum, eligible), (buffer, end)| {
+                    let memory = buffer.allocation.virtual_memory.as_ref().unwrap().borrow();
+                    let delta = memory.region.extent(*end)? - memory.region.mapped;
+                    let next_sum = sum
+                        .checked_add(delta)
+                        .ok_or_else(|| "ACL demand growth extent overflow".to_string())?;
+                    let next_eligible = if delta == memory.api.cached_grain {
+                        eligible.saturating_add(delta)
+                    } else {
+                        eligible
+                    };
+                    Ok::<_, String>((next_sum, next_eligible))
+                })?;
         if additional == 0 {
             return Ok(());
         }
@@ -384,11 +395,13 @@ impl Session {
             .borrow()
             .iter()
             .map(|&(_, b)| b)
-            .sum();
+            .sum::<usize>()
+            .min(pool_eligible);
         // When `sync_after` is false (async compute-stream growth) and the
-        // already-synced physical page pool covers `additional`, skip the
-        // host stream drain because newly mapped offsets are previously unmapped
-        // and trailing zeroing executes in compute-stream order.
+        // already-synced physical page pool covers `additional` (all growths
+        // matching the cached grain), skip the host stream drain because newly
+        // mapped offsets are previously unmapped and trailing zeroing executes
+        // in compute-stream order.
         if sync_after || reusable_pages < additional {
             // The prior fence can release completion-owned temporary buffers.
             // Check available capacity after those resources have been retired.
@@ -399,7 +412,8 @@ impl Session {
                 .borrow()
                 .iter()
                 .map(|&(_, b)| b)
-                .sum();
+                .sum::<usize>()
+                .min(pool_eligible);
         }
         if additional > self.remaining_device_bytes().saturating_add(reusable_pages)
             && self.pooled_device_bytes() > 0
@@ -412,7 +426,8 @@ impl Session {
             .borrow()
             .iter()
             .map(|&(_, b)| b)
-            .sum();
+            .sum::<usize>()
+            .min(pool_eligible);
         if additional > self.remaining_device_bytes().saturating_add(reusable_pages) {
             return Err("ACL demand growth exceeds remaining session budget".into());
         }
@@ -992,11 +1007,22 @@ impl Session {
         bytes: &[u8],
     ) -> Result<Rc<SharedAllocation>> {
         descriptor.owner.require(self.context.owner)?;
-        if !descriptor.paged
-            || bytes.len() != descriptor.used
-            || descriptor.bytes > self.remaining_device_bytes()
-        {
+        if !descriptor.paged || bytes.len() != descriptor.used {
             return Err("Invalid or unreserved host KV materialization".into());
+        }
+        let has_pooled = self
+            .context
+            .physical_page_pool
+            .borrow()
+            .iter()
+            .any(|&(_, b)| b == descriptor.bytes);
+        if !has_pooled {
+            if descriptor.bytes > self.remaining_device_bytes() && self.pooled_device_bytes() > 0 {
+                self.trim_device_caches();
+            }
+            if descriptor.bytes > self.remaining_device_bytes() {
+                return Err("Invalid or unreserved host KV materialization".into());
+            }
         }
         let canonical = self.reserve(descriptor.bytes)?;
         {
@@ -1007,22 +1033,31 @@ impl Session {
                 .as_ref()
                 .unwrap()
                 .borrow_mut();
-            let mut handle = ptr::null_mut();
-            check(
+            let pooled_handle = {
+                let mut pool = self.context.physical_page_pool.borrow_mut();
+                pool.iter()
+                    .rposition(|&(_, b)| b == descriptor.bytes)
+                    .map(|i| pool.swap_remove(i).0)
+            };
+            let handle = if let Some(h) = pooled_handle {
+                h as usize as Handle
+            } else {
+                let mut h = ptr::null_mut();
+                let props = properties(&self.context);
                 // SAFETY: Valid physical capacity and live handle output.
-                unsafe {
-                    (memory.api.allocate)(
-                        &mut handle,
-                        descriptor.bytes,
-                        &properties(&self.context),
-                        0,
-                    )
-                },
-                "restore CPU KV backing",
-            )?;
-            self.context
-                .device_bytes
-                .set(self.allocated_bytes() + descriptor.bytes);
+                let mut status =
+                    unsafe { (memory.api.allocate)(&mut h, descriptor.bytes, &props, 0) };
+                if status != 0 && self.pooled_device_bytes() > 0 {
+                    self.trim_device_caches();
+                    // SAFETY: Retry allocation after releasing cached physical pages.
+                    status = unsafe { (memory.api.allocate)(&mut h, descriptor.bytes, &props, 0) };
+                }
+                check(status, "restore CPU KV backing")?;
+                self.context
+                    .device_bytes
+                    .set(self.allocated_bytes() + descriptor.bytes);
+                h
+            };
             memory.region.mappings.push(Page {
                 id: descriptor.id,
                 offset: 0,
