@@ -16,7 +16,7 @@ def require_cann92(specs):
     compilers = [spec["compiler"] for spec in specs]
     versions = {compiler.get("cann_version") for compiler in compilers}
     identities = {
-        tuple(compiler.get(key) for key in ("cann_version", "cann_home", "bisheng", "tilelang"))
+        tuple(compiler.get(key) for key in ("cann_version", "bisheng", "tilelang"))
         for compiler in compilers
     }
     if (

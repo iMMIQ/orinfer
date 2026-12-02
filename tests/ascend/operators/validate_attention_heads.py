@@ -4,6 +4,7 @@ import argparse
 import ctypes
 from concurrent.futures import ThreadPoolExecutor
 from itertools import product
+import os
 from pathlib import Path
 
 from orinfer_build.common.files import atomic_json, file_hash
@@ -20,8 +21,9 @@ def main():
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--device", type=int, default=7)
     args = parser.parse_args()
-    if not 1 <= args.compile_workers <= 8:
-        parser.error("compile workers must be in1..8")
+    max_workers = max(8, os.cpu_count() or 8)
+    if not 1 <= args.compile_workers <= max_workers:
+        parser.error(f"compile workers must be in 1..{max_workers}")
     if not 1 <= min(args.heads) <= max(args.heads) <= 64:
         parser.error("heads must be in1..64")
     if not 1 <= min(args.rows + args.benchmark_rows) <= max(args.rows + args.benchmark_rows) <= 256:

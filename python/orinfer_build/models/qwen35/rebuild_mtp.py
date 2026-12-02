@@ -291,7 +291,17 @@ def rebuild(args):
             if name.startswith("RotationSigns.")
         }
         b.book = "orinfer.e8p_q4.selectors"
-        b.aot = Aot(operator, args.output, args.cache, b.weights.buffers, compile_lock=nullcontext)
+        b.aot = Aot(
+            operator,
+            args.output,
+            args.cache,
+            b.weights.buffers,
+            compile_lock=nullcontext,
+            source_modules=(
+                "orinfer_build.models.qwen35.compiler",
+                "orinfer_build.models.qwen35.rebuild_mtp",
+            ),
+        )
         b.aot.identity["source_execution_package"] = data["execution_package"]
         b.aot.compiler = Compiler(origin, operator, args.output, b.weights.buffers)
         b.aot.kernels = copy.deepcopy(package["kernels"])

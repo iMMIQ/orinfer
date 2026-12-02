@@ -5,7 +5,13 @@ import tempfile
 import tarfile
 import unittest
 from tests.support.model_package import data_package
-from tools.release.package import archive, execution_asset_identity, execution_assets, verify
+from tools.release.package import (
+    archive,
+    check_version_parity,
+    execution_asset_identity,
+    execution_assets,
+    verify,
+)
 
 
 class ReleaseTests(unittest.TestCase):
@@ -15,8 +21,8 @@ class ReleaseTests(unittest.TestCase):
             bundle = root / "bundle"
             bundle.mkdir()
             (bundle / "source.txt").write_text("fixed source")
-            archive(bundle, root / "one.tar.xz", 100)
-            archive(bundle, root / "two.tar.xz", 100)
+            archive(bundle, root / "one.tar.xz", 100, threads=2)
+            archive(bundle, root / "two.tar.xz", 100, threads=4)
             self.assertTrue((root / "one.tar.xz").read_bytes().startswith(b"\xfd7zXZ\0"))
             with tarfile.open(root / "one.tar.xz") as stream:
                 entry = stream.getmember("bundle/source.txt")
@@ -28,6 +34,21 @@ class ReleaseTests(unittest.TestCase):
             (root / "one.tar.xz").write_bytes(b"corrupt")
             with self.assertRaisesRegex(ValueError, "checksum"):
                 verify(root)
+
+    def test_version_parity_checks_all_manifests(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "tools/environments/cuda").mkdir(parents=True)
+            (root / "pyproject.toml").write_text('[project]\nversion = "1.2.3"\n')
+            (root / "tools/environments/cuda/pyproject.toml").write_text(
+                '[project]\nversion = "1.2.3"\n'
+            )
+            check_version_parity("1.2.3", root)
+            (root / "tools/environments/cuda/pyproject.toml").write_text(
+                '[project]\nversion = "1.2.2"\n'
+            )
+            with self.assertRaisesRegex(ValueError, "version mismatch"):
+                check_version_parity("1.2.3", root)
 
 
 class ExecutionAssetsTests(unittest.TestCase):

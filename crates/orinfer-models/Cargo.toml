@@ -8,6 +8,7 @@ publish.workspace = true
 
 [lib]
 crate-type = ["rlib"]
+doctest = false
 
 [lints]
 workspace = true
@@ -19,5 +20,5 @@ serde_json.workspace = true
 half.workspace = true
 sha2.workspace = true
 hex.workspace = true
-memmap2 = "=0.9.12"
-safetensors = "=0.8.0"
+memmap2.workspace = true
+safetensors.workspace = true

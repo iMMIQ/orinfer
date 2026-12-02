@@ -10,11 +10,16 @@ license.workspace = true
 name = "orinfer"
 path = "src/main.rs"
 
+[features]
+default = ["cuda", "ascend"]
+cuda = ["orinfer-api/cuda", "orinfer-engine/cuda"]
+ascend = ["orinfer-api/ascend", "orinfer-engine/ascend"]
+
 [dependencies]
 clap = { version = "=4.6.7", features = ["derive"] }
-libc = "=0.2.191"
-orinfer-api.workspace = true
-orinfer-engine.workspace = true
+libc.workspace = true
+orinfer-api = { workspace = true, default-features = false }
+orinfer-engine = { workspace = true, default-features = false }
 serde_json.workspace = true
 serde.workspace = true
 

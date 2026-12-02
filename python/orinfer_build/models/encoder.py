@@ -78,6 +78,11 @@ class Projections:
             args.cache,
             self.w.buffers,
             compile_lock=lambda: gpu_lock(self.lock),
+            source_modules=(
+                "orinfer_build.models.qwen35.compiler",
+                "orinfer_build.models.encoder",
+                type(self).__module__,
+            ),
         )
         self.aot.identity["weights"] = hashlib.sha256(self.state["contract"].encode()).hexdigest()
         self.aot.identity[identity_key] = str(identity_value)

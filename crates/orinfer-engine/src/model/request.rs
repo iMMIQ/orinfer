@@ -1,169 +1,83 @@
 //! Backend-neutral request handle consumed by the shared continuous worker.
 use crate::artifact::Result;
-use crate::models::deepseek_v41::provider::Request as Ascend;
-use crate::runtime::requests::RequestState as Cuda;
-use std::{
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use orinfer_engine_core::model::RequestCore;
 
-pub(crate) struct RequestCore {
-    pub(crate) owner: u64,
-    abandoned: Arc<Mutex<Vec<usize>>>,
-    pub(crate) slot: usize,
-    pub(crate) input: Vec<u32>,
-    pub(crate) history: Vec<u32>,
-    pub(crate) limit: usize,
-    pub(crate) sampling: crate::sampling::Options,
-    pub(crate) offset: usize,
-    pub(crate) prefilling: bool,
-    pub(crate) released: bool,
-    pub(crate) mtp: crate::mtp::Statistics,
-    pub(crate) generated: usize,
-    pub(crate) last_output: Instant,
-    pub(crate) last_prefill: Instant,
-    pub(crate) shared_work: bool,
-    pub(crate) decoder: crate::sampling::Decoder,
-    pub(crate) cache_prompt: bool,
-    pub(crate) cache_generated: bool,
-}
-impl Drop for RequestCore {
-    fn drop(&mut self) {
-        if !self.released
-            && let Ok(mut abandoned) = self.abandoned.lock()
-        {
-            abandoned.push(self.slot);
-        }
-    }
-}
-impl RequestCore {
-    pub(crate) fn new(
-        owner: u64,
-        slot: usize,
-        abandoned: Arc<Mutex<Vec<usize>>>,
-        input: Vec<u32>,
-        limit: usize,
-        sampling: crate::sampling::Options,
-        offset: usize,
-    ) -> Self {
-        let now = Instant::now();
-        Self {
-            owner,
-            slot,
-            abandoned,
-            history: input.clone(),
-            input,
-            limit,
-            sampling,
-            offset,
-            prefilling: true,
-            released: false,
-            mtp: Default::default(),
-            generated: 0,
-            last_output: now,
-            last_prefill: now,
-            shared_work: false,
-            decoder: Default::default(),
-            cache_prompt: true,
-            cache_generated: true,
-        }
-    }
-    /// Offline lookahead can retain shared branches without copying one-off
-    /// prompts and generated continuations into the cache.
-    pub fn retain_shared_prefixes_only(&mut self, full_prompt_shared: bool) {
-        self.cache_prompt = full_prompt_shared;
-        self.cache_generated = false;
-    }
-    pub fn set_constraint(
-        &mut self,
-        constraint: Box<dyn crate::sampling::Constraint>,
-    ) -> Result<()> {
-        if self.generated != 0 {
-            return Err("Attach constraint before generation".into());
-        }
-        self.decoder.set_constraint(constraint);
-        Ok(())
-    }
-    pub fn take_logprobs(&mut self) -> Vec<crate::sampling::TokenLogprob> {
-        self.decoder.take_records()
-    }
-    pub fn generated_tokens(&self) -> usize {
-        self.generated
-    }
-    pub fn decode_slack_s(&self, target_tpot_ms: f64) -> Option<f64> {
-        (!self.prefilling && !self.is_finished())
-            .then(|| target_tpot_ms / 1000. - self.last_output.elapsed().as_secs_f64())
-    }
-    pub fn is_prefilling(&self) -> bool {
-        self.prefilling
-    }
-    pub fn remaining_prefill_tokens(&self) -> usize {
-        if self.prefilling {
-            self.input.len().saturating_sub(self.offset)
-        } else {
-            0
-        }
-    }
-    pub fn is_finished(&self) -> bool {
-        self.generated == self.limit || self.released || self.decoder.finished()
-    }
-    pub fn speculation_statistics(&self) -> &crate::mtp::Statistics {
-        &self.mtp
-    }
-    pub fn constraint_finished(&self) -> bool {
-        self.decoder.finished()
-    }
-    pub fn failure(&self) -> Option<&str> {
-        self.decoder.failure()
-    }
-}
+#[cfg(feature = "ascend")]
+use orinfer_ascend::models::deepseek_v41::provider::Request as Ascend;
+#[cfg(feature = "cuda")]
+use orinfer_cuda::runtime::requests::RequestState as Cuda;
 
 enum Implementation {
+    #[cfg(feature = "cuda")]
     Cuda(Box<Cuda>),
+    #[cfg(feature = "ascend")]
     Ascend(Box<Ascend>),
+    #[cfg(not(any(feature = "cuda", feature = "ascend")))]
+    #[allow(dead_code)]
+    None(std::convert::Infallible),
 }
+
 pub struct RequestState(Implementation);
+
 impl RequestState {
+    #[cfg(feature = "cuda")]
     pub(super) fn cuda(inner: Cuda) -> Self {
         Self(Implementation::Cuda(Box::new(inner)))
     }
+    #[cfg(feature = "ascend")]
     pub(super) fn ascend(inner: Ascend) -> Self {
         Self(Implementation::Ascend(Box::new(inner)))
     }
-    pub(super) fn cuda_mut(&mut self) -> crate::artifact::Result<&mut Cuda> {
+    #[cfg(feature = "cuda")]
+    pub(super) fn cuda_mut(&mut self) -> Result<&mut Cuda> {
         match &mut self.0 {
             Implementation::Cuda(inner) => Ok(inner),
-            _ => Err("Request belongs to another backend".into()),
+            #[cfg(feature = "ascend")]
+            Implementation::Ascend(_) => Err("Request belongs to another backend".into()),
         }
     }
-    pub(super) fn ascend_mut(&mut self) -> crate::artifact::Result<&mut Ascend> {
+    #[cfg(feature = "ascend")]
+    pub(super) fn ascend_mut(&mut self) -> Result<&mut Ascend> {
         match &mut self.0 {
             Implementation::Ascend(inner) => Ok(inner),
-            _ => Err("Request belongs to another backend".into()),
+            #[cfg(feature = "cuda")]
+            Implementation::Cuda(_) => Err("Request belongs to another backend".into()),
         }
     }
+    #[cfg(feature = "cuda")]
     pub(super) fn cuda_ref(&self) -> Option<&Cuda> {
         match &self.0 {
             Implementation::Cuda(inner) => Some(inner),
-            _ => None,
+            #[cfg(feature = "ascend")]
+            Implementation::Ascend(_) => None,
         }
     }
+    #[cfg(feature = "ascend")]
     pub(super) fn ascend_ref(&self) -> Option<&Ascend> {
         match &self.0 {
             Implementation::Ascend(inner) => Some(inner),
-            _ => None,
+            #[cfg(feature = "cuda")]
+            Implementation::Cuda(_) => None,
         }
     }
     fn core(&self) -> &RequestCore {
         match &self.0 {
+            #[cfg(feature = "cuda")]
             Implementation::Cuda(inner) => &inner.core,
+            #[cfg(feature = "ascend")]
             Implementation::Ascend(inner) => &inner.core,
+            #[cfg(not(any(feature = "cuda", feature = "ascend")))]
+            Implementation::None(never) => match *never {},
         }
     }
     fn core_mut(&mut self) -> &mut RequestCore {
         match &mut self.0 {
+            #[cfg(feature = "cuda")]
             Implementation::Cuda(inner) => &mut inner.core,
+            #[cfg(feature = "ascend")]
             Implementation::Ascend(inner) => &mut inner.core,
+            #[cfg(not(any(feature = "cuda", feature = "ascend")))]
+            Implementation::None(never) => match *never {},
         }
     }
     pub fn retain_shared_prefixes_only(&mut self, full_prompt_shared: bool) {
@@ -173,7 +87,7 @@ impl RequestState {
     pub fn set_constraint(
         &mut self,
         constraint: Box<dyn crate::sampling::Constraint>,
-    ) -> crate::artifact::Result<()> {
+    ) -> Result<()> {
         self.core_mut().set_constraint(constraint)
     }
     pub fn take_logprobs(&mut self) -> Vec<crate::sampling::TokenLogprob> {
@@ -196,8 +110,12 @@ impl RequestState {
     /// Native asynchronous encoders retain charged host media until consumed.
     pub fn has_pending_host_images(&self) -> bool {
         match &self.0 {
+            #[cfg(feature = "cuda")]
             Implementation::Cuda(_) => false,
+            #[cfg(feature = "ascend")]
             Implementation::Ascend(inner) => inner.has_pending_host_images(),
+            #[cfg(not(any(feature = "cuda", feature = "ascend")))]
+            Implementation::None(never) => match *never {},
         }
     }
     pub fn remaining_prefill_tokens(&self) -> usize {
@@ -214,8 +132,12 @@ impl RequestState {
     }
     pub fn prefix_statistics(&self) -> &crate::prefix::Statistics {
         match &self.0 {
+            #[cfg(feature = "cuda")]
             Implementation::Cuda(inner) => inner.prefix_statistics(),
+            #[cfg(feature = "ascend")]
             Implementation::Ascend(inner) => inner.prefix_statistics(),
+            #[cfg(not(any(feature = "cuda", feature = "ascend")))]
+            Implementation::None(never) => match *never {},
         }
     }
     pub fn speculation_statistics(&self) -> &crate::mtp::Statistics {

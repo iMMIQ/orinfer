@@ -6,33 +6,28 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[lib]
+doctest = false
+
+[features]
+default = ["cuda", "ascend"]
+cuda = ["dep:orinfer-cuda"]
+ascend = ["dep:orinfer-ascend"]
+
 [lints]
 workspace = true
 
 [dependencies]
-cudarc = { version = "=0.19.10", default-features = false, features = ["std", "driver", "dynamic-loading", "cuda-12060"] }
-libloading = "=0.9.0"
+orinfer-engine-core.workspace = true
+orinfer-model-sdk.workspace = true
+orinfer-cuda = { workspace = true, optional = true }
+orinfer-ascend = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-hex.workspace = true
-
-half.workspace = true
-libc = "=0.2.191"
-memmap2 = "=0.9.12"
-safetensors = "=0.8.0"
-
-orinfer-model-sdk.workspace = true
-orinfer-models.workspace = true
-tar = { version = "=0.4.46", default-features = false }
-flate2 = "=1.1.10"
-tempfile = "=3.27.0"
-lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["std", "xz", "optimization"] }
-realfft = { version = "=3.5.1", default-features = false, features = ["neon"] }
-rayon = "=1.12.0"
 
 [dev-dependencies]
+flate2 = "=1.1.10"
 lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["encoder"] }
-
-[build-dependencies]
-cc = "=1.11.0"
+safetensors.workspace = true
+tar = { version = "=0.4.46", default-features = false }
+tempfile = "=3.27.0"

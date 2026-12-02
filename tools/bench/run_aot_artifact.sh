@@ -14,16 +14,20 @@ if [[ -e "$output_dir" ]]; then
 fi
 mkdir -p "$output_dir/source"
 # Freeze the CPU build before joining the shared GPU experiment queue.
-cargo build --release --offline -p orinfer-cli
+cargo build --release --locked --offline -p orinfer-cli
 cp --parents Cargo.toml Cargo.lock crates/orinfer-engine/Cargo.toml \
-    crates/orinfer-engine/src/*.rs crates/orinfer-cli/Cargo.toml crates/orinfer-cli/src/*.rs \
+    crates/orinfer-engine/src/*.rs crates/orinfer-engine-core/Cargo.toml \
+    crates/orinfer-engine-core/src/*.rs crates/orinfer-cuda/Cargo.toml \
+    crates/orinfer-cli/Cargo.toml crates/orinfer-cli/src/*.rs \
     tools/bench/run_aot_artifact.sh "$output_dir/source/"
 cp target/release/orinfer "$output_dir/source/orinfer"
 cp "$manifest_path" "$output_dir/manifest.json"
 sha256sum "$output_dir/source/orinfer" "$manifest_path" > "$output_dir/identities.txt"
 rustc --version --verbose > "$output_dir/rustc-version.txt"
 printf '%s\n' "$manifest_path" > "$output_dir/fixture-path.txt"
-exec 9>"$repo_dir/artifacts/gpu-experiment.lock"
+gpu_lock=$(python3 "$repo_dir/python/orinfer_build/common/paths.py" --root "$repo_dir" --gpu-lock)
+mkdir -p "$(dirname -- "$gpu_lock")"
+exec 9>"$gpu_lock"
 flock 9
 python3 tools/bench/sample_machine.py --output "$output_dir/machine-before.json"
 printf '%s\n' 'aot-load-validate-capture-replay' > "$output_dir/phase.txt"

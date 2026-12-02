@@ -1,0 +1,395 @@
+//! Generation orchestration, independent of API transport and CUDA graph binding.
+#[cfg(test)]
+use crate::backend::cuda::{check, sys};
+use crate::backend::{Executor, LoadStats};
+use crate::execution::{ExecutionPhase, LoadOptions};
+use crate::{artifact::Result, backend::floats};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::time::Instant;
+mod audio;
+mod benchmark;
+mod generation;
+#[cfg(test)]
+#[path = "../mtp_gpu_tests.rs"]
+mod mtp_gpu_tests;
+mod prefix;
+#[cfg(test)]
+mod reference_generation;
+pub mod requests;
+mod sampling;
+pub mod scoring;
+mod speculation;
+mod startup;
+mod vision;
+
+pub struct ModelRuntime {
+    pub frontend_assets: std::collections::BTreeMap<String, String>,
+    pub manifest: crate::model::Manifest,
+    execution: Executor,
+    stats: LoadStats,
+    pub speculation_statistics: Option<crate::mtp::Statistics>,
+    prefix_cache: crate::prefix::Tiered<
+        crate::backend::snapshot::Snapshot,
+        crate::backend::kv::host::HostSnapshot,
+    >,
+    host_kv_pool: crate::backend::kv::host::HostPool,
+    pub prefix_statistics: crate::prefix::Statistics,
+    pub prefix_hints: Vec<usize>,
+    prefill_costs: crate::scheduler::prefill::Profiles,
+    owner_id: u64,
+    abandoned: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    reserved_requests: std::collections::BTreeMap<usize, requests::Reservation>,
+    pub(crate) prefix_cache_limit: usize,
+    pub(crate) scheduler_statistics: crate::scheduler::Statistics,
+    scheduler_cursor: usize,
+    decode_turn: bool,
+    iteration_costs: std::collections::BTreeMap<requests::cost::Key, requests::cost::Sample>,
+    prefill_alternative: Option<requests::cost::Alternative>,
+    mtp_seconds_per_draft: f64,
+    dynamic_speculation: requests::speculation::control::Controller,
+    prompt_lookup: bool,
+    concurrent_sampled_lookup_rounds: usize,
+    sampled_lookup_costs: std::collections::BTreeMap<(usize, usize), crate::scheduler::Timing>,
+    startup_costs: std::collections::BTreeMap<(usize, usize, bool), crate::scheduler::Estimate>,
+    batch_plans: crate::batch_plan::BatchPlanCache,
+    request_hidden_ring: Option<String>,
+    buffer_uploads: std::collections::HashMap<String, usize>,
+    idle_admission_since: Option<Instant>,
+    last_cache_trim: Option<(Instant, requests::CacheTrimSnapshot)>,
+}
+impl ModelRuntime {
+    pub fn expert_cache_statistics(&self) -> Option<crate::execution::ExpertCacheStatistics> {
+        self.execution.expert_statistics()
+    }
+    pub fn scheduling_statistics(&self) -> crate::scheduler::Statistics {
+        let mut statistics = self.scheduler_statistics.clone();
+        statistics.batch_execution = self.execution.batch_statistics();
+        statistics.prefill_suspend_s = self.execution.workspace_save_s();
+        statistics.prefill_resume_s = self.execution.workspace_restore_s();
+        statistics
+    }
+    #[cfg(test)]
+    pub(crate) fn load(path: &std::path::Path) -> Result<Self> {
+        Self::load_with_options(path, LoadOptions::default())
+    }
+    pub fn load_with_options(path: &std::path::Path, options: LoadOptions) -> Result<Self> {
+        let started = Instant::now();
+        let mut prepared = crate::loader::load_with_experts(
+            path,
+            options.verify_weights,
+            !matches!(
+                options.resident_experts,
+                crate::execution::ResidentExperts::Full
+            ),
+        )?;
+        if prepared.plan.independent() {
+            return Err("This model provides independent encodings; use its embedding or reranking entrypoint".into());
+        }
+        let request_hidden_ring = prepared
+            .plan
+            .mtp
+            .as_ref()
+            .and_then(|s| s.hidden_ring.clone());
+        options.configure_mtp(&mut prepared.plan)?;
+        let preload = startup::kernels(&prepared.plan, prepared.execution_model.as_ref())?;
+        let indirect_packets = prepared.plan.packet_table().is_some();
+        let (execution, mut stats) = Executor::load(&prepared, options, &preload)?;
+        stats.load_to_ready_s = started.elapsed().as_secs_f64();
+        eprintln!(
+            "MODEL READY after {:.3}s; verify_weights={}",
+            stats.load_to_ready_s, options.verify_weights
+        );
+        let shapes = if prepared.plan.prefill_plans.is_empty() {
+            vec![prepared.plan.chunk_tokens]
+        } else {
+            prepared
+                .plan
+                .prefill_plans
+                .iter()
+                .map(|p| p.chunk_tokens)
+                .collect()
+        };
+        let capacity = shapes.iter().max().copied();
+        let mut prefill_costs = crate::scheduler::prefill::Profiles::new(shapes);
+        if let Some(capacity) = capacity
+            && prepared
+                .plan
+                .prefill_plans
+                .iter()
+                .any(|p| p.chunk_tokens == capacity && p.min_tokens == 1)
+        {
+            prefill_costs = prefill_costs.with_dynamic_capacity(capacity);
+        }
+        let mut buffer_uploads = std::collections::HashMap::new();
+        for buffer in &prepared.plan.buffers {
+            if buffer.access != crate::artifact::Access::Read
+                && buffer.data.is_none()
+                && let Ok(bytes) = buffer.bytes()
+            {
+                buffer_uploads.insert(buffer.name.clone(), bytes);
+            }
+        }
+        Ok(Self {
+            frontend_assets: prepared.frontend_assets,
+            manifest: prepared.plan,
+            execution,
+            stats,
+            speculation_statistics: None,
+            prefix_cache: crate::prefix::Tiered::new(
+                options.prefix_cache_bytes,
+                options.kv_offload_bytes,
+            ),
+            host_kv_pool: Default::default(),
+            prefix_statistics: crate::prefix::Statistics::default(),
+            prefix_hints: vec![],
+            prefill_costs,
+            owner_id: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
+            abandoned: Default::default(),
+            reserved_requests: Default::default(),
+            prefix_cache_limit: options.prefix_cache_bytes,
+            scheduler_statistics: Default::default(),
+            scheduler_cursor: 0,
+            decode_turn: false,
+            iteration_costs: Default::default(),
+            prefill_alternative: None,
+            mtp_seconds_per_draft: 0.055,
+            dynamic_speculation: Default::default(),
+            prompt_lookup: options.prompt_lookup,
+            concurrent_sampled_lookup_rounds: 0,
+            sampled_lookup_costs: Default::default(),
+            startup_costs: Default::default(),
+            batch_plans: crate::batch_plan::BatchPlanCache::new(
+                prepared.execution_model,
+                indirect_packets,
+            ),
+            request_hidden_ring,
+            buffer_uploads,
+            idle_admission_since: None,
+            last_cache_trim: None,
+        })
+    }
+    fn prepare_inputs(&self, tokens: &[u32], history: &[u32]) -> Result<()> {
+        self.prepare_program_inputs("target", tokens, history)
+    }
+    fn prepare_prefill_inputs(&self, program: &str, tokens: &[u32], history: &[u32]) -> Result<()> {
+        let program = if self
+            .manifest
+            .row_execution
+            .as_ref()
+            .is_some_and(|rows| rows.programs.contains(program))
+        {
+            program
+        } else {
+            "target"
+        };
+        self.prepare_program_inputs(program, tokens, history)
+    }
+    fn prepare_verification_inputs(
+        &self,
+        program: &str,
+        tokens: &[u32],
+        history: &[u32],
+    ) -> Result<()> {
+        // Dynamic prefill and exact verification can have the same logical
+        // row count with different physical input arenas. Let the registered
+        // model choose the verification arena from its execution program.
+        let program = if self.manifest.row_execution.is_some() {
+            program
+        } else {
+            "target"
+        };
+        self.prepare_program_inputs(program, tokens, history)
+    }
+    fn prepare_sequence_program_inputs_batch(
+        &mut self,
+        slots: &[usize],
+        items: &[(&str, &[u32], &[u32])],
+    ) -> Result<()> {
+        let uploads = &self.buffer_uploads;
+        let execution = &mut self.execution;
+        self.batch_plans
+            .prepare_batch_inputs(items, |idx, name, bytes| {
+                let Some(&limit) = uploads.get(name) else {
+                    return Err("Unknown or read-only model input upload".into());
+                };
+                if bytes.len() > limit {
+                    return Err("Invalid model input upload extent/access".into());
+                }
+                execution.upload_sequence_bytes(slots[idx], name, bytes)
+            })
+    }
+    fn prepare_sequence_program_inputs(
+        &mut self,
+        slot: usize,
+        program: &str,
+        tokens: &[u32],
+        history: &[u32],
+    ) -> Result<()> {
+        let uploads = &self.buffer_uploads;
+        let execution = &mut self.execution;
+        self.batch_plans
+            .prepare_inputs(program, tokens, history, |name, bytes| {
+                let Some(&limit) = uploads.get(name) else {
+                    return Err("Unknown or read-only model input upload".into());
+                };
+                if bytes.len() > limit {
+                    return Err("Invalid model input upload extent/access".into());
+                }
+                execution.upload_sequence_bytes(slot, name, bytes)
+            })
+    }
+    fn prepare_program_inputs(&self, program: &str, tokens: &[u32], history: &[u32]) -> Result<()> {
+        let uploads = &self.buffer_uploads;
+        self.batch_plans
+            .prepare_inputs(program, tokens, history, |name, bytes| {
+                let Some(&limit) = uploads.get(name) else {
+                    return Err("Unknown or read-only model input upload".into());
+                };
+                if bytes.len() > limit {
+                    return Err("Invalid model input upload extent/access".into());
+                }
+                self.upload_bytes(name, bytes)
+            })
+    }
+    fn launch_program(&self, name: &str, phase: ExecutionPhase) -> Result<()> {
+        self.execution.launch_program(name, phase)
+    }
+    fn launch_rows(&self, name: &str, rows: usize, phase: ExecutionPhase) -> Result<()> {
+        self.execution.submit_program_rows(name, rows, phase)?;
+        self.execution.sync()
+    }
+    fn upload_ids(&self, name: &str, ids: &[u32]) -> Result<()> {
+        self.execution.upload_ids(name, ids)
+    }
+    fn upload_bytes(&self, name: &str, data: &[u8]) -> Result<()> {
+        self.execution.upload_bytes(name, data)
+    }
+    fn read_control(&self, name: &str) -> Result<i32> {
+        self.execution.read_control(name)
+    }
+    fn read_controls(&self, name: &str, count: usize) -> Result<Vec<u32>> {
+        self.execution.read_controls(name, count)
+    }
+}
+pub fn run_model(
+    manifest_path: &std::path::Path,
+    requests_path: &std::path::Path,
+    options: LoadOptions,
+) -> Result<crate::model::Report> {
+    let requests = crate::model::read(requests_path)?;
+    ModelRuntime::load_with_options(manifest_path, options)?.benchmark(requests)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "Requires a real model, fixture and exclusive GPU experiment lock"]
+    fn multimodal_token_probe() {
+        #[derive(serde::Deserialize)]
+        struct Probe {
+            model: std::path::PathBuf,
+            input_tokens: Vec<u32>,
+            images: Vec<crate::vision::ImageInput>,
+            prefixes: Vec<Vec<u32>>,
+            target_tokens: Vec<u32>,
+            output: std::path::PathBuf,
+        }
+        let path = std::env::var("ORINFER_VISION_PROBE").expect("ORINFER_VISION_PROBE");
+        let probe: Probe = crate::model::read(std::path::Path::new(&path)).unwrap();
+        let mut model = crate::runtime::ModelRuntime::load(&probe.model).unwrap();
+        let options = crate::sampling::Options {
+            temperature: 0.,
+            ..Default::default()
+        };
+        let mut generated = vec![];
+        model
+            .generate(
+                &probe.input_tokens,
+                Some(&probe.images),
+                128,
+                &options,
+                || false,
+                |id| {
+                    generated.push(id);
+                    ![248046, 248044].contains(&id)
+                },
+            )
+            .unwrap();
+        let mut checks = vec![];
+        for prefix in &probe.prefixes {
+            let mut input = probe.input_tokens.clone();
+            input.extend(prefix);
+            let mut selected = 0;
+            model
+                .generate(
+                    &input,
+                    Some(&probe.images),
+                    1,
+                    &options,
+                    || false,
+                    |id| {
+                        selected = id;
+                        true
+                    },
+                )
+                .unwrap();
+            let spec = model
+                .manifest
+                .buffers
+                .iter()
+                .find(|b| b.name == model.manifest.logits)
+                .unwrap();
+            let mut raw = vec![0u8; spec.bytes().unwrap()];
+            // SAFETY: generate synchronized the producing stream; the host
+            // allocation covers the complete validated logits buffer.
+            unsafe {
+                check(
+                    sys::cuMemcpyDtoH_v2(
+                        raw.as_mut_ptr().cast(),
+                        model.execution.pointers[&model.manifest.logits],
+                        raw.len(),
+                    ),
+                    "probe logits",
+                )
+                .unwrap();
+            }
+            let logits = floats(&raw, spec.dtype);
+            assert!(logits.iter().all(|v| v.is_finite()));
+            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let log_z = f64::from(max)
+                + logits
+                    .iter()
+                    .map(|&v| f64::from(v - max).exp())
+                    .sum::<f64>()
+                    .ln();
+            let entry = |id: usize| {
+                serde_json::json!({
+                    "token_id":id,"logit":logits[id],"logprob":f64::from(logits[id])-log_z
+                })
+            };
+            let mut ids: Vec<usize> = (0..logits.len()).collect();
+            ids.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+            checks.push(serde_json::json!({"prefix":prefix,"selected":selected,
+                "top3":ids[..3].iter().map(|&id|entry(id)).collect::<Vec<_>>(),
+                "targets":probe.target_tokens.iter().map(|&id|entry(id as usize)).collect::<Vec<_>>()
+            }));
+        }
+        let result = serde_json::json!({"generated":generated,"checks":checks,
+            "seed":crate::sampling::EVALUATION_SEED});
+        use std::io::Write;
+        let mut output = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&probe.output)
+            .unwrap();
+        output
+            .write_all(serde_json::to_string_pretty(&result).unwrap().as_bytes())
+            .unwrap();
+        println!("{result}");
+    }
+}

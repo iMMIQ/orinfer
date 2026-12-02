@@ -15,6 +15,7 @@ from copy import deepcopy
 from functools import partial
 import json
 import math
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -200,8 +201,9 @@ def tune(args: Options):
         > 1
     ):
         raise ValueError("Choose one projection search mode")
-    if not 1 <= args.compile_workers <= 8:
-        raise ValueError("compile workers must be in 1..8")
+    max_workers = max(8, os.cpu_count() or 8)
+    if not 1 <= args.compile_workers <= max_workers:
+        raise ValueError(f"compile workers must be in 1..{max_workers}")
     if not 1 <= args.min_capacity <= 4096:
         raise ValueError("minimum capacity must be in 1..4096")
     if not 1 <= args.weight_buffers <= 64:

@@ -1556,8 +1556,17 @@ class CannToolchainTests(unittest.TestCase):
     def test_publication_requires_one_cann92_compiler(self):
         from orinfer_build.compiler.ascend.toolchain import require_cann92
 
-        source = dict(compiler=dict(cann_version="9.2.0", bisheng="pinned", tilelang="pinned"))
-        require_cann92([source, deepcopy(source)])
+        source = dict(
+            compiler=dict(
+                cann_version="9.2.0",
+                cann_home="/usr/local/Ascend/cann-9.2.0",
+                bisheng="pinned",
+                tilelang="pinned",
+            )
+        )
+        other_home = deepcopy(source)
+        other_home["compiler"]["cann_home"] = "/opt/Ascend/cann-9.2.0"
+        require_cann92([source, other_home])
         for compiler in [dict(cann_version="9.1.0"), {}, dict(cann_version="9.2.1")]:
             with self.assertRaisesRegex(ValueError, "every referenced"):
                 require_cann92([source, dict(compiler=compiler)])

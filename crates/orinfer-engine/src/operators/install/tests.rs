@@ -1,6 +1,11 @@
 use super::*;
+use crate::artifact::sha256;
 use serde_json::{Value, json};
-use std::io::Write;
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::PathBuf,
+};
 
 fn fixture(root: &Path) -> PathBuf {
     let package = root.join("source");
@@ -98,6 +103,7 @@ fn assert_empty(cache: &Path) {
 }
 
 #[test]
+#[cfg(feature = "ascend")]
 fn native_a2_installation_checks_plan_identity_before_publishing() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path();
@@ -327,4 +333,33 @@ fn concurrent_installs_publish_once() {
         );
     });
     assert_eq!(fs::read_dir(cache).unwrap().count(), 1);
+}
+
+#[test]
+fn multithreaded_block_xz_archive_installs_cleanly() {
+    let temp = tempfile::tempdir().unwrap();
+    let package = fixture(temp.path());
+    let mut tar = tar::Builder::new(Vec::new());
+    tar.append_dir_all(package.file_name().unwrap(), &package)
+        .unwrap();
+    let raw_tar = tar.into_inner().unwrap();
+    let mut child = match std::process::Command::new("xz")
+        .args(["-c", "-6", "-T2", "--block-size=16MiB"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => panic!("failed to run xz: {error}"),
+    };
+    child.stdin.take().unwrap().write_all(&raw_tar).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "xz failed: {:?}", output.status);
+    let archive_path = temp.path().join("package.tar.xz");
+    fs::write(&archive_path, output.stdout).unwrap();
+    let cache = temp.path().join("cache");
+    let installed = install(&archive_path, &cache).unwrap();
+    assert_eq!(installed.path, cache.join(&installed.digest));
+    assert!(installed.path.join("package.json").is_file());
 }

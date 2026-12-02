@@ -11,7 +11,7 @@ from orinfer_build.common.files import source_hash
 
 
 class Aot:
-    def __init__(self, root, output, cache, buffers, *, compile_lock):
+    def __init__(self, root, output, cache, buffers, *, compile_lock, source_modules=None):
         self.root, self.output, self.lock = root, output, compile_lock
         self.output.mkdir(parents=True, exist_ok=True)
         self.cache = BuildCache(cache)
@@ -21,16 +21,16 @@ class Aot:
         self.recipes = {}
         from orinfer_build.common.sources import source_closure
 
+        modules = tuple(
+            source_modules
+            or (
+                "orinfer_build.models.qwen35.compiler",
+                "orinfer_build.models.qwen35.build",
+            )
+        )
         sources = [
             ROOT / "tools/environments/cuda/uv.lock",
-            *source_closure(
-                [
-                    "orinfer_build.models.qwen35.compiler",
-                    "orinfer_build.models.qwen35.build",
-                    "orinfer_build.models.nemotron_embed.build",
-                    "orinfer_build.models.qwen_reranker.build",
-                ]
-            ),
+            *source_closure(modules),
         ]
         import torch
         import tilelang
@@ -41,6 +41,14 @@ class Aot:
             cuda=torch.version.cuda,
             target="sm_87",
         )
+
+    def compile_contract(self, key, *, weight_dependent=False):
+        base = (
+            dict(self.identity)
+            if weight_dependent
+            else {k: v for k, v in self.identity.items() if k != "weights"}
+        )
+        return dict(**base, operator=key)
 
     def emit(
         self,
@@ -54,6 +62,8 @@ class Aot:
         row_divisor=1,
         row_multiplier=1,
         constants=None,
+        uses_gpu=False,
+        weight_dependent=False,
     ):
         self.recipes[name] = (key, build, bindings, rows, dynamic, row_divisor, row_multiplier)
         if (
@@ -65,11 +75,16 @@ class Aot:
         if key not in self.objects:
 
             def construct(folder):
-                with self.lock():
+                if uses_gpu:
+                    with self.lock():
+                        kernel = build()
+                        export_kernel(kernel, folder)
+                else:
                     kernel = build()
                     export_kernel(kernel, folder)
 
-            artifact, hit = self.cache.get(dict(**self.identity, operator=key), construct)
+            contract = self.compile_contract(key, weight_dependent=weight_dependent)
+            artifact, hit = self.cache.get(contract, construct)
             self.objects[key] = artifact
             print("AOT", key, "cached" if hit else "compiled", flush=True)
         artifact = self.objects[key]

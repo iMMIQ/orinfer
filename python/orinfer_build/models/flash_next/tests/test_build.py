@@ -193,6 +193,36 @@ class BuildTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "geometry/view"):
             projection(kernel, host, operands, buffers, {"slot": dict(capacity=1024)}, {})
 
+    def test_kernel_source_identity_is_scoped_per_operator_family(self):
+        from orinfer_build.models.flash_next.build import kernel_source_identity
+
+        identities = {
+            kind: kernel_source_identity(kind) for kind in ("q4", "w8", "swiglu", "expert")
+        }
+        self.assertEqual(len(set(identities.values())), 4)
+
+    def test_build_cache_parallel_access_builds_once_and_shares_reads(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+
+        with tempfile.TemporaryDirectory() as directory:
+            cache = BuildCache(Path(directory))
+            calls = []
+            guard = threading.Lock()
+
+            def build(folder):
+                with guard:
+                    calls.append(1)
+                (folder / "kernel.cubin").write_bytes(b"payload")
+
+            contract = dict(source="v1", operator="op")
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(lambda _: cache.get(contract, build), range(8)))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len({path for path, _ in results}), 1)
+            self.assertEqual(sum(1 for _, hit in results if not hit), 1)
+            self.assertEqual(sum(1 for _, hit in results if hit), 7)
+
 
 if __name__ == "__main__":
     unittest.main()

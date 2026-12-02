@@ -62,28 +62,60 @@ def inventory(data, package, manifest, compiler):
 
 
 def source_identity():
-    """Pin reachable production code and the Rust model contract, excluding other tools/tests."""
+    """Pin Flash Next production code and its Rust model contract for build receipts."""
     from orinfer_build.common.sources import component_identity
 
     paths = [
         ROOT / p
         for p in (
-            "Cargo.lock",
-            "Cargo.toml",
-            "rust-toolchain.toml",
+            "configs/architecture-contract.json",
             "tools/environments/cuda/uv.lock",
         )
     ]
-    paths.extend((ROOT / "configs").glob("*.json"))
-    for crate in ("orinfer-models", "orinfer-model-sdk"):
-        base = ROOT / "crates" / crate
-        paths.append(base / "Cargo.toml")
-        paths.extend(
-            p
-            for p in (base / "src").rglob("*.rs")
-            if "tests" not in p.parts and not p.name.startswith("test_")
-        )
+    models_base = ROOT / "crates/orinfer-models"
+    paths.append(models_base / "Cargo.toml")
+    paths.extend(
+        p
+        for p in (models_base / "src").rglob("*.rs")
+        if "tests" not in p.parts
+        and not p.name.startswith("test_")
+        and not any(other in p.parts for other in ("qwen3_5", "nemotron_embed", "qwen_reranker"))
+        and p.name not in ("nemotron_embed.rs", "qwen_reranker.rs", "encoder.rs")
+    )
+    sdk_base = ROOT / "crates/orinfer-model-sdk"
+    paths.append(sdk_base / "Cargo.toml")
+    paths.extend(
+        p
+        for p in (sdk_base / "src").rglob("*.rs")
+        if "tests" not in p.parts and not p.name.startswith("test_")
+    )
     return component_identity(["orinfer_build.models.flash_next.build"], extra=paths)
+
+
+def kernel_source_identity(kind):
+    """Pin only the CUDA kernel closure and projection tuner files for one operator family."""
+    from orinfer_build.common.sources import component_identity
+
+    kernel_modules = {
+        "q4": ("kernels.cuda.model.q4_projection",),
+        "w8": ("kernels.cuda.model.int8_projection",),
+        "swiglu": ("kernels.cuda.model.int8_swiglu",),
+        "expert": ("kernels.cuda.model.e8p_core", "kernels.cuda.model.e8p_prefill"),
+    }
+    extra = [
+        ROOT / p
+        for p in (
+            "tools/environments/cuda/uv.lock",
+            "python/orinfer_build/compiler/compile.py",
+            "python/orinfer_build/contracts/projection_policy.py",
+            "python/orinfer_build/contracts/row_selection.py",
+            "python/orinfer_build/tuning/projection_tuning.py",
+            "python/orinfer_build/tuning/tuning.py",
+        )
+    ]
+    return component_identity(
+        kernel_modules.get(kind, ("orinfer_build.compiler.cuda.common",)), extra=extra
+    )
 
 
 def weight_contract(weights, buffers):
@@ -302,6 +334,7 @@ def rebuild(args):
     from orinfer_build.tuning.projection_tuning import make_prim, EXACT_PASSES, TARGET
     import tilelang
 
+    expert_source = kernel_source_identity("expert")
     for (count, n, k), operands in sorted(experts.items()):
         spec = dict(
             kind="expert",
@@ -315,7 +348,7 @@ def rebuild(args):
         wc = weight_contract(operands, buffers)
         for bm, st in ((8, 2), (8, 4), (16, 2), (16, 4)):
             expert_contract = dict(
-                source=contract["source"],
+                source=expert_source,
                 toolchain=contract["toolchain"],
                 seed=contract["seed"],
                 spec=spec,
@@ -364,9 +397,11 @@ def rebuild(args):
                 else None
             )
 
-            def compile_extent(measurements):
+            op_source = kernel_source_identity(spec.kind)
+
+            def compile_extent(measurements, op_source=op_source):
                 entry_contract = dict(
-                    source=contract["source"],
+                    source=op_source,
                     toolchain=contract["toolchain"],
                     seed=contract["seed"],
                     spec=spec.spec(),

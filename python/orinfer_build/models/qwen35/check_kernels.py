@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import numpy as np
 from orinfer_build.common.gpu import gpu_lock
+from orinfer_build.common.paths import gpu_lock_path
 from orinfer_build.compiler.compile import primitive
 
 
@@ -203,7 +204,7 @@ def run():
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--output", required=True, type=Path)
-    p.add_argument("--gpu-lock", type=Path, default=Path("artifacts/gpu-experiment.lock"))
+    p.add_argument("--gpu-lock", type=Path, default=gpu_lock_path())
     p.add_argument("--gpu-lock-held", action="store_true")
     a = p.parse_args()
     with gpu_lock(None if a.gpu_lock_held else a.gpu_lock):

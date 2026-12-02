@@ -105,6 +105,14 @@ def validate_plan(directory, source, mapping, engine):
                 raise ValueError(f"{program}/{index}: registered operation or binding differs")
 
 
+def _xz_command(threads=None):
+    xz = shutil.which("xz")
+    if not xz:
+        return None
+    workers = max(2, threads if threads is not None else (os.cpu_count() or 2))
+    return [xz, "-c", "-6", f"-T{workers}", "--block-size=16MiB"]
+
+
 def archive(package, output):
     package = package.resolve(strict=True)
     if not output.name.endswith(".tar.xz"):
@@ -118,8 +126,34 @@ def archive(package, output):
         return None if str(Path(info.name).relative_to(package.name)) in omitted else info
 
     try:
-        with tarfile.open(temporary, "w:xz", preset=6) as stream:
-            stream.add(package, arcname=package.name, filter=distributed)
+        xz_cmd = _xz_command()
+        if xz_cmd:
+            with temporary.open("xb") as destination:
+                proc = subprocess.Popen(xz_cmd, stdin=subprocess.PIPE, stdout=destination)
+                try:
+                    assert proc.stdin is not None
+                    with tarfile.open(fileobj=proc.stdin, mode="w|") as tar:
+                        for path in [package, *sorted(package.rglob("*"))]:
+                            if str(path.relative_to(package)) in omitted:
+                                continue
+                            info = tar.gettarinfo(
+                                str(path), arcname=str(path.relative_to(package.parent))
+                            )
+                            if info.isfile():
+                                with path.open("rb") as stream:
+                                    tar.addfile(info, stream)
+                            else:
+                                tar.addfile(info)
+                    proc.stdin.close()
+                    if proc.wait() != 0:
+                        raise RuntimeError(f"xz compression failed with code {proc.returncode}")
+                except BaseException:
+                    proc.kill()
+                    proc.wait()
+                    raise
+        else:
+            with tarfile.open(temporary, "w:xz", preset=6) as stream:
+                stream.add(package, arcname=package.name, filter=distributed)
         temporary.rename(output)
     except BaseException:
         temporary.unlink(missing_ok=True)

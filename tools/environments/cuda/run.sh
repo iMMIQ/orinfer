@@ -20,10 +20,14 @@ module="${module%.py}"
 module="${module//\//.}"
 if [[ "$output_arg" = /* ]]; then output_dir="$output_arg"; else output_dir="$repo_dir/$output_arg"; fi
 if [[ -e "$output_dir" && "$resume" != true ]]; then echo "Refusing existing output: $output_dir (use --resume to reuse an offline build)" >&2; exit 2; fi
-uv sync --locked --project "$repo_dir"
-uv sync --locked --project "$repo_dir/tools/environments/cuda"
-cpu=(uv run --locked --no-sync --project "$repo_dir" python)
-cuda=(uv run --locked --no-sync --project "$repo_dir/tools/environments/cuda")
+if [[ "${ORINFER_FORCE_SYNC:-}" == 1 || ! -x "$repo_dir/.venv/bin/python" ]]; then
+    uv sync --locked --project "$repo_dir"
+fi
+if [[ "${ORINFER_FORCE_SYNC:-}" == 1 || ! -x "$repo_dir/tools/environments/cuda/.venv/bin/python" ]]; then
+    uv sync --locked --project "$repo_dir/tools/environments/cuda"
+fi
+cpu=(uv run --locked --offline --no-sync --project "$repo_dir" python)
+cuda=(uv run --locked --offline --no-sync --project "$repo_dir/tools/environments/cuda")
 mkdir -p "$output_dir/measurement-source"
 cp --parents "$runner" python/orinfer_build/compiler/cuda/common.py tools/environments/cuda/run.sh \
     pyproject.toml uv.lock tools/environments/cuda/pyproject.toml tools/environments/cuda/uv.lock \
@@ -93,10 +97,14 @@ rm -f "$output_dir/sampler.stop"
 "${cpu[@]}" -m tools.bench.sample_continuous --output "$output_dir/machine.jsonl" \
     --phase "$output_dir/phase.txt" --stop "$output_dir/sampler.stop" &
 sampler_pid=$!
+shared_tilelang_cache=$(python3 "$repo_dir/python/orinfer_build/common/paths.py" --root "$repo_dir" --kind cache tilelang)
+shared_torch_cache=$(python3 "$repo_dir/python/orinfer_build/common/paths.py" --root "$repo_dir" --kind cache torch-extensions)
+mkdir -p "$shared_tilelang_cache" "$shared_torch_cache"
 export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 PYTHONDONTWRITEBYTECODE=1
-export TORCH_EXTENSIONS_DIR="$output_dir/cache/torch" XDG_CACHE_HOME="$output_dir/cache"
+export TORCH_EXTENSIONS_DIR="${ORINFER_TORCH_EXTENSIONS_DIR:-$shared_torch_cache}"
+export XDG_CACHE_HOME="$output_dir/cache"
 export ORINFER_OPERATOR_OUTPUT="$output_dir"
-export TILELANG_CACHE_DIR="${ORINFER_TILELANG_CACHE_DIR:-$output_dir/cache}"
+export TILELANG_CACHE_DIR="${ORINFER_TILELANG_CACHE_DIR:-$shared_tilelang_cache}"
 exec {log_fd}> >(tee "$output_dir/run.log")
 log_pid=$!
 setsid "${cuda[@]}" "${command_args[@]}" --output "$output_dir" "$@" >&"$log_fd" 2>&1 &

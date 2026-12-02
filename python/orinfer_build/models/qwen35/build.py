@@ -212,7 +212,16 @@ class Builder:
         self.weights = Weights(source, root, packed_k=128)
         prepare_chat_template(source, root / "chat_template.jinja")
         self.aot = Aot(
-            root / "cache", output, cache, self.weights.buffers, compile_lock=lambda: gpu_lock(lock)
+            root / "cache",
+            output,
+            cache,
+            self.weights.buffers,
+            compile_lock=lambda: gpu_lock(lock),
+            source_modules=(
+                "orinfer_build.models.qwen35.compiler",
+                "orinfer_build.models.qwen35.build",
+                *(("orinfer_build.models.qwen_asr.audio",) if self.standard else ()),
+            ),
         )
         self.aot.identity["weights"] = hashlib.sha256(state["contract"].encode()).hexdigest()
         self.aot.identity["context"] = str(context)
@@ -399,6 +408,8 @@ class Builder:
         dynamic=True,
         row_divisor=1,
         row_multiplier=1,
+        uses_gpu=False,
+        weight_dependent=False,
     ):
         return self.aot.emit(
             "qwen_rows/" + name,
@@ -409,6 +420,8 @@ class Builder:
             dynamic=dynamic,
             row_divisor=row_divisor,
             row_multiplier=row_multiplier,
+            uses_gpu=uses_gpu,
+            weight_dependent=weight_dependent,
         )
 
     def embedding(self, name, input, output, rows=CAPACITY):
@@ -732,7 +745,16 @@ class Builder:
                     weight, kind, n, k, live, symbolic, "float32" if head else "float16", stride
                 )
 
-            self.emit(binding, key, build, bind, live, dynamic=symbolic)
+            self.emit(
+                binding,
+                key,
+                build,
+                bind,
+                live,
+                dynamic=symbolic,
+                uses_gpu=True,
+                weight_dependent=True,
+            )
 
         if dynamic and rows > 1:
             if not hasattr(self, "bounded_projection_choices"):

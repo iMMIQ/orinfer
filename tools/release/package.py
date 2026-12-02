@@ -1,14 +1,17 @@
 """Build and verify a release from a clean, exact Git revision; publish only with --publish."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import lzma
 import json
+import os
 import re
 from pathlib import Path
 import shutil
 import subprocess
 import tarfile
 import tempfile
+import tomllib
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,25 +27,102 @@ def command(*args, cwd=ROOT):
     return subprocess.check_output(args, cwd=cwd, text=True).strip()
 
 
-def archive(directory, output, epoch):
+def _xz_command(threads=None):
+    xz = shutil.which("xz")
+    if not xz:
+        return None
+    # Fixed --block-size with >=2 threads guarantees identical bytes across any host CPU count.
+    workers = max(2, threads if threads is not None else (os.cpu_count() or 2))
+    return [xz, "-c", "-6", f"-T{workers}", "--block-size=16MiB"]
+
+
+def _write_reproducible_tar(directory, omitted, epoch, fileobj, *, stream_mode=False):
+    mode = "w|" if stream_mode else "w"
+    with tarfile.open(fileobj=fileobj, mode=mode) as tar:
+        for path in [directory, *sorted(directory.rglob("*"))]:
+            if str(path.relative_to(directory)) in omitted:
+                continue
+            info = tar.gettarinfo(str(path), arcname=str(path.relative_to(directory.parent)))
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            info.mtime = epoch
+            if info.isfile():
+                with path.open("rb") as stream:
+                    tar.addfile(info, stream)
+            else:
+                tar.addfile(info)
+
+
+def archive(directory, output, epoch, *, threads=None):
     omitted = generated_outputs(directory)
+    xz_cmd = _xz_command(threads)
+    if xz_cmd:
+        with output.open("xb") as destination:
+            proc = subprocess.Popen(xz_cmd, stdin=subprocess.PIPE, stdout=destination)
+            try:
+                assert proc.stdin is not None
+                _write_reproducible_tar(directory, omitted, epoch, proc.stdin, stream_mode=True)
+                proc.stdin.close()
+                if proc.wait() != 0:
+                    raise RuntimeError(f"xz compression failed with code {proc.returncode}")
+            except BaseException:
+                proc.kill()
+                proc.wait()
+                raise
+        return
     with (
         output.open("xb") as destination,
         lzma.LZMAFile(destination, mode="wb", preset=6) as compressed,
     ):
-        with tarfile.open(fileobj=compressed, mode="w") as tar:
-            for path in [directory, *sorted(directory.rglob("*"))]:
-                if str(path.relative_to(directory)) in omitted:
-                    continue
-                info = tar.gettarinfo(str(path), arcname=str(path.relative_to(directory.parent)))
-                info.uid = info.gid = 0
-                info.uname = info.gname = ""
-                info.mtime = epoch
-                if info.isfile():
-                    with path.open("rb") as stream:
-                        tar.addfile(info, stream)
-                else:
-                    tar.addfile(info)
+        _write_reproducible_tar(directory, omitted, epoch, compressed, stream_mode=False)
+
+
+def archive_git_source(revision, output, *, threads=None):
+    xz_cmd = _xz_command(threads)
+    if xz_cmd:
+        with output.open("xb") as destination:
+            git_proc = subprocess.Popen(
+                ["git", "archive", "--format=tar", revision],
+                cwd=ROOT,
+                stdout=subprocess.PIPE,
+            )
+            assert git_proc.stdout is not None
+            xz_proc = subprocess.Popen(xz_cmd, stdin=git_proc.stdout, stdout=destination)
+            git_proc.stdout.close()
+            try:
+                xz_rc = xz_proc.wait()
+                git_rc = git_proc.wait()
+                if git_rc != 0 or xz_rc != 0:
+                    raise RuntimeError(f"Source archive failed (git={git_rc}, xz={xz_rc})")
+            except BaseException:
+                git_proc.kill()
+                xz_proc.kill()
+                git_proc.wait()
+                xz_proc.wait()
+                raise
+        return
+    with tempfile.TemporaryDirectory(prefix="orinfer-src-") as temp:
+        source_tar = Path(temp) / "source.tar"
+        subprocess.run(
+            ["git", "archive", "--format=tar", f"--output={source_tar}", revision],
+            cwd=ROOT,
+            check=True,
+        )
+        with (
+            source_tar.open("rb") as source_stream,
+            lzma.open(output, "xb", preset=6) as compressed,
+        ):
+            shutil.copyfileobj(source_stream, compressed)
+
+
+def check_version_parity(version, root=ROOT):
+    for rel in ("pyproject.toml", "tools/environments/cuda/pyproject.toml"):
+        manifest = tomllib.loads((root / rel).read_text())
+        found = manifest.get("project", {}).get("version")
+        if found != version:
+            raise ValueError(
+                f"Manifest version mismatch in {rel}: expected {version}, found {found}"
+            )
 
 
 def verify(directory):
@@ -177,17 +257,18 @@ def build(args):
         )
     )
     version = next(p["version"] for p in metadata["packages"] if p["name"] == "orinfer-cli")
+    check_version_parity(version, ROOT)
     tag = "v" + version
     if args.version != tag:
         raise ValueError(f"Tag must match workspace version: {tag}")
     output = args.output.absolute()
     output.mkdir(parents=True, exist_ok=False)
     subprocess.run(
-        ["cargo", "build", "--release", "--locked", "--offline", "-p", "orinfer-cli"],
+        ["cargo", "build", "--profile", "dist", "--locked", "--offline", "-p", "orinfer-cli"],
         cwd=ROOT,
         check=True,
     )
-    binary = ROOT / "target/release/orinfer"
+    binary = ROOT / "target/dist/orinfer"
     elf = binary.read_bytes()[:20]
     if elf[:4] != b"\x7fELF" or int.from_bytes(elf[18:20], "little") != 183:
         raise ValueError("Binary must target Linux aarch64")
@@ -228,21 +309,10 @@ def build(args):
         ).splitlines():
             (bundle / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, bundle / name)
-        source = bundle / "source.tar.xz"
-        source_tar = Path(temp) / "source.tar"
-        subprocess.run(
-            ["git", "archive", "--format=tar", f"--output={source_tar}", revision],
-            cwd=ROOT,
-            check=True,
-        )
-        with (
-            source_tar.open("rb") as source_stream,
-            lzma.open(source, "xb", preset=6) as compressed,
-        ):
-            shutil.copyfileobj(source_stream, compressed)
-        source_tar.unlink()
+        source_asset = f"orinfer-{tag}-source.tar.xz"
         (bundle / "SOURCE.txt").write_text(
-            f"Revision: {revision}\nSource: source.tar.xz\nBuild: cargo build --release --locked --offline -p orinfer-cli\n"
+            f"Revision: {revision}\nSource: {source_asset}\n"
+            "Build: cargo build --profile dist --locked --offline -p orinfer-cli\n"
         )
         (bundle / "THIRD_PARTY_LICENSES.txt").write_text(notices(metadata))
         (bundle / "RELEASE.json").write_text(
@@ -250,6 +320,7 @@ def build(args):
                 dict(
                     tag=tag,
                     revision=revision,
+                    source_archive=source_asset,
                     execution_packages=[p["metadata"] for p in packages],
                     binary_sha256=file_hash(binary),
                 ),
@@ -258,9 +329,21 @@ def build(args):
             + "\n"
         )
         epoch = int(command("git", "show", "-s", "--format=%ct", revision))
-        archive(bundle, output / f"{bundle.name}.tar.xz", epoch)
+        jobs = [
+            (archive_git_source, (revision, output / source_asset)),
+            (archive, (bundle, output / f"{bundle.name}.tar.xz", epoch)),
+            *(
+                (archive, (package["directory"], output / package["metadata"]["file"], epoch))
+                for package in packages
+            ),
+        ]
+        workers = min(len(jobs), max(1, (os.cpu_count() or 2) // 2))
+        threads_per_job = max(2, (os.cpu_count() or 2) // workers)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(fn, *fn_args, threads=threads_per_job) for fn, fn_args in jobs]
+            for future in futures:
+                future.result()
         for package in packages:
-            archive(package["directory"], output / package["metadata"]["file"], epoch)
             if package["metadata"].get("target") == "ascend910b":
                 # The release binary validates schema, native ABI and every A2 asset.
                 command(

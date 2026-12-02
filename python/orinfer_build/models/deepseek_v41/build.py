@@ -1775,8 +1775,9 @@ def main():
         help="Bound expert activation work by the GPU routing count",
     )
     args = parser.parse_args()
-    if not 1 <= args.compile_workers <= 8:
-        parser.error("compile workers must be in 1..8")
+    max_workers = max(8, os.cpu_count() or 8)
+    if not 1 <= args.compile_workers <= max_workers:
+        parser.error(f"compile workers must be in 1..{max_workers}")
     if args.rebuild_plan or args.rebuild_paired_plan:
         rebuild_kernels(
             args.rebuild_plan or args.rebuild_paired_plan,

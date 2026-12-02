@@ -1,0 +1,34 @@
+[package]
+name = "orinfer-engine-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+half.workspace = true
+libc.workspace = true
+memmap2.workspace = true
+safetensors.workspace = true
+orinfer-model-sdk.workspace = true
+orinfer-models.workspace = true
+tar = { version = "=0.4.46", default-features = false }
+flate2 = "=1.1.10"
+tempfile = "=3.27.0"
+lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["std", "xz", "optimization"] }
+realfft = { version = "=3.5.1", default-features = false, features = ["neon"] }
+rayon = "=1.12.0"
+
+[dev-dependencies]
+lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["encoder"] }

@@ -1,8 +1,11 @@
 """Offline A2 AOT compilation with a checked, pointer-table C ABI for Rust."""
 
-from orinfer_build.common.paths import ROOT
+from orinfer_build.common.paths import ROOT, work_path
 
 
+import errno
+import fcntl
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -21,6 +24,8 @@ from tilelang.jit.adapter.libgen import LibraryGenerator
 from orinfer_build.common.files import atomic_json, file_hash, source_hash
 from orinfer_build.common.elf import strip_library
 from orinfer_build.common.sources import source_closure
+from orinfer_build.compiler.build_cache import BuildCache
+from orinfer_build.packaging.publication import link_or_copy
 from orinfer_build.compiler.ascend.vector_launch import (
     lower_independent_cube,
     lower_independent_vector,
@@ -40,6 +45,54 @@ SOURCES = [
     if not p.name.startswith("test_")
 ]
 LOWER_LOCK = threading.RLock()
+
+
+@lru_cache(maxsize=1)
+def _bisheng_version():
+    return subprocess.check_output(["bisheng", "--version"], text=True).splitlines()[0]
+
+
+def _shared_aot_cache():
+    override = os.environ.get("ORINFER_ASCEND_AOT_CACHE")
+    if override == "off":
+        return None
+    return Path(override).expanduser().resolve() if override else work_path("cache", "ascend-aot")
+
+
+def _verify_cached_entry(output, identity):
+    manifest = json.loads((output / "kernel.json").read_text())
+    if any(manifest.get(k) != v for k, v in identity.items()):
+        raise ValueError("AOT cache identity differs")
+    if file_hash(output / manifest["library"]["file"]) != manifest["library"]["sha256"]:
+        raise ValueError("AOT cache library hash differs")
+    return output / "kernel.json"
+
+
+def _publish_output(cache, key, identity, populate):
+    cache = Path(cache)
+    cache.mkdir(parents=True, exist_ok=True)
+    locks = cache / ".locks"
+    locks.mkdir(exist_ok=True)
+    output = cache / key
+    with (locks / f"{key}.lock").open("a") as lock_stream:
+        fcntl.flock(lock_stream, fcntl.LOCK_SH)
+        if output.exists():
+            return _verify_cached_entry(output, identity)
+    with (locks / f"{key}.lock").open("a") as lock_stream:
+        fcntl.flock(lock_stream, fcntl.LOCK_EX)
+        if output.exists():
+            return _verify_cached_entry(output, identity)
+        with tempfile.TemporaryDirectory(prefix="aot-", dir=cache) as temporary:
+            stage = Path(temporary) / "package"
+            stage.mkdir()
+            populate(stage)
+            try:
+                stage.rename(output)
+            except OSError as error:
+                if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                    raise
+                return _verify_cached_entry(output, identity)
+    return output / "kernel.json"
 
 
 def lower_a2(function, configs):
@@ -145,8 +198,7 @@ def compile_kernel(
         stages = [bounded_grid(stage, grid_limit) for stage in stages]
     compiler = {
         "tilelang": tilelang.__version__,
-        "bisheng": subprocess.check_output(["bisheng", "--version"], text=True).splitlines()[0],
-        "cann_home": os.environ["ASCEND_HOME_PATH"],
+        "bisheng": _bisheng_version(),
         "cann_version": cann_version(os.environ["ASCEND_HOME_PATH"]),
         "storage_rewrite": "explicit-npu-v1",
         "vector_launch": "paired-aiv-v2",
@@ -200,107 +252,105 @@ def compile_kernel(
     }
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     cache = Path(cache)
-    cache.mkdir(parents=True, exist_ok=True)
     output = cache / key
     if output.exists():
-        manifest = json.loads((output / "kernel.json").read_text())
-        if any(manifest[k] != v for k, v in identity.items()):
-            raise ValueError("AOT cache identity differs")
-        if file_hash(output / manifest["library"]["file"]) != manifest["library"]["sha256"]:
-            raise ValueError("AOT cache library hash differs")
-        return output / "kernel.json"
-    configs = {
-        tilelang.PassConfigKey.TL_ASCEND_AUTO_SYNC: not explicit_sync,
-        tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_SYNC: not explicit_cross,
-        tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_COMBINE: not explicit_cross,
-        tilelang.PassConfigKey.TL_ASCEND_MEMORY_PLANNING: not linear_allocation,
-    }
-    if len(stages) > 1:
-        configs[tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_SYNC] = False
-        configs[tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_COMBINE] = False
-    sources, calls, used = [], [], set()
-    by_pointer = {f"{p['name']}_handle": i for i, p in enumerate(operands)}
-    for index, stage_function in enumerate(stages):
-        artifact = lower_a2(stage_function, configs)
-        source = lower_independent_vector(
-            artifact.kernel_source, grid_limit=grid_limit if row_capacity is not None else None
-        )
-        source = lower_independent_cube(source)
-        if name.startswith("private_rows."):
-            from kernels.ascend.private_rows import lower_aliases
+        return _publish_output(cache, key, identity, lambda _: None)
 
-            source = lower_aliases(source, parameters["_owner_aliases"])
-        if function.attrs and function.attrs.get("orinfer.gather_pipeline", False):
-            source = lower_gather_pipeline(source, required=True)
-        components = function.attrs.get("orinfer.component_sources", []) if function.attrs else []
-        headers = [ROOT / str(path) for path in components if Path(str(path)).suffix == ".h"]
-        if headers:
-            include = '#include "tl_templates/ascend/common.h"'
-            if include not in source:
-                raise ValueError("Device helpers require the Ascend template include")
-            source = source.replace(
-                include, include + "\n" + "\n".join(path.read_text() for path in headers), 1
-            )
-        source = lower_scalar_cache(source)
-        check_scalar_strides(source, operands)
-        prototype = re.search(r'extern "C" void call\(([^)]*)\)', source)
-        if prototype is None:
-            raise ValueError("TileLang did not emit an AOT call wrapper")
-        actual = [p.strip() for p in prototype[1].split(",")]
-        if actual[-1] != "aclrtStream stream":
-            raise ValueError("AOT call has no final stream argument")
-        arguments, row_arguments = [], 0
-        for argument in actual[:-1]:
-            pointer = re.fullmatch(r"uint8_t\* (\w+)", argument)
-            if pointer and pointer[1] in by_pointer:
-                slot = by_pointer[pointer[1]]
-                used.add(slot)
-                arguments.append(f"static_cast<uint8_t*>(args[{slot}])")
-            elif row_capacity is not None and argument in ("int64_t m", "int32_t m", "int m"):
-                row_arguments += 1
-                arguments.append("static_cast<int64_t>(rows)")
-            else:
-                raise ValueError(f"Unexpected generated AOT argument: {argument}")
-        if row_arguments != int(row_capacity is not None):
-            raise ValueError("AOT row scalar differs from its declared ABI")
-        kernels = re.findall(r'extern "C" __global__ __aicore__ void (\w+)\(', source)
-        if len(kernels) != 1:
-            raise ValueError("Expected one device kernel per AOT stage")
-        # Device traces identify the operator and exact compiled template.
-        # The pointer-table host ABI retains its versioned public symbols.
-        operator = re.sub(r"[^a-zA-Z0-9_]", "_", name)
-        source = source.replace(kernels[0], f"orinfer_{operator}_{key[:12]}_s{index}")
-        source = lower_host_arguments(source)
+    def build_into(stage):
+        configs = {
+            tilelang.PassConfigKey.TL_ASCEND_AUTO_SYNC: not explicit_sync,
+            tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_SYNC: not explicit_cross,
+            tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_COMBINE: not explicit_cross,
+            tilelang.PassConfigKey.TL_ASCEND_MEMORY_PLANNING: not linear_allocation,
+        }
         if len(stages) > 1:
-            source = re.sub(r"\bcall\b", f"orinfer_stage{index}_call", source)
-        entry = f"orinfer_stage{index}_call" if len(stages) > 1 else "call"
-        calls.append(
-            f"{{ int32_t status = {entry}({', '.join(arguments)}, stream); "
-            "if (status) return status; }"
+            configs[tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_SYNC] = False
+            configs[tilelang.PassConfigKey.TL_ASCEND_AUTO_CV_COMBINE] = False
+        stage_sources, calls, used = [], [], set()
+        by_pointer = {f"{p['name']}_handle": i for i, p in enumerate(operands)}
+        for index, stage_function in enumerate(stages):
+            artifact = lower_a2(stage_function, configs)
+            source = lower_independent_vector(
+                artifact.kernel_source, grid_limit=grid_limit if row_capacity is not None else None
+            )
+            source = lower_independent_cube(source)
+            if name.startswith("private_rows."):
+                from kernels.ascend.private_rows import lower_aliases
+
+                source = lower_aliases(source, parameters["_owner_aliases"])
+            if function.attrs and function.attrs.get("orinfer.gather_pipeline", False):
+                source = lower_gather_pipeline(source, required=True)
+            components = (
+                function.attrs.get("orinfer.component_sources", []) if function.attrs else []
+            )
+            headers = [ROOT / str(path) for path in components if Path(str(path)).suffix == ".h"]
+            if headers:
+                include = '#include "tl_templates/ascend/common.h"'
+                if include not in source:
+                    raise ValueError("Device helpers require the Ascend template include")
+                source = source.replace(
+                    include, include + "\n" + "\n".join(path.read_text() for path in headers), 1
+                )
+            source = lower_scalar_cache(source)
+            check_scalar_strides(source, operands)
+            prototype = re.search(r'extern "C" void call\(([^)]*)\)', source)
+            if prototype is None:
+                raise ValueError("TileLang did not emit an AOT call wrapper")
+            actual = [p.strip() for p in prototype[1].split(",")]
+            if actual[-1] != "aclrtStream stream":
+                raise ValueError("AOT call has no final stream argument")
+            arguments, row_arguments = [], 0
+            for argument in actual[:-1]:
+                pointer = re.fullmatch(r"uint8_t\* (\w+)", argument)
+                if pointer and pointer[1] in by_pointer:
+                    slot = by_pointer[pointer[1]]
+                    used.add(slot)
+                    arguments.append(f"static_cast<uint8_t*>(args[{slot}])")
+                elif row_capacity is not None and argument in ("int64_t m", "int32_t m", "int m"):
+                    row_arguments += 1
+                    arguments.append("static_cast<int64_t>(rows)")
+                else:
+                    raise ValueError(f"Unexpected generated AOT argument: {argument}")
+            if row_arguments != int(row_capacity is not None):
+                raise ValueError("AOT row scalar differs from its declared ABI")
+            kernels = re.findall(r'extern "C" __global__ __aicore__ void (\w+)\(', source)
+            if len(kernels) != 1:
+                raise ValueError("Expected one device kernel per AOT stage")
+            # Device traces identify the operator and exact compiled template.
+            # The pointer-table host ABI retains its versioned public symbols.
+            operator = re.sub(r"[^a-zA-Z0-9_]", "_", name)
+            source = source.replace(kernels[0], f"orinfer_{operator}_{key[:12]}_s{index}")
+            source = lower_host_arguments(source)
+            if len(stages) > 1:
+                source = re.sub(r"\bcall\b", f"orinfer_stage{index}_call", source)
+            entry = f"orinfer_stage{index}_call" if len(stages) > 1 else "call"
+            calls.append(
+                f"{{ int32_t status = {entry}({', '.join(arguments)}, stream); "
+                "if (status) return status; }"
+            )
+            stage_sources.append(source)
+        if used != set(range(len(operands))):
+            raise ValueError("AOT pipeline contains an unused declared operand")
+        count = len(operands)
+        seen_headers = set()
+
+        def header(match):
+            line = match[0]
+            if line in seen_headers:
+                return ""
+            seen_headers.add(line)
+            return line
+
+        source = re.sub(r"(?m)^#include[^\n]*\n", header, "\n".join(stage_sources))
+        version = 2 if row_capacity is not None else 1
+        row_parameter = ", uint64_t rows" if row_capacity is not None else ""
+        row_check = (
+            f"if (rows == 0 || rows > {row_capacity}) return ACL_ERROR_INVALID_PARAM;"
+            if row_capacity is not None
+            else ""
         )
-        sources.append(source)
-    if used != set(range(len(operands))):
-        raise ValueError("AOT pipeline contains an unused declared operand")
-    count = len(operands)
-    headers = set()
-
-    def header(match):
-        line = match[0]
-        if line in headers:
-            return ""
-        headers.add(line)
-        return line
-
-    source = re.sub(r"(?m)^#include[^\n]*\n", header, "\n".join(sources))
-    version = 2 if row_capacity is not None else 1
-    row_parameter = ", uint64_t rows" if row_capacity is not None else ""
-    row_check = (
-        f"if (rows == 0 || rows > {row_capacity}) return ACL_ERROR_INVALID_PARAM;"
-        if row_capacity is not None
-        else ""
-    )
-    calls = "\n    ".join(calls)
-    source += f"""
+        calls_code = "\n    ".join(calls)
+        source += f"""
 extern "C" const char* orinfer_ascend_kernel_spec_v1() {{
     return {json.dumps(json.dumps(identity, sort_keys=True))};
 }}
@@ -308,16 +358,13 @@ extern "C" int32_t orinfer_ascend_kernel_v{version}(void* const* args, uint64_t 
     if (!args || count != {count} || !stream) return ACL_ERROR_INVALID_PARAM;
     {row_check}
     for (uint64_t i = 0; i < count; ++i) if (!args[i]) return ACL_ERROR_INVALID_PARAM;
-    {calls}
+    {calls_code}
     return ACL_SUCCESS;
 }}
 """
-    generator = LibraryGenerator(target="ascendc", platform="A2")
-    generator.update_lib_code(source)
-    generator.compile_lib(timeout=120)
-    with tempfile.TemporaryDirectory(prefix="aot-", dir=cache) as temporary:
-        stage = Path(temporary) / "package"
-        stage.mkdir()
+        generator = LibraryGenerator(target="ascendc", platform="A2")
+        generator.update_lib_code(source)
+        generator.compile_lib(timeout=120)
         shutil.copyfile(generator.get_lib_path(), stage / "kernel.so")
         strip_library(stage / "kernel.so")
         (stage / "kernel.cpp").write_text(source)
@@ -327,8 +374,17 @@ extern "C" int32_t orinfer_ascend_kernel_v{version}(void* const* args, uint64_t 
             "library": {"file": "kernel.so", "sha256": file_hash(stage / "kernel.so")},
         }
         atomic_json(stage / "kernel.json", manifest)
-        stage.rename(output)
-    return output / "kernel.json"
+
+    shared_root = _shared_aot_cache()
+    if shared_root is not None:
+        cached_dir, _ = BuildCache(shared_root).get(identity, build_into)
+
+        def materialize(stage):
+            for filename in ("kernel.so", "kernel.cpp", "kernel.json"):
+                link_or_copy(cached_dir / filename, stage / filename)
+
+        return _publish_output(cache, key, identity, materialize)
+    return _publish_output(cache, key, identity, build_into)
 
 
 def operand(name, dtype, shape, access="read"):

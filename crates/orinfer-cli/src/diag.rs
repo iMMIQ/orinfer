@@ -163,19 +163,47 @@ pub(crate) fn run(command: Command) -> Result<(), String> {
         }
         Command::Devices { backend } => print_json(orinfer_engine::backend::inspect(backend)?),
         Command::ValidateAscend { device } => {
-            print_json(orinfer_engine::backend::ascend::validation::run(device)?)
+            #[cfg(feature = "ascend")]
+            {
+                print_json(orinfer_engine::backend::ascend::validation::run(device)?)
+            }
+            #[cfg(not(feature = "ascend"))]
+            {
+                let _ = device;
+                Err("validate-ascend requires the ascend backend feature".into())
+            }
         }
-        Command::ValidateAscendKernels { device, fixtures } => print_json(
-            orinfer_engine::backend::ascend::kernels::validation::run(device, &fixtures)?,
-        ),
+        Command::ValidateAscendKernels { device, fixtures } => {
+            #[cfg(feature = "ascend")]
+            {
+                print_json(orinfer_engine::backend::ascend::kernels::validation::run(
+                    device, &fixtures,
+                )?)
+            }
+            #[cfg(not(feature = "ascend"))]
+            {
+                let _ = (device, fixtures);
+                Err("validate-ascend-kernels requires the ascend backend feature".into())
+            }
+        }
         Command::ValidateAscendVision {
             device,
             program,
             model_dir,
             fixtures,
-        } => print_json(orinfer_engine::backend::ascend::model::vision::validate(
-            device, &program, &model_dir, &fixtures,
-        )?),
+        } => {
+            #[cfg(feature = "ascend")]
+            {
+                print_json(orinfer_engine::backend::ascend::model::vision::validate(
+                    device, &program, &model_dir, &fixtures,
+                )?)
+            }
+            #[cfg(not(feature = "ascend"))]
+            {
+                let _ = (device, program, model_dir, fixtures);
+                Err("validate-ascend-vision requires the ascend backend feature".into())
+            }
+        }
         Command::BenchAscend {
             plan,
             model_dir,
@@ -183,24 +211,54 @@ pub(crate) fn run(command: Command) -> Result<(), String> {
             output_tokens,
             repeats,
             trace,
-        } => print_json(&orinfer_engine::backend::ascend::model::run(
-            &plan,
-            &model_dir,
-            &inputs,
-            output_tokens,
-            repeats,
-            trace.as_deref(),
-        )?),
+        } => {
+            #[cfg(feature = "ascend")]
+            {
+                print_json(&orinfer_engine::backend::ascend::model::run(
+                    &plan,
+                    &model_dir,
+                    &inputs,
+                    output_tokens,
+                    repeats,
+                    trace.as_deref(),
+                )?)
+            }
+            #[cfg(not(feature = "ascend"))]
+            {
+                let _ = (plan, model_dir, inputs, output_tokens, repeats, trace);
+                Err("bench-ascend requires the ascend backend feature".into())
+            }
+        }
         Command::BenchAscendBatch {
             plan,
             model_dir,
             inputs,
-        } => print_json(&orinfer_engine::backend::ascend::model::run_batch(
-            &plan, &model_dir, &inputs,
-        )?),
-        Command::ValidateHccl { devices } => print_json(
-            orinfer_engine::backend::ascend::hccl::validation::run(&devices)?,
-        ),
+        } => {
+            #[cfg(feature = "ascend")]
+            {
+                print_json(&orinfer_engine::backend::ascend::model::run_batch(
+                    &plan, &model_dir, &inputs,
+                )?)
+            }
+            #[cfg(not(feature = "ascend"))]
+            {
+                let _ = (plan, model_dir, inputs);
+                Err("bench-ascend-batch requires the ascend backend feature".into())
+            }
+        }
+        Command::ValidateHccl { devices } => {
+            #[cfg(feature = "ascend")]
+            {
+                print_json(orinfer_engine::backend::ascend::hccl::validation::run(
+                    &devices,
+                )?)
+            }
+            #[cfg(not(feature = "ascend"))]
+            {
+                let _ = devices;
+                Err("validate-hccl requires the ascend backend feature".into())
+            }
+        }
         Command::ValidateEngram {
             metadata,
             model_dir,

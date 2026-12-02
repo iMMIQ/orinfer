@@ -18,20 +18,22 @@ from types import SimpleNamespace
 from orinfer_build.compiler.build_cache import BuildCache, identity
 from orinfer_build.compiler.host_compiler import Compiler
 from orinfer_build.packaging.publication import ROOT, atomic_model, clone_model, load_model
-from orinfer_build.common.files import write_json, source_hash
+from orinfer_build.common.files import write_json
 from orinfer_build.tuning.tuning import geometric_mean
 
 
 def source_identity():
-    files = sorted((ROOT / "kernels/cuda/model").glob("*.py")) + [
-        ROOT / "python/orinfer_build/validation/check_auxiliary.py",
-        ROOT / "python/orinfer_build/tuning/expert_tuning.py",
-        ROOT / "python/orinfer_build/contracts/row_selection.py",
-        ROOT / "python/orinfer_build/tuning/row_tuning.py",
-        ROOT / "python/orinfer_build/tuning/tuning.py",
-        ROOT / "python/orinfer_build/common/files.py",
-    ]
-    return source_hash(ROOT, files)
+    from orinfer_build.common.sources import component_identity
+
+    return component_identity(
+        [
+            "orinfer_build.tuning.auxiliary_tuning",
+            "orinfer_build.validation.check_auxiliary",
+            "orinfer_build.tuning.expert_tuning",
+            "orinfer_build.tuning.row_tuning",
+        ],
+        extra=[ROOT / "tools/environments/cuda/uv.lock"],
+    )
 
 
 def router_geometry(package, operands, buffers, rows):

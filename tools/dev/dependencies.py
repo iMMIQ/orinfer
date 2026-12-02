@@ -5,10 +5,14 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
 import time
+from urllib.error import HTTPError
 from urllib.parse import unquote, urlsplit
 from urllib.request import Request, urlopen
 
@@ -65,7 +69,39 @@ class Registry:
     def __init__(self, directory):
         self.directory = directory
         self._cache = {}
+        self._gh_available = None
         directory.mkdir(parents=True, exist_ok=True)
+
+    def _github_api_via_gh(self, url):
+        if self._gh_available is False:
+            return None
+        parts = urlsplit(url)
+        endpoint = parts.path + (f"?{parts.query}" if parts.query else "")
+        for attempt in range(4):
+            try:
+                completed = subprocess.run(
+                    ["gh", "api", endpoint],
+                    check=True,
+                    capture_output=True,
+                    timeout=30,
+                )
+                self._gh_available = True
+                return completed.stdout
+            except FileNotFoundError:
+                self._gh_available = False
+                return None
+            except subprocess.CalledProcessError as error:
+                if error.returncode == 4:
+                    self._gh_available = False
+                    return None
+                if attempt == 3:
+                    return None
+                time.sleep(2**attempt)
+            except (OSError, subprocess.SubprocessError):
+                if attempt == 3:
+                    return None
+                time.sleep(2**attempt)
+        return None
 
     def raw(self, url):
         if url in self._cache:
@@ -75,21 +111,34 @@ class Registry:
             data = path.read_bytes()
             self._cache[url] = data
             return data
-        for attempt in range(4):
-            try:
-                request = Request(
-                    url,
-                    headers={"User-Agent": "orinfer-release-age-audit (github.com/iMMIQ/orinfer)"},
-                )
-                with urlopen(request, timeout=30) as response:
-                    data = response.read(16 * 1024**2 + 1)
-                if len(data) > 16 * 1024**2:
-                    raise ValueError("Unbounded dependency metadata")
-                break
-            except OSError as error:
-                if attempt == 3:
-                    raise ValueError(f"Cannot read release metadata {url}: {error}") from error
-                time.sleep(2**attempt)
+        headers = {"User-Agent": "orinfer-release-age-audit (github.com/iMMIQ/orinfer)"}
+        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        is_github_api = urlsplit(url).hostname == "api.github.com"
+        data = None
+        if is_github_api and not token:
+            data = self._github_api_via_gh(url)
+        if data is not None:
+            if len(data) > 16 * 1024**2:
+                raise ValueError("Unbounded dependency metadata")
+        else:
+            if is_github_api and token:
+                headers["Authorization"] = f"Bearer {token}"
+            for attempt in range(4):
+                try:
+                    request = Request(url, headers=headers)
+                    with urlopen(request, timeout=30) as response:
+                        data = response.read(16 * 1024**2 + 1)
+                    if len(data) > 16 * 1024**2:
+                        raise ValueError("Unbounded dependency metadata")
+                    break
+                except HTTPError as error:
+                    if error.code < 500 or attempt == 3:
+                        raise ValueError(f"Cannot read release metadata {url}: {error}") from error
+                    time.sleep(2**attempt)
+                except OSError as error:
+                    if attempt == 3:
+                        raise ValueError(f"Cannot read release metadata {url}: {error}") from error
+                    time.sleep(2**attempt)
         with tempfile.NamedTemporaryFile(dir=self.directory, delete=False) as stream:
             temporary = Path(stream.name)
             stream.write(data)
@@ -138,6 +187,11 @@ def github_asset(registry, url, checksum):
 
 
 def refresh(root=ROOT):
+    if sys.version_info < (3, 11):
+        raise ValueError(
+            "Refreshing dependency metadata requires Python >= 3.11; "
+            "run `make refresh-dependencies` or `uv run --locked --offline --no-sync python -m tools.dev.dependencies refresh`"
+        )
     import tomllib
 
     registry = Registry(root / "artifacts/cache/dependency-metadata")

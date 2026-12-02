@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from orinfer_build.common.testing import test_modules
+from orinfer_build.common.testing import _run_module, test_modules
 
 
 class DiscoveryTests(unittest.TestCase):
@@ -28,3 +28,8 @@ class DiscoveryTests(unittest.TestCase):
         selected = test_modules()
         self.assertIn("orinfer_build.models.deepseek_v41.test_fuse_ffn_collectives", selected)
         self.assertIn("orinfer_build.models.flash_next.tests.test_speculation", selected)
+
+    def test_module_runner_reports_counts_and_success(self):
+        record = _run_module("orinfer_build.common.test_files")
+        self.assertTrue(record["ok"])
+        self.assertGreater(record["tests"], 0)

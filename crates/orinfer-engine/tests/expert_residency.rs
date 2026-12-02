@@ -129,6 +129,10 @@ fn finite_experts_preserve_mtp_batch_and_prefix_outputs() {
             serde_json::to_vec_pretty(&reports).unwrap(),
         )
         .unwrap();
+        #[cfg_attr(
+            not(any(feature = "cuda", feature = "ascend")),
+            allow(clippy::drop_non_drop)
+        )]
         drop(model);
     }
 }

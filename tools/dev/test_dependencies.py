@@ -2,9 +2,15 @@
 
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+import io
+import os
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
 
-from tools.dev.dependencies import MINIMUM_AGE, timestamp, verify
+from tools.dev.dependencies import MINIMUM_AGE, Registry, timestamp, verify
 
 UTC = timezone.utc
 
@@ -45,3 +51,54 @@ class DependencyAgeTests(unittest.TestCase):
                 verify(invalid, self.files, self.now)
         with self.assertRaisesRegex(ValueError, "timezone"):
             timestamp("2026-11-01T12:00:00")
+
+    def test_registry_sends_github_token_only_to_github_api_and_fails_fast_on_403(self):
+        seen_headers = {}
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _limit):
+                return b"{}"
+
+        def fake_urlopen(request, timeout=30):
+            seen_headers[request.full_url] = dict(request.header_items())
+            return FakeResponse()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = Registry(Path(tmp))
+            with (
+                patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}, clear=False),
+                patch("tools.dev.dependencies.urlopen", side_effect=fake_urlopen),
+            ):
+                registry.raw("https://api.github.com/repos/example/repo/releases/tags/v1")
+                registry.raw("https://pypi.org/pypi/example/1.0/json")
+            self.assertEqual(
+                seen_headers["https://api.github.com/repos/example/repo/releases/tags/v1"].get(
+                    "Authorization"
+                ),
+                "Bearer test-token",
+            )
+            self.assertNotIn(
+                "Authorization",
+                seen_headers["https://pypi.org/pypi/example/1.0/json"],
+            )
+
+            attempts = 0
+
+            def fail_403(request, timeout=30):
+                nonlocal attempts
+                attempts += 1
+                raise HTTPError(request.full_url, 403, "rate limit exceeded", {}, io.BytesIO())
+
+            with (
+                patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}, clear=False),
+                patch("tools.dev.dependencies.urlopen", side_effect=fail_403),
+                self.assertRaisesRegex(ValueError, "403"),
+            ):
+                registry.raw("https://api.github.com/repos/example/repo/releases/tags/v2")
+            self.assertEqual(attempts, 1)

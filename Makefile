@@ -1,8 +1,10 @@
-.PHONY: check check-locks check-dependency-age fmt lint build info python-env cuda-env check-offline check-ascend-offline check-gpu
+.PHONY: check check-locks check-dependency-age refresh-dependencies fmt lint build build-dist info python-env cuda-env check-offline check-ascend-offline check-gpu
 
 UV ?= uv
-PYTHON = $(UV) run --locked python
-CUDA_PYTHON = $(UV) run --locked --project tools/environments/cuda python
+PYTHON = $(UV) run --locked --offline --no-sync python
+RUFF = $(UV) run --locked --offline --no-sync ruff
+CUDA_PYTHON = $(UV) run --locked --offline --no-sync --project tools/environments/cuda python
+CARGO_FEATURES ?=
 
 python-env: check-dependency-age
 	$(UV) sync --locked
@@ -13,31 +15,36 @@ cuda-env: check-dependency-age
 check-dependency-age:
 	python3 -m tools.dev.dependencies check
 
+refresh-dependencies:
+	$(PYTHON) -m tools.dev.dependencies refresh
+
 check-locks: check-dependency-age
 	$(UV) lock --check --offline
 	$(UV) lock --check --offline --project tools/environments/cuda
 
 build: check-dependency-age
-	cargo build --release --locked --offline
+	cargo build --release --locked --offline $(CARGO_FEATURES)
+
+build-dist: check-dependency-age
+	cargo build --profile dist --locked --offline -p orinfer-cli $(CARGO_FEATURES)
 
 fmt:
 	cargo fmt --all
-	$(PYTHON) -m ruff format tools kernels python tests setup.py
+	$(RUFF) format tools kernels python tests setup.py
 
 lint:
 	cargo fmt --all -- --check
-	$(PYTHON) -m ruff format --check tools kernels python tests setup.py
-	$(PYTHON) -m ruff check tools kernels python tests setup.py
-	cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+	$(RUFF) format --check tools kernels python tests setup.py
+	$(RUFF) check tools kernels python tests setup.py
+	cargo clippy --workspace --all-targets --locked --offline $(CARGO_FEATURES) -- -D warnings
 
 check: check-locks lint
-	cargo check --workspace --locked --offline
-	cargo test --workspace --locked --offline
+	cargo test --workspace --locked --offline $(CARGO_FEATURES)
 	$(PYTHON) -m orinfer_build.common.testing --environment cpu
 	$(PYTHON) tools/bench/validate_plan.py
 
 info:
-	cargo run --offline -p orinfer-cli -- info
+	cargo run --locked --offline -p orinfer-cli -- info
 
 check-offline:
 	$(CUDA_PYTHON) -m orinfer_build.common.check_imports --backend cuda

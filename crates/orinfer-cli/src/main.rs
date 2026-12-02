@@ -43,7 +43,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => {
             exit_with_unfinished_workers(
-                orinfer_engine::backend::ascend::runtime::has_quarantined_resources(),
+                orinfer_engine::backend::has_quarantined_ascend_resources(),
             );
             ExitCode::SUCCESS
         }
@@ -51,7 +51,7 @@ fn main() -> ExitCode {
             eprintln!("{error}");
             exit_with_unfinished_workers(
                 orinfer_api::has_live_model_workers()
-                    || orinfer_engine::backend::ascend::runtime::has_quarantined_resources(),
+                    || orinfer_engine::backend::has_quarantined_ascend_resources(),
             );
             ExitCode::FAILURE
         }

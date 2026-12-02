@@ -260,7 +260,17 @@ def compile_package(data, package, manifest, origin, operator, output, cache, la
         {buf["name"]: copy.deepcopy(buf) for buf in data["metadata"]["buffers"]}
     )
     b.mtp = copy.deepcopy(data["metadata"].get("mtp"))
-    b.aot = Aot(operator, output, cache, b.weights.buffers, compile_lock=nullcontext)
+    b.aot = Aot(
+        operator,
+        output,
+        cache,
+        b.weights.buffers,
+        compile_lock=nullcontext,
+        source_modules=(
+            "orinfer_build.models.qwen35.compiler",
+            "orinfer_build.compiler.packet_graph",
+        ),
+    )
     b.aot.compiler = Compiler(origin, operator, output, b.weights.buffers)
     old_table = data["metadata"].pop("packet_table", None)
     if b.mtp:
