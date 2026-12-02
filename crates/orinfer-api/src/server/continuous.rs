@@ -302,6 +302,7 @@ impl<'a> Active<'a> {
             Arc::clone(refs.codec),
             Arc::clone(refs.model_id),
             job,
+            meta.prompt_tokens,
             Arc::clone(refs.activity),
             raw_rx,
         ));
@@ -368,6 +369,7 @@ impl<'a> Active<'a> {
     }
 }
 impl<'a> Response<'a> {
+    #[cfg(test)]
     fn new(job: Job, codec: &'a ChatCodec) -> Self {
         let prompt_tokens = job.prepared.input.len();
         Self::new_with_prompt_tokens(job, codec, prompt_tokens)
@@ -1671,11 +1673,15 @@ mod tests {
         mailbox.job.prepared.stream = true;
         mailbox.job.prepared.include_usage = true;
         mailbox.job.prepared.sampling.top_logprobs = Some(1);
+        // Simulate worker taking `job.prepared.input` before spawning async postprocessing.
+        let prompt_tokens = 42usize;
+        mailbox.job.prepared.input.clear();
         let (raw_tx, raw_rx) = mpsc::channel(16);
         let task = tokio::spawn(postprocess::run_async_postprocessor(
             Arc::clone(&codec),
             Arc::from("test-model"),
             mailbox.job,
+            prompt_tokens,
             Arc::clone(&activity),
             raw_rx,
         ));
@@ -1730,7 +1736,18 @@ mod tests {
                 .iter()
                 .any(|c| c["choices"][0]["logprobs"]["content"].is_array())
         );
-        assert!(chunks.last().unwrap()["usage"]["completion_tokens"] == ids.len());
+        assert_eq!(
+            chunks.last().unwrap()["usage"]["prompt_tokens"],
+            prompt_tokens
+        );
+        assert_eq!(
+            chunks.last().unwrap()["usage"]["completion_tokens"],
+            ids.len()
+        );
+        assert_eq!(
+            chunks.last().unwrap()["usage"]["total_tokens"],
+            prompt_tokens + ids.len()
+        );
         assert_eq!(activity.http_counters.completed.load(Ordering::Relaxed), 1);
 
         // Verify disconnect closes raw_tx promptly.
@@ -1740,6 +1757,7 @@ mod tests {
             Arc::clone(&codec),
             Arc::from("test-model"),
             mailbox.job,
+            0,
             Arc::clone(&activity),
             raw_rx,
         ));

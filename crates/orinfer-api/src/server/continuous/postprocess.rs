@@ -360,10 +360,11 @@ pub(super) async fn run_async_postprocessor(
     codec: Arc<ChatCodec>,
     model: Arc<str>,
     job: Job,
+    prompt_tokens: usize,
     activity: Arc<Activity>,
     mut rx: mpsc::Receiver<RawEvent>,
 ) {
-    let mut response = Response::new(job, &codec);
+    let mut response = Response::new_with_prompt_tokens(job, &codec, prompt_tokens);
     if response.mailbox.job.prepared.stream {
         let role = role_chunk(
             &response.mailbox.job.id,
