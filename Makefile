@@ -6,6 +6,16 @@ RUFF = $(UV) run --locked --offline --no-sync ruff
 CUDA_PYTHON = $(UV) run --locked --offline --no-sync --project tools/environments/cuda python
 CARGO_FEATURES ?=
 
+ifeq ($(strip $(TMPDIR)),)
+ifneq ($(wildcard artifacts/layout.json),)
+WORK_ROOT := $(shell python3 python/orinfer_build/common/paths.py --root . --work-root 2>/dev/null)
+ifneq ($(WORK_ROOT),)
+export TMPDIR := $(WORK_ROOT)/tmp
+$(shell mkdir -p "$(TMPDIR)")
+endif
+endif
+endif
+
 python-env: check-dependency-age
 	$(UV) sync --locked
 

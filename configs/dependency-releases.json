@@ -17,7 +17,7 @@
     "rust-toolchain.toml": "7553618f800829444096beea3dce84c3d07585efda504c19adb6787369bbd9e8",
     "tools/build/jetson_wheels.json": "435e70191f25563446812566da873e69200bd0471958b0adaa021026fc5ab4b4",
     "tools/environments/ascend/Dockerfile": "bd7f5808824f17306b0bfc3752bd658610fce22126aa8ee151c44952a131b5ca",
-    "tools/environments/ascend/run.sh": "6ed71b8f0e46130e12e692b3b8d6c73417c2f4d14a145f6f68e07e36168784b6",
+    "tools/environments/ascend/run.sh": "7224e8691b1c9ea554b5ff1f8c804199b041704161fcc690879b7ed498fff37c",
     "tools/environments/cuda/pyproject.toml": "bf54ce26ccae8d16047dcb8e88994b03e045bf41e16fd86be734f3b7fe1bbbb4",
     "tools/environments/cuda/uv.lock": "f6fec2783cfde97806852f74dbb5294b446b66ecdd0ec41c0160b623358532e0",
     "uv.lock": "e4f8da42a34050730d8fdf224cb4d8b48c92f59f3526f7b21b85d0b14230b2c8"

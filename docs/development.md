@@ -88,10 +88,10 @@ If a transitive Cargo crate is younger than 7 days, pin an older release with `c
 | --- | --- |
 | `make fmt` | `cargo fmt` + `ruff format` |
 | `make lint` | Rust fmt/clippy (`-D warnings`) + Ruff format/check |
-| `make build` / `make build-dist` | Release build (`lto = "thin"`, `strip = "symbols"`) or single-CGU `dist` release binary; pass `CARGO_FEATURES="--no-default-features --features cuda"` for single-backend builds |
+| `make build` / `make build-dist` | Release build (`lto = "thin"`, `strip = "symbols"`) or single-CGU `dist` release binary; pass `CARGO_FEATURES="--no-default-features --features cuda"` or `--features ascend` for single-backend builds |
 | `make check` | Dependency age & lock check, lint, `cargo test`, parallel CPU Python tests (`test_*.py`), benchmark plan check |
 | `make check-offline` | CUDA offline import checks & CPU-side Torch/ABI tests (`TEST_ENVIRONMENT = "cuda"`) |
-| `make check-ascend-offline` | Device-free Ascend import checks inside the CANN container |
+| `make check-ascend-offline` | Device-free Ascend import checks inside the CANN container (reusing persistent TileLang/Cython/Torch caches under `work_root/cache/ascend-runtime`) |
 | `make check-gpu MODEL=... OUTPUT=...` | Real-GPU end-to-end check (off/decode_only/full graph modes, dynamic batch, isolation, prefix, vision) |
 
-Linux Rust builds use `lld` (`.cargo/config.toml`; install `lld` on fresh hosts). Offline compile caches hash per-operator production component closures, inlined kernel macros, compiler versions, and contracts—unrelated tests, configs, or other model directories do not invalidate cached artifacts.
+Linux Rust builds invoke `tools/dev/linux-cc.sh` via `.cargo/config.toml`, which prefers `rustc`'s bundled `rust-lld`, skips CANN/BiSheng `ld.lld` entries on Ascend hosts, and falls back to the system linker if no safe `lld` is available (override with `ORINFER_LINKER=bfd` or `ORINFER_USE_LLD=0`). When `artifacts/layout.json` configures an external `work_root` and `TMPDIR` is unset, `Makefile` routes temporary files to `$(work_root)/tmp`. Offline compile caches hash per-operator production component closures, inlined kernel macros, compiler versions, and contracts—unrelated tests, configs, or other model directories do not invalidate cached artifacts.

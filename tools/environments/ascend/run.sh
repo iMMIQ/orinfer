@@ -40,7 +40,7 @@ if [[ ${1:-} == --without-devices ]]; then
 fi
 docker image inspect "$image" >/dev/null
 if [[ ! -f "$toolchain_root/compiler/version.info" ]] ||
-    ! rg -q '^Version=9\.2\.' "$toolchain_root/compiler/version.info"; then
+    ! grep -q '^Version=9\.2\.' "$toolchain_root/compiler/version.info"; then
     echo 'Native A2 compilation and validation require a CANN 9.2 installation.' >&2
     exit 2
 fi
@@ -55,6 +55,13 @@ if [[ $without_devices == false ]]; then
     lock=(flock -w 5 "$gpu_lock")
 fi
 work_root=$(python3 "$repo_dir/python/orinfer_build/common/paths.py" --root "$repo_dir" --work-root)
+cache_root=$(python3 "$repo_dir/python/orinfer_build/common/paths.py" --root "$repo_dir" --kind cache ascend-runtime)
+shared_tilelang_cache=${ORINFER_TILELANG_CACHE_DIR:-$cache_root/tilelang}
+shared_cycache=${ORINFER_TILELANG_CYCACHE:-$cache_root/cycache}
+shared_torch_cache=${ORINFER_TORCH_EXTENSIONS_DIR:-$cache_root/torch-extensions}
+shared_xdg_cache=${ORINFER_ASCEND_XDG_CACHE_HOME:-$cache_root/xdg}
+shared_tmp_dir=${ORINFER_ASCEND_TMPDIR:-$cache_root/tmp}
+mkdir -p "$shared_tilelang_cache" "$shared_cycache" "$shared_torch_cache" "$shared_xdg_cache" "$shared_tmp_dir"
 mounts=(--mount "type=bind,src=$work_root,dst=$work_root")
 if [[ -d $model_root ]]; then
     mounts+=(--mount "type=bind,src=$model_root,dst=$model_root,readonly")
@@ -67,6 +74,19 @@ mkdir -p "$repo_dir/artifacts"
     --mount "type=bind,src=$toolchain_root,dst=$toolchain_root,readonly" \
     --env "ASCEND_HOME_PATH=$toolchain_root" \
     --env "PYTHONPATH=/workspace/orinfer/python:/workspace/orinfer" \
+    --env "TILELANG_CACHE_DIR=$shared_tilelang_cache" \
+    --env "ORINFER_TILELANG_CYCACHE=$shared_cycache" \
+    --env "TORCH_EXTENSIONS_DIR=$shared_torch_cache" \
+    --env "XDG_CACHE_HOME=$shared_xdg_cache" \
+    --env "TMPDIR=$shared_tmp_dir" \
     --mount "type=bind,src=$repo_dir,dst=/workspace/orinfer" \
     --workdir /workspace/orinfer --entrypoint /bin/bash "$image" -c \
-    'source "$ASCEND_HOME_PATH/set_env.sh"; exec "$@"' orinfer-ascend "$@"
+    'source "$ASCEND_HOME_PATH/set_env.sh"
+if [[ -n ${ORINFER_TILELANG_CYCACHE:-} ]]; then
+    for d in /usr/local/python*/lib/python*/site-packages/tilelang/jit/adapter/cython; do
+        if [[ -d $d && ! -e "$d/.cycache" ]]; then
+            ln -s "$ORINFER_TILELANG_CYCACHE" "$d/.cycache" 2>/dev/null || true
+        fi
+    done
+fi
+exec "$@"' orinfer-ascend "$@"
