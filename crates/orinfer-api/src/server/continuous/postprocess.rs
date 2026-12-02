@@ -381,7 +381,18 @@ pub(super) async fn run_async_postprocessor(
         }
     }
     let mut finished = false;
-    while let Some(event) = rx.recv().await {
+    loop {
+        let event = tokio::select! {
+            biased;
+            event = rx.recv() => match event {
+                Some(event) => event,
+                None => break,
+            },
+            _ = response.mailbox.job.events.closed() => {
+                response.ending = Some(Ending::Cancelled);
+                break;
+            }
+        };
         match event {
             RawEvent::Tokens(packet) => {
                 response.consume(packet, &codec, &model);
@@ -389,7 +400,7 @@ pub(super) async fn run_async_postprocessor(
                     response.ending = Some(Ending::Cancelled);
                     break;
                 }
-                if response.ending.is_some() {
+                if matches!(response.ending, Some(Ending::Failed(_) | Ending::Cancelled)) {
                     break;
                 }
             }

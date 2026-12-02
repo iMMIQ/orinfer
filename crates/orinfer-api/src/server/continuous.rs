@@ -145,13 +145,17 @@ impl Mailbox {
             ModelEvent::Deadline(deadline) => deadline.message().len(),
         };
         let ceiling = match &event {
-            ModelEvent::Complete(_) if self.job.prepared.sampling.top_logprobs.is_some() => self
-                .job
-                .prepared
-                .max_tokens
-                .saturating_mul(self.job.prepared.sampling.top_logprobs.unwrap() + 1)
-                .saturating_mul(1024)
-                .saturating_add(512 * 1024),
+            ModelEvent::Complete(_) => {
+                let per_token = match self.job.prepared.sampling.top_logprobs {
+                    Some(top) => top.saturating_add(1).saturating_mul(1024),
+                    None => 64,
+                };
+                self.job
+                    .prepared
+                    .max_tokens
+                    .saturating_mul(per_token)
+                    .saturating_add(512 * 1024)
+            }
             _ => 512 * 1024,
         };
         if self.bytes.saturating_add(size) > ceiling || self.pending.len() >= 1024 {
@@ -602,6 +606,9 @@ impl<'a> Response<'a> {
         }
     }
     fn consume(&mut self, packet: pipeline::Tokens, codec: &ChatCodec, model: &str) {
+        if self.ending.is_some() {
+            return;
+        }
         let pipeline::Tokens { tokens, scores } = packet;
         if !tokens.is_empty() && self.first_token_s.is_none() {
             self.first_token_s = Some(self.mailbox.job.queued.elapsed().as_secs_f64());
@@ -944,7 +951,7 @@ impl<'m, 'a> Worker<'m, 'a> {
     }
 
     fn is_stopped(&self) -> bool {
-        self.shutdown.load(Ordering::Relaxed) || !self.activity.lifecycle.is_ready()
+        self.shutdown.load(Ordering::Relaxed) || self.activity.lifecycle.is_failed()
     }
 
     fn run(&mut self) {
@@ -957,13 +964,19 @@ impl<'m, 'a> Worker<'m, 'a> {
                 break;
             }
             self.admit_waiting(media_barrier);
-            if !self.activity.lifecycle.is_ready() {
+            if self.is_stopped() {
                 break;
             }
             if !self.active.is_empty() {
                 self.step_active();
             } else if self.waiting.is_empty() && self.completed.is_empty() {
                 self.publish_stats(true);
+                if self.activity.lifecycle.is_draining() {
+                    // In-flight requests have finished draining; wait briefly for
+                    // the HTTP listener to finish flushing and signal `shutdown`.
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
                 let Some(job) = self.jobs.blocking_recv() else {
                     break;
                 };
@@ -978,6 +991,13 @@ impl<'m, 'a> Worker<'m, 'a> {
         self.completed
             .retain_mut(|box_| box_.flush() && !box_.pending.is_empty());
         receive_waiting(&mut self.waiting, &mut self.jobs, Some(self.activity));
+        if self.activity.lifecycle.is_draining() && !self.waiting.is_empty() {
+            for job in self.waiting.drain(..) {
+                let _ = job
+                    .events
+                    .try_send(ModelEvent::Unavailable("Server is draining".into()));
+            }
+        }
         // Do not force synchronous output drains on every iteration solely
         // because deferred cold prompts sit in `waiting`; only drain ahead of
         // actual admission (inside the admission loop) or for finished/media
@@ -1013,8 +1033,10 @@ impl<'m, 'a> Worker<'m, 'a> {
                 && count == a.request.generated_tokens()
                 && a.request.failure().is_none();
             let mut finish_error = None;
-            if self.activity.lifecycle.is_ready()
-                && let Err(error) = self.model.finish_request(&mut a.request, cache)
+            if !self.activity.lifecycle.is_failed()
+                && let Err(error) = self
+                    .model
+                    .finish_request(&mut a.request, cache && self.activity.lifecycle.is_ready())
             {
                 let failure = orinfer_engine::error::EngineError::take(error.clone(), true);
                 self.activity.lifecycle.fail(failure);
@@ -1942,19 +1964,140 @@ mod tests {
         );
         assert_eq!(activity.http_counters.completed.load(Ordering::Relaxed), 1);
 
-        // Verify disconnect closes raw_tx promptly.
-        let (mailbox, client_rx) = self::mailbox();
+        // Verify disconnect closes raw_tx promptly (even while waiting for first prefill token).
+        let (mut mailbox, client_rx) = self::mailbox();
+        mailbox.job.prepared.stream = false;
         let (raw_tx, raw_rx) = mpsc::channel(16);
         let task = tokio::spawn(postprocess::run_async_postprocessor(
             Arc::clone(&codec),
             Arc::from("test-model"),
             mailbox.job,
-            0,
+            100,
             Arc::clone(&activity),
             raw_rx,
         ));
+        tokio::task::yield_now().await;
         drop(client_rx);
-        task.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("async postprocessor should cancel promptly when client disconnects")
+            .unwrap();
         assert!(raw_tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn async_postprocessor_completes_eos_for_streaming_and_non_streaming() {
+        let codec = Arc::new(token_boundary::tests::codec());
+        let eos = *codec.eos.iter().next().unwrap();
+        let ids = codec.tokenizer.encode("OK", false).unwrap();
+
+        // Streaming EOS: must receive RawEvent::Finish, emit finish_reason="stop", usage, and Complete.
+        let activity = Arc::new(Activity::default());
+        let (mut mailbox, mut client_rx) = mailbox();
+        mailbox.job.prepared.stream = true;
+        mailbox.job.prepared.include_usage = true;
+        mailbox.job.prepared.input.clear();
+        let (raw_tx, raw_rx) = mpsc::channel(16);
+        let task = tokio::spawn(postprocess::run_async_postprocessor(
+            Arc::clone(&codec),
+            Arc::from("test-model"),
+            mailbox.job,
+            11,
+            Arc::clone(&activity),
+            raw_rx,
+        ));
+        let mut tokens = ids.get_ids().to_vec();
+        tokens.push(eos);
+        raw_tx
+            .send(postprocess::RawEvent::Tokens(pipeline::Tokens {
+                tokens,
+                scores: vec![],
+            }))
+            .await
+            .unwrap();
+        raw_tx
+            .send(postprocess::RawEvent::Finish {
+                exhausted: false,
+                prefix: Default::default(),
+                speculation: Default::default(),
+            })
+            .await
+            .unwrap();
+        drop(raw_tx);
+        let mut chunks = Vec::new();
+        let mut completed = false;
+        while let Some(ev) = client_rx.recv().await {
+            match ev {
+                ModelEvent::Chunk(s) => chunks.push(serde_json::from_str::<Value>(&s).unwrap()),
+                ModelEvent::Complete(_) => {
+                    completed = true;
+                    break;
+                }
+                _ => panic!("unexpected stream event"),
+            }
+        }
+        task.await.unwrap();
+        assert!(completed, "streaming EOS must terminate cleanly");
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c["choices"][0]["finish_reason"] == "stop"),
+            "streaming EOS must emit finish_reason=stop"
+        );
+        assert_eq!(chunks.last().unwrap()["usage"]["prompt_tokens"], 11);
+        assert_eq!(activity.http_counters.completed.load(Ordering::Relaxed), 1);
+
+        // Non-streaming EOS: must emit ModelEvent::Complete JSON with finish_reason="stop".
+        let activity = Arc::new(Activity::default());
+        let (mut mailbox, mut client_rx) = self::mailbox();
+        mailbox.job.prepared.stream = false;
+        mailbox.job.prepared.input.clear();
+        let (raw_tx, raw_rx) = mpsc::channel(16);
+        let task = tokio::spawn(postprocess::run_async_postprocessor(
+            Arc::clone(&codec),
+            Arc::from("test-model"),
+            mailbox.job,
+            11,
+            Arc::clone(&activity),
+            raw_rx,
+        ));
+        let mut tokens = ids.get_ids().to_vec();
+        tokens.push(eos);
+        raw_tx
+            .send(postprocess::RawEvent::Tokens(pipeline::Tokens {
+                tokens,
+                scores: vec![],
+            }))
+            .await
+            .unwrap();
+        raw_tx
+            .send(postprocess::RawEvent::Finish {
+                exhausted: false,
+                prefix: Default::default(),
+                speculation: Default::default(),
+            })
+            .await
+            .unwrap();
+        drop(raw_tx);
+        let payload = match client_rx.recv().await {
+            Some(ModelEvent::Complete(bytes)) => serde_json::from_slice::<Value>(&bytes).unwrap(),
+            _ => panic!("expected non-streaming Complete"),
+        };
+        task.await.unwrap();
+        assert_eq!(payload["choices"][0]["finish_reason"], "stop");
+        assert_eq!(payload["choices"][0]["message"]["content"], "OK");
+        assert_eq!(payload["usage"]["prompt_tokens"], 11);
+        assert_eq!(activity.http_counters.completed.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn non_streaming_complete_payload_scales_beyond_512kib_for_large_max_tokens() {
+        let (mut mailbox, _rx) = mailbox();
+        mailbox.job.prepared.stream = false;
+        mailbox.job.prepared.max_tokens = 16384;
+        mailbox.job.prepared.sampling.top_logprobs = None;
+        let large = vec![b'a'; 768 * 1024];
+        assert!(mailbox.send(ModelEvent::Complete(large.into())));
+        assert!(!mailbox.failed);
     }
 }

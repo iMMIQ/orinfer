@@ -60,6 +60,12 @@ impl Lifecycle {
     pub fn is_ready(&self) -> bool {
         self.phase.load(Ordering::Acquire) == 1
     }
+    pub fn is_draining(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == 2
+    }
+    pub fn is_failed(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == 3
+    }
     pub fn name(&self) -> &'static str {
         match self.phase.load(Ordering::Acquire) {
             0 => "starting",
@@ -112,12 +118,18 @@ mod tests {
         assert!(!state.is_ready());
         state.ready();
         assert!(state.is_ready());
+        assert!(!state.is_draining());
+        assert!(!state.is_failed());
         state.drain();
         assert!(!state.is_ready());
+        assert!(state.is_draining());
+        assert!(!state.is_failed());
         state.fail(orinfer_engine::error::EngineError::take(
             "panic".into(),
             true,
         ));
+        assert!(state.is_failed());
+        assert!(!state.is_draining());
         state.ready();
         state.drain();
         assert_eq!(state.name(), "failed");

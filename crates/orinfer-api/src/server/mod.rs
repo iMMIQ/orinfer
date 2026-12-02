@@ -197,12 +197,13 @@ async fn serve_with_descriptor(settings: Settings, descriptor: Option<Value>) ->
                 _ = shutdown_signal() => {
                     signal_lifecycle.drain();
                 }
-                _ = signal_lifecycle.failed() => {}
+                _ = signal_lifecycle.failed() => {
+                    signal_shutdown.store(true, Ordering::Relaxed);
+                }
             }
             if let Ok(mut started) = signal_shutdown_at.lock() {
                 *started = Some(Instant::now());
             }
-            signal_shutdown.store(true, Ordering::Relaxed);
             signal_draining.notify_one();
         };
         let server = listener.serve(router, shutdown);
@@ -228,7 +229,8 @@ async fn serve_with_descriptor(settings: Settings, descriptor: Option<Value>) ->
                 .saturating_sub(at.elapsed().as_millis().min(u64::MAX as u128) as u64)
         })
         .unwrap_or(limits.drain_ms);
-    worker.stop(remaining_ms).await?;
+    let stop_timeout_ms = remaining_ms.max(limits.drain_ms.min(90_000));
+    worker.stop(stop_timeout_ms).await?;
     if let Some(failure) = lifecycle.failure() {
         return Err(format!("GPU worker failed: {}", failure.message));
     }
