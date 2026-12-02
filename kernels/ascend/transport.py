@@ -382,11 +382,14 @@ def pack_router_pair(rows, routes=8, ranks=8):
 
 def unpack_router_pair(rows, routes=8, ranks=8):
     """Unpack gathered router indices (i32) and weights (f32) from one combined buffer."""
+    from kernels.ascend.kv_int8 import _contiguous_view
+
     if routes < 8 or routes % 8 or ranks < 1:
         raise ValueError("Router pair transport requires aligned route width")
     count = T.ceildiv(rows, ranks)
     width2 = routes * 2
-    tile = 32
+    tile = 160
+    n_out = tile * routes
 
     @T.prim_func
     def main(
@@ -394,29 +397,79 @@ def unpack_router_pair(rows, routes=8, ranks=8):
         indices: T.Tensor((rows, routes), "int32"),
         weights: T.Tensor((rows, routes), "float32"),
     ):
+        flat_src = _contiguous_view(source, (ranks * count * width2,))
+        flat_idx = _contiguous_view(indices, (rows * routes,))
+        flat_wt = _contiguous_view(weights, (rows * routes,))
         with T.Kernel(20, is_npu=True) as (cid, vid):
-            packed = T.alloc_ub((tile, width2), "int32")
-            ib = T.alloc_ub((tile, routes), "int32")
-            wi = T.alloc_ub((tile, routes), "int32")
-            wb = T.alloc_ub((tile, routes), "float32")
-            T.reinterpretcast(wb, wi, "float")
-            aiv = cid * 2 + vid
-            chunks = T.ceildiv(rows, tile)
-            if aiv < chunks:
-                for step in T.serial(T.ceildiv(chunks - aiv, 40)):
-                    ch = aiv + step * 40
-                    base = ch * tile
-                    valid = T.min(tile, rows - base)
-                    T.copy(source[base : base + valid, :], packed[:valid, :])
-                    T.pipe_barrier("ALL")
-                    T.copy(packed[:, :routes], ib)
-                    T.copy(packed[:, routes:], wi)
-                    T.pipe_barrier("ALL")
-                    T.copy(ib[:valid, :], indices[base : base + valid, :])
-                    T.copy(wb[:valid, :], weights[base : base + valid, :])
+            T.reads(source[0 : ranks * count, 0:width2])
+            T.writes(indices[0:rows, 0:routes], weights[0:rows, 0:routes])
+            with T.Scope("V"):
+                packed = T.alloc_ub((tile * width2,), "int32")
+                ib = T.alloc_ub((n_out,), "int32")
+                wi = T.alloc_ub((n_out,), "int32")
+                wb = T.alloc_ub((n_out,), "float32")
+                idx_i = T.alloc_ub((n_out,), "uint32")
+                idx_w = T.alloc_ub((n_out,), "uint32")
+                lane_f = T.alloc_ub((n_out,), "float32")
+                r_f = T.alloc_ub((n_out,), "float32")
+                r_i = T.alloc_ub((n_out,), "int32")
+                off_f = T.alloc_ub((n_out,), "float32")
+                off_i = T.alloc_ub((n_out,), "int32")
+                T.reinterpretcast(wb, wi, "float")
+                T.tile.createvecindex(lane_f, 0.0)
+                T.pipe_barrier("V")
+                T.tile.mul(r_f, lane_f, 1.0 / float(routes))
+                T.pipe_barrier("V")
+                T.tile.cast(r_i, r_f, "CAST_FLOOR", n_out)
+                T.pipe_barrier("V")
+                T.tile.cast(r_f, r_i, "CAST_NONE", n_out)
+                T.pipe_barrier("V")
+                T.tile.mul(r_f, r_f, float(routes))
+                T.pipe_barrier("V")
+                T.tile.add(off_f, lane_f, r_f)
+                T.pipe_barrier("V")
+                T.tile.mul(off_f, off_f, 4.0)
+                T.pipe_barrier("V")
+                T.tile.cast(off_i, off_f, "CAST_RINT", n_out)
+                T.pipe_barrier("V")
+                T.reinterpretcast(idx_i, off_i, "uint32_t")
+                T.tile.add(off_f, off_f, float(routes * 4))
+                T.pipe_barrier("V")
+                T.tile.cast(r_i, off_f, "CAST_RINT", n_out)
+                T.pipe_barrier("V")
+                T.reinterpretcast(idx_w, r_i, "uint32_t")
+                aiv = cid * 2 + vid
+                chunks = T.ceildiv(rows, tile)
+                if aiv < chunks:
+                    for step in T.serial(T.ceildiv(chunks - aiv, 40)):
+                        ch = aiv + step * 40
+                        base = ch * tile
+                        valid = T.min(tile, rows - base)
+                        T.copy(
+                            flat_src[base * width2 : (base + valid) * width2],
+                            packed[: valid * width2],
+                        )
+                        T.set_flag("MTE2", "V", 0)
+                        T.wait_flag("MTE2", "V", 0)
+                        T.tile.gather(ib, packed, idx_i, 0)
+                        T.tile.gather(wi, packed, idx_w, 0)
+                        T.set_flag("V", "MTE3", 0)
+                        T.wait_flag("V", "MTE3", 0)
+                        T.copy(
+                            ib[: valid * routes],
+                            flat_idx[base * routes : (base + valid) * routes],
+                        )
+                        T.copy(
+                            wb[: valid * routes],
+                            flat_wt[base * routes : (base + valid) * routes],
+                        )
+                        T.set_flag("MTE3", "MTE2", 0)
+                        T.wait_flag("MTE3", "MTE2", 0)
                     T.pipe_barrier("ALL")
 
-    return main
+    return main.with_attr("orinfer.explicit_sync", True).with_attr(
+        "orinfer.linear_allocation", True
+    )
 
 
 def unpack_packed_scale(rows, width, stride=0):

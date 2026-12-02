@@ -1042,6 +1042,90 @@ def mhc_post_pre(rows, width, tile=256, reuse_residual=False, fast_sync=False):
     block = math.gcd(width, tile)
     blocks = width // block
 
+    # Full-width 1-burst zero-PIPE_ALL path when 5*W*bf16 + 7*W*f32 fits <= 192 KiB UB (W <= 5120).
+    if (
+        width % 32 == 0
+        and (5 * width * 2 + 7 * width * 4 + 256) <= 196608
+        and (fast_sync or (reuse_residual and tile == 5120))
+    ):
+        from tilelang import tvm
+
+        def _post4(bf, work, params):
+            return tvm.tir.call_intrin(
+                "handle",
+                tvm.ir.Op.get("tl.ascend_mma"),
+                f"orinfer_mhc_post_4path<{width}>",
+                bf.access_ptr("rw"),
+                work.access_ptr("rw"),
+                params.access_ptr("r"),
+                False,
+                0,
+            )
+
+        def _pre4(bf, work, params):
+            return tvm.tir.call_intrin(
+                "handle",
+                tvm.ir.Op.get("tl.ascend_mma"),
+                f"orinfer_mhc_pre_4path<{width}>",
+                bf.access_ptr("rw"),
+                work.access_ptr("rw"),
+                params.access_ptr("r"),
+                False,
+                0,
+            )
+
+        @T.prim_func
+        def main_zero_stall(
+            layer: T.Tensor((rows, width), "bfloat16"),
+            residual: T.Tensor((rows, 4, width), "bfloat16"),
+            post: T.Tensor((rows, 8), "float32"),
+            combination: T.Tensor((rows, 16), "float32"),
+            out: T.Tensor((rows, 4, width), "bfloat16"),
+            mix: T.Tensor((rows, 8), "float32"),
+            collapsed: T.Tensor((rows, width), "bfloat16"),
+        ):
+            with T.Kernel(20, is_npu=True) as (cid, vid):
+                with T.Scope("V"):
+                    bf = T.alloc_ub((5, width), "bfloat16")
+                    work = T.alloc_ub((7, width), "float32")
+                    params = T.alloc_ub((32,), "float32")
+                    aiv = cid * 2 + vid
+                    n_steps = T.ceildiv(T.max(0, rows - aiv), 40)
+                    for step in T.serial(n_steps):
+                        row = aiv + step * 40
+                        T.copy(residual[row, :, :], bf[0:4, :])
+                        T.copy(layer[row, :], bf[4, :])
+                        T.copy(post[row, :], params[0:8])
+                        T.copy(mix[row, :], params[8:16])
+                        T.copy(combination[row, :], params[16:32])
+                        T.set_flag("MTE2", "V", 0)
+                        T.set_flag("MTE2", "S", 0)
+                        T.wait_flag("MTE2", "V", 0)
+                        T.tile.cast(work[0:5, :], bf[0:5, :], "CAST_NONE", 5 * width)
+                        T.wait_flag("MTE2", "S", 0)
+                        T.pipe_barrier("V")
+                        T.evaluate(_post4(bf, work, params))
+                        T.set_flag("V", "MTE3", 0)
+                        T.tile.cast(work[0:4, :], bf[0:4, :], "CAST_NONE", 4 * width)
+                        T.wait_flag("V", "MTE3", 0)
+                        T.copy(bf[0:4, :], out[row, :, :])
+                        T.pipe_barrier("V")
+                        T.evaluate(_pre4(bf, work, params))
+                        T.set_flag("V", "MTE3", 1)
+                        T.wait_flag("V", "MTE3", 1)
+                        T.copy(bf[4, :], collapsed[row, :])
+                        T.set_flag("MTE3", "MTE2", 0)
+                        T.wait_flag("MTE3", "MTE2", 0)
+                        T.set_flag("S", "MTE2", 0)
+                        T.wait_flag("S", "MTE2", 0)
+                    T.pipe_barrier("ALL")
+
+        return (
+            main_zero_stall.with_attr("orinfer.explicit_sync", True)
+            .with_attr("orinfer.linear_allocation", True)
+            .with_attr("orinfer.component_sources", ["kernels/ascend/include/cube_gemm.h"])
+        )
+
     if fast_sync and not reuse_residual and tile in (1280, 2560):
 
         @T.prim_func

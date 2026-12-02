@@ -91,12 +91,12 @@ def indirect(function, columns, owner_capacity, token_capacity, grid_limit=64, t
         if (
             isinstance(node, tir.Call)
             and getattr(node.op, "name", "") == "tir.tvm_access_ptr"
-            and node.args[1] in flat
+            and node.args[1] in data
         ):
             return tir.Call(
                 node.dtype,
-                tvm.ir.Op.get("tl.access_ptr"),
-                [tir.BufferLoad(flat[node.args[1]], [node.args[2]]), node.args[3], node.args[4]],
+                node.op,
+                [node.args[0], data[node.args[1]], node.args[2], node.args[3], node.args[4]],
             )
         if isinstance(node, tir.BufferLoad) and node.buffer in aliases:
             return tir.BufferLoad(aliases[node.buffer], node.indices)

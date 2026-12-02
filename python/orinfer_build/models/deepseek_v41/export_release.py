@@ -61,13 +61,23 @@ def physical_contract(rank, package, specs=None):
             if step["op"] in ("w4", "w8"):
                 e, k, n = step["experts"], step["input"], step["output"]
                 int8 = step["op"] == "w8"
-                if int8 and step.get("weight_layout", "nd") != "nd":
-                    raise ValueError("INT8 grouped weights require ND storage")
-                packed = (
-                    [e, k // 64, n // 16, 16, 32]
-                    if step.get("weight_layout") == "transposed_nz"
-                    else [e, k, n if int8 else n // 2]
-                )
+                layout = step.get("weight_layout", "nd")
+                if int8:
+                    if layout == "nz":
+                        packed = [e, n // 32, k // 16, 16, 32]
+                    elif layout == "transposed_nz":
+                        packed = [e, k // 32, n // 16, 16, 32]
+                    elif layout == "nd":
+                        packed = [e, k, n]
+                    else:
+                        raise ValueError(f"Unsupported INT8 grouped weight layout: {layout}")
+                else:
+                    if layout == "transposed_nz":
+                        packed = [e, k // 64, n // 16, 16, 32]
+                    elif layout == "nd":
+                        packed = [e, k, n // 2]
+                    else:
+                        raise ValueError(f"Unsupported INT4 grouped weight layout: {layout}")
                 for name, dtype, shape in zip(
                     step["buffers"][1:4],
                     ["I8", "BF16" if int8 else "U64", "F32"],

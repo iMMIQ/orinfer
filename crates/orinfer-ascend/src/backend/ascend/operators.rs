@@ -319,12 +319,13 @@ impl Drop for IntArray {
     }
 }
 
-/// Physical W4 bank layout, shared by all dynamic row counts.
+/// Physical W4/W8 bank layout, shared by all dynamic row counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum W4Layout {
     #[default]
     Nd,
+    Nz,
     TransposedNz,
 }
 #[derive(Clone, Copy, Debug, Default)]
@@ -564,11 +565,33 @@ impl GroupedW4A8 {
             output: n,
             experts: e,
         } = shape;
-        let transposed_nz = config.weight_layout == W4Layout::TransposedNz;
-        if config.weight_int8 && transposed_nz {
-            return Err("INT8 grouped weights require the declared ND bank layout".into());
+        let is_nz = config.weight_layout != W4Layout::Nd;
+        if !config.weight_int8 && config.weight_layout == W4Layout::Nz {
+            return Err("Standard NZ grouped layout is only supported for INT8 weights".into());
         }
-        let weight = if transposed_nz {
+        let weight = if config.weight_int8 {
+            match config.weight_layout {
+                W4Layout::Nd => Tensor::new(&api, input.weight, &[e, k, n], 2, 8)?,
+                W4Layout::Nz => Tensor::with_storage_view(
+                    &api,
+                    input.weight,
+                    &[e, k, n],
+                    2,
+                    8,
+                    Some((&[e, n / 32, k / 16, 16, 32], 29)),
+                    false,
+                )?,
+                W4Layout::TransposedNz => Tensor::with_storage_view(
+                    &api,
+                    input.weight,
+                    &[e, k, n],
+                    2,
+                    8,
+                    Some((&[e, k / 32, n / 16, 16, 32], 29)),
+                    true,
+                )?,
+            }
+        } else if config.weight_layout == W4Layout::TransposedNz {
             // A8 uses the logical contiguous view with the V5 NZ tuning flag.
             // A4 exposes the same immutable NZ bank through transposed
             // [E,K,N] strides; no payload conversion is performed.
@@ -581,8 +604,6 @@ impl GroupedW4A8 {
                 Some((&[e, k / 64, n / 16, 16, 64], 29)),
                 split_int4,
             )?
-        } else if config.weight_int8 {
-            Tensor::new(&api, input.weight, &[e, k, n], 2, 8)?
         } else {
             Tensor::new(&api, input.weight, &[e, k, n], 29, 4)?
         };
@@ -630,9 +651,9 @@ impl GroupedW4A8 {
         let groups = Tensor::new(&api, &group_buffer, &[e], 9, 64)?;
         let expected = config
             .expected_rows
-            .or_else(|| transposed_nz.then_some((m / e).max(1)));
+            .or_else(|| (!config.weight_int8 && is_nz).then_some((m / e).max(1)));
         let tuning = expected
-            .map(|n| IntArray::new(&api, n, transposed_nz))
+            .map(|n| IntArray::new(&api, n, is_nz))
             .transpose()?;
         let (mut workspace_bytes, mut executor) = (0u64, ptr::null_mut());
         check(

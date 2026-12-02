@@ -315,12 +315,14 @@ pub(super) fn select_rows(
 
 // Stable scheduling capacities reuse Graph and DSpark calibration; actual
 // tails and owner segments still use the same arbitrary-row packet.
-pub(super) fn windows(capacity: usize) -> impl Iterator<Item = usize> {
+pub(super) fn windows(capacity: usize) -> impl DoubleEndedIterator<Item = usize> {
     let mut vals: Vec<usize> = (7..usize::BITS)
         .map(|bits| 1usize << bits)
         .take_while(move |&rows| rows < capacity)
         .collect();
-    for extra in [2560usize, 3072, 3584, 4096, 6144] {
+    for extra in [
+        2560usize, 3072, 3584, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680,
+    ] {
         if extra < capacity && !vals.contains(&extra) {
             vals.push(extra);
         }
@@ -354,17 +356,16 @@ pub(super) fn mixed_budget(
         .min()
         .unwrap_or(1);
     let minimum = (decoders + prompt).min(capacity);
-    let mut budget = minimum;
-    for n in windows(capacity) {
+    for n in windows(capacity).rev() {
         if n < minimum {
-            continue;
+            break;
         }
         let (_, selected) = select_rows(requests, order, decode_rows, n, keep, capacity);
         if price(&selected) <= ceiling_s {
-            budget = budget.max(n);
+            return n;
         }
     }
-    budget
+    minimum
 }
 
 pub(super) fn forecast(
@@ -511,12 +512,21 @@ impl Runtime {
         if decoder_rows > 384 {
             return Ok(());
         }
-        let target_dec = bucket_mixed_decoder_rows(decoder_rows);
-        let pad_len = target_dec.saturating_sub(decoder_rows);
         let cur_out = selection.layout.outputs.len();
-        let target_out = bucket_mixed_decoder_rows(cur_out)
-            .min(target_dec)
-            .min(output_capacity);
+        let pure_final = decoder_rows == keep && cur_out == 1;
+        let target_dec = if pure_final {
+            keep
+        } else {
+            bucket_mixed_decoder_rows(decoder_rows)
+        };
+        let pad_len = target_dec.saturating_sub(decoder_rows);
+        let target_out = if pure_final {
+            1
+        } else {
+            bucket_mixed_decoder_rows(cur_out)
+                .min(target_dec)
+                .min(output_capacity)
+        };
         let pad_out = target_out.saturating_sub(cur_out);
         selection.layout.enable_bucketing();
         let max_pad = if target_dec > 256 { 128 } else { 64 };
@@ -562,7 +572,7 @@ impl Runtime {
         // paired with active decoders reuse canonical ACL Graphs instead of
         // falling back to direct execution.
         let total_now = selection.layout.rows.total;
-        if total_now >= 128 && total_now < capacity && selection.layout.segments.len() < owners {
+        if total_now > 0 && total_now < capacity && selection.layout.segments.len() < owners {
             let target_total = bucket_pure_prefill_rows(total_now).min(capacity);
             let total_pad = target_total.saturating_sub(total_now);
             if total_pad > 0
@@ -764,6 +774,7 @@ impl Runtime {
             .any(|r| !r.is_finished() && r.ready_output.is_none() && r.prefilling);
         // Short cached continuations that finish prefill in one mixed step
         // bypass DecodeBurst so they immediately enter the active decode cohort.
+        let now = Instant::now();
         let has_short_prefill = has_prefill
             && requests.iter().any(|r| {
                 !r.is_finished()
@@ -780,7 +791,7 @@ impl Runtime {
             && !has_short_prefill
             && has_decode
             && options.policy == scheduler::Policy::Latency
-            && self.decode_burst.allows(Instant::now(), decoders);
+            && self.decode_burst.allows(now, decoders);
         let has_prefill = has_prefill && !decode_round;
         let order = request_order(requests, decode_round, |r| {
             self.remaining_prefill_cost(r.offset, r.input.len())

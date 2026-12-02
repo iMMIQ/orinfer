@@ -64,8 +64,7 @@ impl Worker {
                 .ok_or_else(|| "Owner future KV budget overflow".into())
         })
     }
-    /// Capacity promised to live requests is unavailable to new owners, snapshots and Graph scratch.
-    pub(in crate::models::deepseek_v41) fn available_memory(&self) -> Result<(usize, usize)> {
+    pub(in crate::models::deepseek_v41) fn held_future_bytes(&self) -> Result<usize> {
         let mut held = 0usize;
         if let Some(runtime) = &self.batch {
             for owner in runtime.owners.values() {
@@ -76,34 +75,160 @@ impl Worker {
                 }
             }
         }
+        Ok(held)
+    }
+    /// Capacity promised to live requests is unavailable to new owners, snapshots and Graph scratch.
+    pub(in crate::models::deepseek_v41) fn available_memory(&self) -> Result<(usize, usize)> {
+        let held = self.held_future_bytes()?;
+        let pooled = self.session.pooled_device_bytes();
         Ok((
-            self.session.memory_info()?.0.saturating_sub(held),
-            self.session.remaining_device_bytes().saturating_sub(held),
+            self.session
+                .memory_info()?
+                .0
+                .saturating_add(pooled)
+                .saturating_sub(held),
+            self.session
+                .remaining_device_bytes()
+                .saturating_add(pooled)
+                .saturating_sub(held),
         ))
+    }
+    /// Zero-syscall conservative available memory estimate using the session's
+    /// monotonically decremented HBM free cache.
+    pub(in crate::models::deepseek_v41) fn idle_owner_count(&self) -> usize {
+        self.batch.as_ref().map_or(0, |b| b.idle_owners.len())
+    }
+    pub(in crate::models::deepseek_v41) fn available_memory_cached(
+        &self,
+        max_age: std::time::Duration,
+    ) -> Result<Option<(usize, usize)>> {
+        let Some(cached_hbm) = self.session.cached_hbm_free_conservative(max_age) else {
+            return Ok(None);
+        };
+        let held = self.held_future_bytes()?;
+        let pooled = self.session.pooled_device_bytes();
+        Ok(Some((
+            cached_hbm.saturating_add(pooled).saturating_sub(held),
+            self.session
+                .remaining_device_bytes()
+                .saturating_add(pooled)
+                .saturating_sub(held),
+        )))
     }
     /// Check budget, dropping any excess pooled idle owners beyond one before
     /// reporting pressure so idle owner arenas never trigger false admission drains.
+    /// Uses the conservative cached HBM free bound (<=500ms, 512 MiB margin) when
+    /// available to avoid repeated `aclrtGetMemInfo` syscalls on healthy ranks.
     pub(in crate::models::deepseek_v41) fn check_budget(
         &mut self,
         needed: Requirement,
-    ) -> Result<bool> {
-        let (device, session) = self.available_memory()?;
+    ) -> Result<(bool, usize, usize)> {
+        if let Some((device, session)) =
+            self.available_memory_cached(std::time::Duration::from_millis(500))?
+            && device >= needed.device.saturating_add(512 << 20)
+            && session >= needed.session
+        {
+            return Ok((true, device, session));
+        }
+        let (mut device, mut session) = self.available_memory()?;
         if needed.fits(device, session) {
-            return Ok(true);
+            return Ok((true, device, session));
+        }
+        if self.session.pooled_device_bytes() > 0 {
+            self.session.trim_device_caches();
+            let (d, s) = self.available_memory()?;
+            device = d;
+            session = s;
+            if needed.fits(device, session) {
+                return Ok((true, device, session));
+            }
         }
         let mut dropped = false;
-        if let Some(runtime) = self.batch.as_mut() {
-            while runtime.idle_owners.len() > 1 {
-                runtime.idle_owners.pop();
-                dropped = true;
+        loop {
+            let idle = self.batch.as_mut().and_then(|runtime| {
+                (runtime.idle_owners.len() > 1).then(|| runtime.idle_owners.remove(0))
+            });
+            let Some(idle) = idle else {
+                break;
+            };
+            self.recycle_vmm_set(idle.buffers)?;
+            drop(idle.bank);
+            dropped = true;
+            let (d, s) = self.available_memory()?;
+            device = d;
+            session = s;
+            if needed.fits(device, session) {
+                return Ok((true, device, session));
             }
         }
         if !dropped {
-            return Ok(false);
+            return Ok((false, device, session));
         }
         self.session.synchronize()?;
         let (device, session) = self.available_memory()?;
-        Ok(needed.fits(device, session))
+        Ok((needed.fits(device, session), device, session))
+    }
+    /// Recycle an owner's cleared (0-mapped-page) VMM virtual-address reservations
+    /// without retaining its physical fixed-state bank (0 bytes physical HBM).
+    pub(in crate::models::deepseek_v41) fn recycle_vmm_set(
+        &mut self,
+        mut buffers: BTreeMap<String, Buffer>,
+    ) -> Result<()> {
+        if self.growth.is_empty() {
+            return Ok(());
+        }
+        let mut kv_buffers = Vec::with_capacity(self.growth.len());
+        let mut vmm = BTreeMap::new();
+        for name in self.growth.keys() {
+            if let Some(buf) = buffers.remove(name) {
+                if buf.has_mapped_pages() {
+                    kv_buffers.push(buf.clone());
+                }
+                vmm.insert(name.clone(), buf);
+            }
+        }
+        if !kv_buffers.is_empty() {
+            self.session.release_pages_many(&kv_buffers)?;
+        }
+        if vmm.len() == self.growth.len()
+            && let Some(runtime) = self.batch.as_mut()
+            && runtime.idle_vmm_sets.len() < runtime.contract.owners
+        {
+            runtime.idle_vmm_sets.push(vmm);
+        }
+        Ok(())
+    }
+    /// Pre-reserve zero-HBM VMM virtual address sets for up to `target` owners
+    /// during startup prewarm so serving never pays cold `aclrtReserveMemAddress` spikes.
+    pub(in crate::models::deepseek_v41) fn prewarm_vmm_sets(
+        &mut self,
+        target: usize,
+    ) -> Result<()> {
+        if self.growth.is_empty() {
+            return Ok(());
+        }
+        let cap = self
+            .batch
+            .as_ref()
+            .map_or(0, |r| target.min(r.contract.owners));
+        loop {
+            let cur = self
+                .batch
+                .as_ref()
+                .map_or(0, |r| r.idle_vmm_sets.len() + r.idle_owners.len());
+            if cur >= cap {
+                break;
+            }
+            let mut vmm = BTreeMap::new();
+            for name in self.growth.keys() {
+                vmm.insert(
+                    name.clone(),
+                    self.session.reserve(get(&self.buffers, name)?.bytes())?,
+                );
+            }
+            self.batch_runtime_mut()?.idle_vmm_sets.push(vmm);
+        }
+        Ok(())
     }
     pub(in crate::models::deepseek_v41) fn limit_owner(
         &mut self,
@@ -183,8 +308,8 @@ impl Worker {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        self.session.make_kv_writable(&writes)?;
-        self.session.grow_many(&growth)
+        self.session.make_kv_writable_async(&writes)?;
+        self.session.grow_many_async(&growth)
     }
     pub(in crate::models::deepseek_v41) fn grow_owner_readonly(
         &mut self,
@@ -206,7 +331,7 @@ impl Worker {
             .iter()
             .map(|(name, layout)| Ok((get(&owner.buffers, name)?, layout.extent(tokens)?)))
             .collect::<Result<Vec<_>>>()?;
-        self.session.grow_many(&growth)
+        self.session.grow_many_async(&growth)
     }
     pub(in crate::models::deepseek_v41) fn grow_batch(&mut self, layout: &Layout) -> Result<()> {
         self.grow_batch_protected(layout, &ProtectedKeys::default())
@@ -260,13 +385,26 @@ impl Worker {
         protected: &ProtectedKeys<'_>,
     ) -> Result<bool> {
         self.session.synchronize()?;
-        let runtime = self.batch.as_mut().ok_or("Missing batch runtime")?;
-        let tables_released = runtime.bound_tables.take().is_some();
-        let min_idle = usize::from(protected.keep_idle_owner);
-        if runtime.idle_owners.len() > min_idle {
-            runtime.idle_owners.pop();
+        if self.session.pooled_device_bytes() > 0 {
+            self.session.trim_device_caches();
             return Ok(true);
         }
+        let min_idle = usize::from(protected.keep_idle_owner);
+        let dropped_idle = {
+            let runtime = self.batch.as_mut().ok_or("Missing batch runtime")?;
+            if runtime.idle_owners.len() > min_idle {
+                Some(runtime.idle_owners.remove(0))
+            } else {
+                None
+            }
+        };
+        if let Some(idle) = dropped_idle {
+            self.recycle_vmm_set(idle.buffers)?;
+            drop(idle.bank);
+            return Ok(true);
+        }
+        let runtime = self.batch.as_mut().ok_or("Missing batch runtime")?;
+        let tables_released = runtime.bound_tables.take().is_some();
         let evicted = runtime.cache.evict_oldest_unprotected(protected.mono)
             || runtime.head_cache.evict_oldest_unprotected(protected.head)
             || runtime.tail_cache.evict_oldest_unprotected(protected.tail)
@@ -305,6 +443,16 @@ impl Worker {
         stage: &str,
         protected: &ProtectedKeys<'_>,
     ) -> Result<()> {
+        if needed.device == 0 && needed.session == 0 {
+            return Ok(());
+        }
+        if let Some((device, session)) =
+            self.available_memory_cached(std::time::Duration::from_millis(500))?
+            && device >= needed.device.saturating_add(512 << 20)
+            && session >= needed.session
+        {
+            return Ok(());
+        }
         let (device, session) = self.available_memory()?;
         if needed.fits(device, session) {
             return Ok(());
@@ -332,6 +480,13 @@ impl Worker {
         Ok(())
     }
     pub(in crate::models::deepseek_v41) fn admit(&mut self, ids: &[usize]) -> Result<()> {
+        self.admit_with_snapshot(ids, None)
+    }
+    pub(in crate::models::deepseek_v41) fn admit_with_snapshot(
+        &mut self,
+        ids: &[usize],
+        target_snapshot: Option<&super::super::state::Snapshot>,
+    ) -> Result<()> {
         self.batch
             .as_mut()
             .ok_or("Missing native batch contract")?
@@ -358,9 +513,53 @@ impl Worker {
             {
                 return Err("Owner capacity exceeded".into());
             }
-            if id != 0
-                && let Some(idle) = self.batch_runtime_mut()?.idle_owners.pop()
-            {
+            let reused = if id != 0 {
+                let growth = &self.growth;
+                let idle_owners = &mut self.batch.as_mut().unwrap().idle_owners;
+                if idle_owners.is_empty() {
+                    None
+                } else if let Some(snap) = target_snapshot {
+                    // Pick the idle owner minimizing VMM (unmap + map) transitions against
+                    // the target snapshot without allocating extra owner arenas on the hot path.
+                    idle_owners
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, idle)| {
+                            let (unmaps, maps) = snap
+                                .kv_restore_cost(&idle.buffers, growth.keys().map(String::as_str));
+                            (idx, unmaps, maps)
+                        })
+                        .min_by_key(|&(_, unmaps, maps)| (unmaps + maps, unmaps))
+                        .map(|(idx, _, _)| idle_owners.remove(idx))
+                } else {
+                    // Cold admission: prefer an idle owner with fewest mapped KV pages so
+                    // returning sessions keep their shared prefix VMM aliases intact.
+                    idle_owners
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, idle)| {
+                            let mapped: usize = growth
+                                .keys()
+                                .filter_map(|name| idle.buffers.get(name))
+                                .map(Buffer::mapped_page_count)
+                                .sum();
+                            (idx, mapped)
+                        })
+                        .min_by_key(|&(_, mapped)| mapped)
+                        .map(|(idx, _)| idle_owners.remove(idx))
+                }
+            } else {
+                None
+            };
+            if let Some(idle) = reused {
+                if target_snapshot.is_none() {
+                    let kv_buffers = self
+                        .growth
+                        .keys()
+                        .map(|name| get(&idle.buffers, name))
+                        .collect::<Result<Vec<_>>>()?;
+                    self.session.release_pages_many(&kv_buffers)?;
+                }
                 self.batch_runtime_mut()?.owners.insert(
                     id,
                     Owner {
@@ -372,7 +571,9 @@ impl Worker {
                         clean: false,
                     },
                 );
-                self.reset_owner(id)?;
+                if target_snapshot.is_none() {
+                    self.reset_owner(id)?;
+                }
                 continue;
             }
             let mut buffers = BTreeMap::new();
@@ -391,13 +592,22 @@ impl Worker {
             } else {
                 0
             };
+            let mut vmm_set = if id != 0 {
+                self.batch_runtime_mut()?.idle_vmm_sets.pop()
+            } else {
+                None
+            };
             for name in &names {
                 let buffer = if id == 0 {
                     get(&self.buffers, name)?
                 } else if let Some((view, bytes)) = self.views.get(name) {
                     get(&buffers, &view.parent)?.slice(view.offset, *bytes)?
                 } else if self.growth.contains_key(name) {
-                    self.session.reserve(get(&self.buffers, name)?.bytes())?
+                    if let Some(buf) = vmm_set.as_mut().and_then(|set| set.remove(name)) {
+                        buf
+                    } else {
+                        self.session.reserve(get(&self.buffers, name)?.bytes())?
+                    }
                 } else {
                     bank.as_ref().ok_or("Missing owner arena bank")?.slice(
                         base + arena.offsets[name],
@@ -464,6 +674,7 @@ impl Worker {
         runtime.bound_tables = None;
         runtime.owners.clear();
         runtime.idle_owners.clear();
+        runtime.idle_vmm_sets.clear();
         self.clear_base_growth()?;
         Ok(())
     }

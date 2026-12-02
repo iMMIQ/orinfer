@@ -187,6 +187,7 @@ pub(super) struct Owner {
 pub(super) struct IdleOwner {
     pub bank: Buffer,
     pub buffers: BTreeMap<String, Buffer>,
+    pub snapshot_id: Option<u64>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CacheState {
@@ -379,6 +380,7 @@ pub(super) struct Runtime {
     pub contract: Contract,
     pub owners: BTreeMap<usize, Owner>,
     pub(super) idle_owners: Vec<IdleOwner>,
+    pub(super) idle_vmm_sets: Vec<BTreeMap<String, Buffer>>,
     pub(super) cache: ProgramCache<Key, Execution>,
     pub(super) trunk_cache: ProgramCache<TrunkKey, SubProgram>,
     pub(super) tail_cache: ProgramCache<TailKey, SubProgram>,
@@ -804,6 +806,7 @@ impl Runtime {
             contract,
             owners: BTreeMap::new(),
             idle_owners: Vec::new(),
+            idle_vmm_sets: Vec::new(),
             cache: ProgramCache::new(),
             trunk_cache: ProgramCache::new(),
             tail_cache: ProgramCache::new(),
@@ -1010,6 +1013,17 @@ impl Layout {
                 })
         {
             return Ok(false);
+        }
+        // Fast path: identical per-segment token counts guarantee identical
+        // decoder_rows and work_rows without recomputing shape_key_with_scope.
+        if self
+            .segments
+            .iter()
+            .zip(&reference.segments)
+            .all(|(a, b)| a.tokens == b.tokens)
+        {
+            self.work_shape = Some(reference.segments.iter().map(|s| s.tokens).collect());
+            return Ok(true);
         }
         let family = (self.role, false, 1);
         let actual = shape_key_with_scope(contract, self, family, launches, false)?;
@@ -1398,8 +1412,11 @@ fn shape_key_with_scope(
         .filter(|_| layout.role == super::PacketRole::Target && !layout.decode)
         .map(|r| layout.decoder(r.keep, r.final_prompt_only))
         .transpose()?;
-    let mut partitions = BTreeMap::new();
-    let mut work_rows = Vec::with_capacity(launches.iter().map(|l| l.partition).sum());
+    type PartitionEntry = ((bool, usize), Vec<Vec<usize>>);
+    let mut partitions_1: [Option<Vec<usize>>; 2] = [None, None];
+    let mut partitions_n: Vec<PartitionEntry> = Vec::with_capacity(4);
+    let mut counts = Vec::with_capacity(8);
+    let mut work_rows = Vec::with_capacity(launches.len() * 2);
     for launch in launches {
         let applicable = launch.family.0 == layout.decode
             && if layout.role == super::PacketRole::Draft {
@@ -1422,22 +1439,11 @@ fn shape_key_with_scope(
             .range
             .map(|(min_rows, max_rows)| WorkRange { min_rows, max_rows });
         let max_rows = selected.rows.total.div_ceil(launch.partition);
-        let mut counts = Vec::with_capacity(launch.partition);
-        for rank in 0..launch.partition {
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                partitions.entry((launch.decoder, launch.partition, rank))
-            {
-                entry.insert(if launch.partition == 1 {
-                    selected
-                        .segments
-                        .iter()
-                        .map(|s| s.tokens)
-                        .collect::<Vec<_>>()
-                } else {
-                    selected.rows.partition(launch.partition, rank)?.lengths
-                });
-            }
-            let lengths = &partitions[&(launch.decoder, launch.partition, rank)];
+        counts.clear();
+        if launch.partition == 1 {
+            let slot = usize::from(launch.decoder);
+            let lengths = partitions_1[slot]
+                .get_or_insert_with(|| selected.segments.iter().map(|s| s.tokens).collect());
             let count = lengths.iter().copied().try_fold(0usize, |sum, tokens| {
                 sum.checked_add(work_blocks(tokens, &launch.grid, range.as_ref())?)
                     .ok_or_else(|| "Owner work extent overflow".to_string())
@@ -1446,10 +1452,32 @@ fn shape_key_with_scope(
                 return Err("Owner work table exceeds its capacity".into());
             }
             counts.push(count);
+        } else {
+            let key = (launch.decoder, launch.partition);
+            let pos = if let Some(idx) = partitions_n.iter().position(|(k, _)| *k == key) {
+                idx
+            } else {
+                let mut per_rank = Vec::with_capacity(launch.partition);
+                for rank in 0..launch.partition {
+                    per_rank.push(selected.rows.partition(launch.partition, rank)?.lengths);
+                }
+                partitions_n.push((key, per_rank));
+                partitions_n.len() - 1
+            };
+            for lengths in &partitions_n[pos].1 {
+                let count = lengths.iter().copied().try_fold(0usize, |sum, tokens| {
+                    sum.checked_add(work_blocks(tokens, &launch.grid, range.as_ref())?)
+                        .ok_or_else(|| "Owner work extent overflow".to_string())
+                })?;
+                if count > 8192 {
+                    return Err("Owner work table exceeds its capacity".into());
+                }
+                counts.push(count);
+            }
         }
         let uniform_worst = (padded == WorkPad::Bucketed && launch.partition > 1)
             .then(|| counts.iter().copied().max().unwrap_or(0));
-        for count in counts {
+        for &count in &counts {
             let eff = uniform_worst.unwrap_or(count);
             work_rows.push(
                 work_capacity_bounded(eff, padded, max_rows, &launch.grid, range.as_ref())? / 2,
@@ -2545,6 +2573,22 @@ impl Worker {
             }
         }
         let runtime = self.batch_runtime()?;
+        let first_matched = needs_hashes
+            && super::diag().batch_trace.is_none()
+            && readout.first_input.as_ref().is_some_and(|first| {
+                execution.body_steps().all(|step| match step {
+                    super::Step::Lookup { layer, .. } => first.handles_layer(*layer),
+                    _ => true,
+                }) && first.matches_segments(layout.segments.iter().zip(tokens).map(
+                    |(segment, input)| {
+                        let history = runtime
+                            .owners
+                            .get(&segment.slot)
+                            .map_or(&[][..], |owner| owner.history.as_slice());
+                        (history, input.as_slice())
+                    },
+                ))
+            });
         for (i, (segment, input)) in layout.segments.iter().zip(tokens).enumerate() {
             let owner = runtime
                 .owners
@@ -2615,7 +2659,7 @@ impl Worker {
                     }
                 }
             }
-            if needs_hashes {
+            if needs_hashes && !first_matched {
                 let mut owner_hashes = vec![];
                 let mut owner_valid = vec![];
                 self.hasher
@@ -2674,6 +2718,7 @@ impl Worker {
                     visual_rows: &visual_rows,
                     device: None,
                     first: None,
+                    first_matched: false,
                     next: &[],
                 },
                 !layout.outputs.is_empty(),
@@ -2690,7 +2735,8 @@ impl Worker {
                     valid: &valid,
                     visual_rows: &visual_rows,
                     device: device_input,
-                    first: readout.first_input.as_deref(),
+                    first: readout.first_input.as_ref(),
+                    first_matched,
                     next: &readout.next_inputs,
                 },
                 !layout.outputs.is_empty(),
@@ -2949,7 +2995,34 @@ impl Worker {
             }
             runtime.cache.record_use(key);
         }
+        if let Some(dir) = super::diag().expert_counts_dir.as_deref()
+            && layout.role == super::PacketRole::Target
+            && layout.rows.total >= 128
+        {
+            self.record_expert_counts(dir, layout.rows.total)?;
+        }
         Ok(output)
+    }
+    fn record_expert_counts(&self, dir: &std::path::Path, rows: usize) -> Result<()> {
+        use std::io::Write;
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut record = Vec::with_capacity(8 + 40 * 384);
+        record.extend_from_slice(&(rows as u64).to_le_bytes());
+        for layer in 0..40usize {
+            let name = format!("batch.prefill.m2048.L{layer}.counts");
+            let buf = get(&self.buffers, &name)?;
+            let bytes = self.session.download(&buf, 0, buf.bytes())?;
+            record.extend_from_slice(&bytes);
+        }
+        let path = dir.join(format!("rank-{}.bin", self.rank));
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        file.write_all(&record)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(())
     }
     fn sample_batch(
         &mut self,

@@ -3,6 +3,198 @@ use super::*;
 use std::collections::VecDeque;
 pub(super) mod pipeline;
 
+/// Validated load-time EP8 expert placement mapping (`perm[new_slot] = orig_expert_id`).
+///
+/// Permutes router rows (`gate.weight.{f32,bf16}`, `gate.bias`, `vision.gate.bias_vl`)
+/// and loads each rank's 48 local MoE expert slices (`w1/w3` and `w2` packed/scale/assist)
+/// directly from their original rank safetensors via zero-copy `pipeline::Upload` slices.
+pub(in crate::models::deepseek_v41) struct ExpertPlacement {
+    num_ranks: usize,
+    total_experts: usize,
+    experts_per_rank: usize,
+    perms: BTreeMap<usize, Vec<u16>>,
+    moe_tensors: BTreeMap<String, Vec<PreparedTensor>>,
+}
+
+pub(in crate::models::deepseek_v41) fn parse_moe_layer(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("w.L")?;
+    let (digits, tail) = rest.split_once('.')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let is_moe = (tail.starts_with("['w1', 'w3'].") || tail.starts_with("['w2']."))
+        && (tail.ends_with(".packed") || tail.ends_with(".scale") || tail.ends_with(".assist"));
+    is_moe.then(|| digits.parse().ok()).flatten()
+}
+
+pub(in crate::models::deepseek_v41) fn parse_gate_layer(name: &str) -> Option<usize> {
+    if let Some(rest) = name.strip_prefix("w.layers.") {
+        let (digits, tail) = rest.split_once('.')?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if tail.starts_with("ffn.gate.weight.") || tail.starts_with("ffn.gate.bias.") {
+            return digits.parse().ok();
+        }
+    } else if let Some(rest) = name.strip_prefix("vision.layers.") {
+        let (digits, tail) = rest.split_once('.')?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if tail == "ffn.gate.bias_vl" {
+            return digits.parse().ok();
+        }
+    }
+    None
+}
+
+fn validate_permutation(perm: &[u16], total_experts: usize) -> Result<()> {
+    if perm.len() != total_experts {
+        return Err(format!(
+            "Expert placement length {} differs from {total_experts}",
+            perm.len()
+        ));
+    }
+    let mut seen = vec![false; total_experts];
+    for &orig in perm {
+        let idx = orig as usize;
+        if idx >= total_experts || seen[idx] {
+            return Err(format!(
+                "Invalid or duplicate expert id {orig} in expert placement"
+            ));
+        }
+        seen[idx] = true;
+    }
+    Ok(())
+}
+
+fn permute_rows(src: &[u8], perm: &[u16], row_bytes: usize) -> Result<Vec<u8>> {
+    let expected = perm
+        .len()
+        .checked_mul(row_bytes)
+        .ok_or("Router permutation byte overflow")?;
+    if src.len() != expected {
+        return Err("Router tensor byte extent differs from permutation".into());
+    }
+    let mut dst = vec![0u8; src.len()];
+    for (new_slot, &orig_slot) in perm.iter().enumerate() {
+        let s = orig_slot as usize * row_bytes;
+        let d = new_slot * row_bytes;
+        dst[d..d + row_bytes].copy_from_slice(&src[s..s + row_bytes]);
+    }
+    Ok(dst)
+}
+
+fn read_exact_source(source: &crate::weights::TensorSource) -> Result<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+    let file =
+        std::fs::File::open(&source.path).map_err(|e| format!("{}: {e}", source.path.display()))?;
+    let mut buf = vec![0u8; source.bytes];
+    file.read_exact_at(&mut buf, source.offset as u64)
+        .map_err(|e| format!("{}: {e}", source.path.display()))?;
+    Ok(buf)
+}
+
+impl ExpertPlacement {
+    pub(in crate::models::deepseek_v41) fn resolve(
+        ranks: &[Rank],
+        plan_placement: Option<&BTreeMap<usize, Vec<u16>>>,
+        env_path: Option<&Path>,
+    ) -> Result<Option<Self>> {
+        let perms: BTreeMap<usize, Vec<u16>> = if let Some(path) = env_path {
+            let text =
+                std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let raw: BTreeMap<String, Vec<u16>> =
+                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            raw.into_iter()
+                .map(|(k, v)| {
+                    let layer = k
+                        .parse::<usize>()
+                        .map_err(|_| format!("Invalid layer key {k:?} in expert placement"))?;
+                    Ok((layer, v))
+                })
+                .collect::<Result<_>>()?
+        } else if let Some(map) = plan_placement {
+            map.clone()
+        } else {
+            return Ok(None);
+        };
+        if perms.is_empty() {
+            return Ok(None);
+        }
+        let num_ranks = ranks.len();
+        if num_ranks < 2 || ranks.iter().enumerate().any(|(i, r)| r.rank != i as u32) {
+            return Err("Expert placement requires contiguous ranks 0..N".into());
+        }
+        let total_experts = perms
+            .values()
+            .next()
+            .map(Vec::len)
+            .ok_or("Empty expert placement")?;
+        if total_experts == 0 || !total_experts.is_multiple_of(num_ranks) {
+            return Err(format!(
+                "Expert count {total_experts} is not divisible by {num_ranks} ranks"
+            ));
+        }
+        let experts_per_rank = total_experts / num_ranks;
+        for perm in perms.values() {
+            validate_permutation(perm, total_experts)?;
+        }
+        let mut moe_tensors: BTreeMap<String, Vec<PreparedTensor>> = BTreeMap::new();
+        for def in &ranks[0].buffers {
+            let Some(layer) = parse_moe_layer(&def.name) else {
+                continue;
+            };
+            if !perms.contains_key(&layer) {
+                continue;
+            }
+            let Some(t0) = def.prepared_tensor.as_ref() else {
+                return Err(format!(
+                    "Expert placement requires prepared_tensor for {}",
+                    def.name
+                ));
+            };
+            if t0.shape.first().copied() != Some(experts_per_rank)
+                || !def.bytes.is_multiple_of(experts_per_rank)
+            {
+                return Err(format!(
+                    "MoE tensor {} shape {:?} does not match {experts_per_rank} experts/rank",
+                    def.name, t0.shape
+                ));
+            }
+            let mut per_rank = Vec::with_capacity(num_ranks);
+            for rank in ranks {
+                let rdef = rank
+                    .buffers
+                    .iter()
+                    .find(|b| b.name == def.name)
+                    .ok_or_else(|| format!("Missing {} on rank {}", def.name, rank.rank))?;
+                let rt = rdef.prepared_tensor.as_ref().ok_or_else(|| {
+                    format!(
+                        "Missing prepared_tensor for {} on rank {}",
+                        def.name, rank.rank
+                    )
+                })?;
+                if rdef.bytes != def.bytes || rt.dtype != t0.dtype || rt.shape != t0.shape {
+                    return Err(format!(
+                        "Mismatched MoE tensor {} metadata on rank {}",
+                        def.name, rank.rank
+                    ));
+                }
+                per_rank.push(rt.clone());
+            }
+            moe_tensors.insert(def.name.clone(), per_rank);
+        }
+        Ok(Some(Self {
+            num_ranks,
+            total_experts,
+            experts_per_rank,
+            perms,
+            moe_tensors,
+        }))
+    }
+}
+
 /// In-flight pinned storage stays within the session budget as DMA overlaps host copies.
 const UPLOAD_CHUNK: usize = 8 << 20;
 const UPLOAD_DEPTH: usize = 6;
@@ -238,14 +430,71 @@ impl Worker {
                         buffer: buffer.clone(),
                     });
                 } else if let Some(tensor) = definition.prepared_tensor {
-                    let source = checkpoint.source(&tensor.name, &tensor.dtype, &tensor.shape)?;
-                    if source.bytes != definition.bytes {
-                        return Err("Prepared tensor byte extent differs".into());
+                    if let Some(placement) = model.resolved_placement.as_deref()
+                        && let Some(layer) = parse_moe_layer(&definition.name)
+                        && let Some(perm) = placement.perms.get(&layer)
+                    {
+                        let rank_tensors =
+                            placement.moe_tensors.get(&definition.name).ok_or_else(|| {
+                                format!("Missing placement sources for {}", definition.name)
+                            })?;
+                        let mut src_sources = Vec::with_capacity(placement.num_ranks);
+                        for pt in rank_tensors {
+                            let s = checkpoint.source(&pt.name, &pt.dtype, &pt.shape)?;
+                            if s.bytes != definition.bytes {
+                                return Err("Prepared MoE tensor byte extent differs".into());
+                            }
+                            src_sources.push(s);
+                        }
+                        let expert_bytes = definition.bytes / placement.experts_per_rank;
+                        let dst_base = rank.rank as usize * placement.experts_per_rank;
+                        for local_slot in 0..placement.experts_per_rank {
+                            let orig_id = perm[dst_base + local_slot] as usize;
+                            let src_rank = orig_id / placement.experts_per_rank;
+                            let src_local = orig_id % placement.experts_per_rank;
+                            let src = &src_sources[src_rank];
+                            prepared.push(pipeline::Upload {
+                                source: crate::weights::TensorSource {
+                                    path: src.path.clone(),
+                                    offset: src.offset + src_local * expert_bytes,
+                                    bytes: expert_bytes,
+                                },
+                                buffer: buffer.slice(local_slot * expert_bytes, expert_bytes)?,
+                            });
+                        }
+                    } else if let Some(placement) = model.resolved_placement.as_deref()
+                        && let Some(layer) = parse_gate_layer(&definition.name)
+                        && let Some(perm) = placement.perms.get(&layer)
+                    {
+                        let source =
+                            checkpoint.source(&tensor.name, &tensor.dtype, &tensor.shape)?;
+                        if source.bytes != definition.bytes
+                            || tensor.shape.first().copied() != Some(placement.total_experts)
+                            || !definition.bytes.is_multiple_of(placement.total_experts)
+                        {
+                            return Err(
+                                "Router tensor shape/size differs from expert placement".into()
+                            );
+                        }
+                        let t = Instant::now();
+                        let raw = read_exact_source(&source)?;
+                        let row_bytes = definition.bytes / placement.total_experts;
+                        let permuted = permute_rows(&raw, perm, row_bytes)?;
+                        upload(&session, &buffer, &permuted)?;
+                        phases
+                            .matrix
+                            .add(definition.bytes, t.elapsed().as_secs_f64());
+                    } else {
+                        let source =
+                            checkpoint.source(&tensor.name, &tensor.dtype, &tensor.shape)?;
+                        if source.bytes != definition.bytes {
+                            return Err("Prepared tensor byte extent differs".into());
+                        }
+                        prepared.push(pipeline::Upload {
+                            source,
+                            buffer: buffer.clone(),
+                        });
                     }
-                    prepared.push(pipeline::Upload {
-                        source,
-                        buffer: buffer.clone(),
-                    });
                 } else if let Some(weight) = definition.weight {
                     let t = Instant::now();
                     let data = weights::load(&mut checkpoint, &weight)?;
@@ -272,6 +521,16 @@ impl Worker {
         let t = Instant::now();
         let loaded = pipeline::run(&session, prepared)?;
         phases.prepared.add(loaded.bytes, t.elapsed().as_secs_f64());
+        if rank.rank == 0
+            && let Some(placement) = model.resolved_placement.as_deref()
+        {
+            eprintln!(
+                "A2 EP8 expert_placement active on {} layers ({} experts, {} ranks)",
+                placement.perms.len(),
+                placement.total_experts,
+                placement.num_ranks
+            );
+        }
         eprintln!(
             "A2 rank {} weights ready after {:.3}s; arenas={}; padding_bytes={padding}; read_chunks={}; read_wait={:.3}s; upload={:.3}s",
             rank.rank,
@@ -474,4 +733,93 @@ pub(super) fn tables(
             .sum::<usize>()
     );
     Ok(Arc::new(tables))
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn parses_moe_and_gate_tensor_names() {
+        assert_eq!(parse_moe_layer("w.L0.['w1', 'w3'].packed"), Some(0));
+        assert_eq!(parse_moe_layer("w.L15.['w1', 'w3'].scale"), Some(15));
+        assert_eq!(parse_moe_layer("w.L39.['w2'].assist"), Some(39));
+        assert_eq!(parse_moe_layer("w.L0.['w2'].other"), None);
+        assert_eq!(
+            parse_moe_layer("w.layers.0.ffn.gate.weight.0-384.0-5120.f32"),
+            None
+        );
+
+        assert_eq!(
+            parse_gate_layer("w.layers.0.ffn.gate.weight.0-384.0-5120.f32"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_gate_layer("w.layers.39.ffn.gate.weight.0-384.0-5120.bf16"),
+            Some(39)
+        );
+        assert_eq!(
+            parse_gate_layer("w.layers.12.ffn.gate.bias.0-384.0-1.f32"),
+            Some(12)
+        );
+        assert_eq!(
+            parse_gate_layer("vision.layers.7.ffn.gate.bias_vl"),
+            Some(7)
+        );
+        assert_eq!(
+            parse_gate_layer("dspark.draft.w.mtp.0.ffn.gate.bias.0-128.0-1.f32"),
+            None
+        );
+        assert_eq!(
+            parse_gate_layer("w.layers.0.ffn.shared_experts.w2.weight"),
+            None
+        );
+    }
+
+    #[test]
+    fn validates_and_permutes_rows() {
+        assert!(validate_permutation(&[2, 0, 3, 1], 4).is_ok());
+        assert!(validate_permutation(&[0, 1, 1, 2], 4).is_err());
+        assert!(validate_permutation(&[0, 1, 2, 4], 4).is_err());
+        assert!(validate_permutation(&[0, 1, 2], 4).is_err());
+
+        let src: Vec<u8> = vec![10, 11, 20, 21, 30, 31, 40, 41];
+        let out = permute_rows(&src, &[2, 0, 3, 1], 2).unwrap();
+        assert_eq!(out, vec![30, 31, 10, 11, 40, 41, 20, 21]);
+    }
+
+    #[test]
+    fn resolves_placement_across_ranks() {
+        let make_rank = |r: u32| Rank {
+            rank: r,
+            buffers: vec![Definition {
+                name: "w.L2.['w2'].assist".into(),
+                bytes: 16,
+                view: None,
+                weight: None,
+                data: None,
+                prepared_weight: None,
+                prepared_tensor: Some(PreparedTensor {
+                    name: format!("native.r{r}.w2.assist"),
+                    dtype: "F32".into(),
+                    shape: vec![2, 2],
+                }),
+            }],
+            packets: vec![],
+        };
+        let ranks = vec![make_rank(0), make_rank(1)];
+        let mut plan_map = BTreeMap::new();
+        plan_map.insert(2usize, vec![3, 1, 0, 2]);
+        let resolved = ExpertPlacement::resolve(&ranks, Some(&plan_map), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.num_ranks, 2);
+        assert_eq!(resolved.total_experts, 4);
+        assert_eq!(resolved.experts_per_rank, 2);
+        assert_eq!(resolved.moe_tensors["w.L2.['w2'].assist"].len(), 2);
+        assert_eq!(
+            resolved.moe_tensors["w.L2.['w2'].assist"][1].name,
+            "native.r1.w2.assist"
+        );
+    }
 }

@@ -118,6 +118,12 @@ pub fn run(
         .iter()
         .map(|p| p.prefill_plan())
         .collect();
+    model.resolved_placement = super::load::ExpertPlacement::resolve(
+        &model.ranks,
+        model.expert_placement.as_ref(),
+        super::diag().expert_placement_path.as_deref(),
+    )?
+    .map(std::sync::Arc::new);
     let ranks = std::mem::take(&mut model.ranks);
     if ranks.iter().enumerate().any(|(i, r)| r.rank != i as u32) {
         return Err("A2 ranks must be ordered 0..7".into());

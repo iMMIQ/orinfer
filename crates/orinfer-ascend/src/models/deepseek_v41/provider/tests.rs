@@ -660,7 +660,9 @@ fn windows_are_strictly_ascending_and_mixed_budget_prefers_4096_over_3584() {
     }
     assert_eq!(
         packet::windows(6144).collect::<Vec<_>>(),
-        vec![128, 256, 512, 1024, 2048, 2560, 3072, 3584, 4096, 6144]
+        vec![
+            128, 256, 512, 1024, 2048, 2560, 3072, 3584, 4096, 4608, 5120, 5632, 6144
+        ]
     );
 
     let mut prefill = request(output(), Default::default());

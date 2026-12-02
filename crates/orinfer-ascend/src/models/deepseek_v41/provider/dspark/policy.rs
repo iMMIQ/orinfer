@@ -7,7 +7,7 @@ mod cost;
 #[path = "profile_test.rs"]
 mod profile_test;
 pub(in crate::models::deepseek_v41::provider) use cost::{Identity, Work};
-use cost::{Model, Point, Stage};
+use cost::{Model, Point, Prediction, Stage};
 
 #[derive(Default)]
 pub(in crate::models::deepseek_v41::provider) struct Feedback {
@@ -958,8 +958,18 @@ impl Policy {
             .unwrap_or(normal.seconds);
         let mut estimates = vec![];
         let mut plans = vec![];
+        let mut predict_cache =
+            BTreeMap::<(Stage, usize, bool, (usize, usize, usize)), Option<Prediction>>::new();
+        let mut evidence_cache =
+            BTreeMap::<(Stage, usize, bool, (usize, usize, usize)), (usize, usize)>::new();
+        let work_key = |w: Work| (w.rows, w.prefill_rows, w.context);
+        let max_request = maxima.iter().copied().max().unwrap_or(0);
+        let max_block = blocks.iter().copied().find(|&b| b >= max_request);
         for &block in blocks {
-            let width = maxima.iter().copied().max().unwrap_or(0).min(block);
+            if max_block.is_some_and(|need| block > need) {
+                break;
+            }
+            let width = max_request.min(block);
             let local = maxima
                 .iter()
                 .map(|&m| {
@@ -1045,25 +1055,51 @@ impl Policy {
                 let uses = reuse_steps(&budget, &selected, maxima, feedback, block);
                 let seen = prior.and_then(|p| p.seen.get(&rows)).copied().unwrap_or(0);
                 let warmup = 2usize.saturating_sub(seen);
-                let target = self.costs.predict(Stage::Target, 0, full, target_work);
-                let draft = self.costs.predict(Stage::Draft, block, false, draft_work);
-                let restore = self.costs.predict(Stage::Restore, block, full, draft_work);
-                let target_s = self
-                    .costs
-                    .price(Stage::Target, 0, full, target_work, uses, warmup)
-                    .unwrap_or(normal.seconds);
-                let draft_s = self
-                    .costs
-                    .price(Stage::Draft, block, false, draft_work, uses, warmup)
-                    .unwrap_or(normal.seconds);
+                let target = *predict_cache
+                    .entry((Stage::Target, 0, full, work_key(target_work)))
+                    .or_insert_with(|| self.costs.predict(Stage::Target, 0, full, target_work));
+                let draft = *predict_cache
+                    .entry((Stage::Draft, block, false, work_key(draft_work)))
+                    .or_insert_with(|| self.costs.predict(Stage::Draft, block, false, draft_work));
+                let restore = *predict_cache
+                    .entry((Stage::Restore, block, full, work_key(draft_work)))
+                    .or_insert_with(|| self.costs.predict(Stage::Restore, block, full, draft_work));
+                let target_s = match target {
+                    Some(p) if p.replay => p.seconds,
+                    Some(_) => self
+                        .costs
+                        .price(Stage::Target, 0, full, target_work, uses, warmup)
+                        .unwrap_or(normal.seconds),
+                    None => normal.seconds,
+                };
+                let draft_s = match draft {
+                    Some(p) if p.replay => p.seconds,
+                    Some(_) => self
+                        .costs
+                        .price(Stage::Draft, block, false, draft_work, uses, warmup)
+                        .unwrap_or(normal.seconds),
+                    None => normal.seconds,
+                };
                 let restore_s = restore.map_or(normal.seconds * 0.1, |p| p.seconds);
                 let opportunity = budget.opportunity(target_work);
                 let mean = target_s + draft_s + restore_s + opportunity;
                 let observed = curve.rounds.get(&(block, rows, owners, budget.uniform));
                 let evidence = [
-                    self.costs.evidence(Stage::Target, 0, full, target_work),
-                    self.costs.evidence(Stage::Draft, block, false, draft_work),
-                    self.costs.evidence(Stage::Restore, block, full, draft_work),
+                    *evidence_cache
+                        .entry((Stage::Target, 0, full, work_key(target_work)))
+                        .or_insert_with(|| {
+                            self.costs.evidence(Stage::Target, 0, full, target_work)
+                        }),
+                    *evidence_cache
+                        .entry((Stage::Draft, block, false, work_key(draft_work)))
+                        .or_insert_with(|| {
+                            self.costs.evidence(Stage::Draft, block, false, draft_work)
+                        }),
+                    *evidence_cache
+                        .entry((Stage::Restore, block, full, work_key(draft_work)))
+                        .or_insert_with(|| {
+                            self.costs.evidence(Stage::Restore, block, full, draft_work)
+                        }),
                 ];
                 // Round history spans contexts. Only nearby stage samples
                 // establish calibration for this packet's actual workload.

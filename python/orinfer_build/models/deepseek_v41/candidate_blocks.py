@@ -252,7 +252,12 @@ def build(plan, output, model_dir, workers=4, index_chunk=1024):
                 original_columns = [contract["columns"][i] for i in ids]
                 cube_name = original_columns[7]["buffer"] if is_source else prefix + ".cube"
                 score_name = original_columns[8]["buffer"] if is_source else prefix + ".tile_scores"
-                cube = define(cube_name, 64 * tile_rows * 32 * 128 * 4)
+                cube_slots = (
+                    640
+                    if (not is_source and count > 32 and tile_rows == 1 and leaf_size == 1024)
+                    else 64
+                )
+                cube = define(cube_name, cube_slots * tile_rows * 32 * 128 * 4)
                 scores = define(score_name, 64 * tile_rows * leaf_size * 4)
                 for name in (cube, scores):
                     if name not in contract["private"]:
@@ -270,6 +275,8 @@ def build(plan, output, model_dir, workers=4, index_chunk=1024):
                     chunk_size=leaf_size,
                     emit_block_scores=is_source,
                 )
+                if cube_slots != 64:
+                    params["workspace_slots"] = cube_slots
                 manifest, shapes = register(
                     indexer_fused.causal_topk,
                     params,

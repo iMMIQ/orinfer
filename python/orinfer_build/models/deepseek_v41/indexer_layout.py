@@ -18,18 +18,19 @@ PREPARE = "private_rows.indexer_fused_prepare_queries"
 
 
 def group_queries(model, descriptions, query_group=4):
-    """Bind one shared grouping template to each full-history owner packet."""
+    """Bind one shared grouping template to each ungrouped full-history owner packet."""
     if query_group not in (2, 4):
         raise ValueError("Require two or four queries per indexer group")
     selected = {
         path: desc
         for path, desc in descriptions.items()
-        if desc["op"] == INDEXER and not desc["parameters"].get("candidate_blocks", 0)
+        if desc["op"] == INDEXER
+        and not desc["parameters"].get("candidate_blocks", 0)
+        and desc["parameters"].get("query_group", 1) == 1
     }
     capacities = {d["parameters"]["_owner_token_capacity"] for d in selected.values()}
     if len(capacities) != 1 or any(
-        d["parameters"].get("query_group", 1) != 1 or d["parameters"]["tile_rows"] % query_group
-        for d in selected.values()
+        d["parameters"]["tile_rows"] % query_group for d in selected.values()
     ):
         raise ValueError("Require one converged full-history query capacity and compatible tiles")
     capacity = next(iter(capacities))
@@ -37,13 +38,22 @@ def group_queries(model, descriptions, query_group=4):
     owners = contract["owners"]
     names = ["batch.prefill.indexer.packed." + name for name in ("query", "scale", "weights")]
     sizes = [capacity * 32 * 128, capacity * 32 * 2, capacity * 32 * 2]
-    if any(name in contract["private"] for name in names):
-        raise ValueError("Indexer query grouping is already present")
-    packed_columns = []
-    for name in names:
-        contract["private"].append(name)
-        packed_columns.append(len(contract["columns"]))
-        contract["columns"].append(dict(buffer=name, row_bytes=None, row_alignment=1, decode=None))
+    present = [name in contract["private"] for name in names]
+    if all(present):
+        col_index = {col["buffer"]: idx for idx, col in enumerate(contract["columns"])}
+        packed_columns = [col_index[name] for name in names]
+        additional_owner_bytes = 0
+    elif any(present):
+        raise ValueError("Partial indexer query grouping buffers present")
+    else:
+        packed_columns = []
+        for name in names:
+            contract["private"].append(name)
+            packed_columns.append(len(contract["columns"]))
+            contract["columns"].append(
+                dict(buffer=name, row_bytes=None, row_alignment=1, decode=None)
+            )
+        additional_owner_bytes = sum(sizes)
     prototype = "cache/grouped-prepare-prototype/kernel.json"
     prepare = deepcopy(next(iter(selected.values())))
     prepare["op"] = PREPARE
@@ -117,7 +127,7 @@ def group_queries(model, descriptions, query_group=4):
     for desc in selected.values():
         desc["parameters"]["query_group"] = query_group
     return {**selected, prototype: prepare}, dict(
-        changed=changed, additional_owner_bytes=sum(sizes), query_group=query_group
+        changed=changed, additional_owner_bytes=additional_owner_bytes, query_group=query_group
     )
 
 

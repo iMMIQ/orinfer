@@ -272,9 +272,9 @@ impl Runtime {
             }
         }
         self.prepare_host_inputs(layout, packet_requests, requests, &mut readout);
-        // Overlap Layer 1 Engram random host-RAM gather on verification batches
-        // (both pure decode and mixed) with verification IPC, journal copy, and layer 0.
-        if let Some(first) = readout.first_input.as_deref() {
+        // Queue asynchronous Engram hashing and host-RAM gather on verification
+        // batches (pure decode and mixed) so work overlaps IPC, journal copy, and layer 0.
+        if let Some(first) = readout.first_input.as_ref() {
             let mut pairs: Vec<(&[u32], &[u32])> = Vec::with_capacity(inputs.len());
             for (lane, tok) in inputs.iter().enumerate() {
                 if let Some(&(req_idx, _)) = packet_requests.get(lane) {

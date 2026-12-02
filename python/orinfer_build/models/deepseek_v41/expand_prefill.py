@@ -1057,6 +1057,20 @@ def build(
     for rank in model["ranks"]:
         defs = {b["name"]: b for b in rank["buffers"]}
         old_sizes = {b["name"]: b["bytes"] for b in rank["buffers"]}
+        # Drop prior fixed workspace-pool views when resizing rows so stale offsets from
+        # an earlier _pack_disjoint_workspaces pass cannot collide at the new row count.
+        if rows != old_rows:
+            workspace_pools = {
+                "batch.prefill.w4.workspace",
+                "expert.split.m2048.down.partial",
+                "expert.split.m2048.k5120.n2304.e48.partial",
+                "batch.prefill.m2048.expert.output",
+                "batch.prefill.m2048.expert.up.output",
+            }
+            for b in rank["buffers"]:
+                v = b.get("view")
+                if v and v.get("parent") in workspace_pools and not v.get("offset_expression"):
+                    b.pop("view", None)
         for b in rank["buffers"]:
             name = b["name"]
             if name in ("ones2048", "dspark.warm.ones2048"):
@@ -1184,6 +1198,7 @@ def build(
             # NOTE: Do NOT alias dspark.warm.batch.prefill.m2048.features here!
             # In Packet[1..2], vector.mean_sections writes its 3 slices across L36/L37/L38
             # while L37/L38 MoE w4_a4 overwrites expert.split.m2048.down.partial.
+            fn_fp32_end = 0
             if (
                 "batch.prefill.m2048.final.norm.fp32" in defs
                 and defs["batch.prefill.m2048.final.norm.fp32"]["bytes"] <= dp_bytes
@@ -1193,18 +1208,32 @@ def build(
                     "expert.split.m2048.down.partial",
                     0,
                 )
-        if "expert.split.m2048.k5120.n2304.e48.partial" in defs:
-            up_bytes = defs["expert.split.m2048.k5120.n2304.e48.partial"]["bytes"]
+                fn_fp32_end = (defs["batch.prefill.m2048.final.norm.fp32"]["bytes"] + 255) & ~255
             if (
-                "dspark.warm.batch.prefill.m2048.cube.False.5120.2048" in defs
-                and defs["dspark.warm.batch.prefill.m2048.cube.False.5120.2048"]["bytes"]
-                <= up_bytes
+                "batch.prefill.m2048.final.norm" in defs
+                and fn_fp32_end + defs["batch.prefill.m2048.final.norm"]["bytes"] <= dp_bytes
             ):
                 alias(
-                    "dspark.warm.batch.prefill.m2048.cube.False.5120.2048",
-                    "expert.split.m2048.k5120.n2304.e48.partial",
-                    0,
+                    "batch.prefill.m2048.final.norm",
+                    "expert.split.m2048.down.partial",
+                    fn_fp32_end,
                 )
+        if "batch.prefill.w4.workspace" in defs:
+            ws_bytes = defs["batch.prefill.w4.workspace"]["bytes"]
+            warm_cube = "dspark.warm.batch.prefill.m2048.cube.False.5120.2048"
+            logits_part = "batch.prefill.m2048.fp32.partial.logits"
+            warm_off = (
+                (defs[logits_part]["bytes"] + 255) & ~255
+                if logits_part in defs
+                and defs[logits_part].get("view", {}).get("parent") == "batch.prefill.w4.workspace"
+                else 0
+            )
+            if warm_cube in defs and warm_off + defs[warm_cube]["bytes"] <= ws_bytes:
+                alias(warm_cube, "batch.prefill.w4.workspace", warm_off)
+            elif "expert.split.m2048.k5120.n2304.e48.partial" in defs:
+                up_bytes = defs["expert.split.m2048.k5120.n2304.e48.partial"]["bytes"]
+                if warm_cube in defs and defs[warm_cube]["bytes"] <= up_bytes:
+                    alias(warm_cube, "expert.split.m2048.k5120.n2304.e48.partial", 0)
         # SWA attention workspaces alias Long+SWA attention workspaces (disjoint layers, L0..19 only).
         alias(
             "batch.prefill.m2048.attention.gathered.128",
@@ -1234,13 +1263,49 @@ def build(
             "batch.prefill.m2048.attention.gathered.640",
             0,
         )
-        # Engram compute-stream intermediates (L1/L14 pre-attention) alias distinct MoE parents (post-attention).
+        # Engram compute-stream intermediates (L1/L14 pre-attention) pack inside w4.workspace
+        # (disjoint from Attention and MoE) so up.partial / expert.up.output / expert.output
+        # become leaf buffers eligible for liveness workspace packing (~1.3-1.8 GiB saved).
         alias("batch.prefill.m2048.engram.original", "expert.split.m2048.down.partial", 0)
-        alias(
-            "batch.prefill.m2048.engram.gathered", "expert.split.m2048.k5120.n2304.e48.partial", 0
+        eg_names = (
+            "batch.prefill.m2048.engram.gathered",
+            "batch.prefill.m2048.engram.projected",
+            "batch.prefill.m2048.engram.key",
         )
-        alias("batch.prefill.m2048.engram.projected", "batch.prefill.m2048.expert.up.output", 0)
-        alias("batch.prefill.m2048.engram.key", "batch.prefill.m2048.expert.output", 0)
+        if "batch.prefill.w4.workspace" in defs and all(n in defs for n in eg_names):
+            ws_bytes = defs["batch.prefill.w4.workspace"]["bytes"]
+            eg_off0 = 0
+            eg_off1 = (defs[eg_names[0]]["bytes"] + 255) & ~255
+            eg_off2 = (eg_off1 + defs[eg_names[1]]["bytes"] + 255) & ~255
+            if eg_off2 + defs[eg_names[2]]["bytes"] <= ws_bytes:
+                alias(eg_names[0], "batch.prefill.w4.workspace", eg_off0)
+                alias(eg_names[1], "batch.prefill.w4.workspace", eg_off1)
+                alias(eg_names[2], "batch.prefill.w4.workspace", eg_off2)
+                # up.partial / expert.up.output / expert.output are strictly sequential & disjoint
+                # from down.partial (w1w3 -> finish_split dies before w2 -> down.partial; W8 L15/L39
+                # never uses down.partial). Aliasing at offset 0 preserves 2 MiB base alignment and
+                # reclaims ~1.30 GiB @6144 / ~1.73 GiB @8192 while keeping liveness anchored to down.partial.
+                if "expert.split.m2048.down.partial" in defs:
+                    dp_bytes = defs["expert.split.m2048.down.partial"]["bytes"]
+                    for moe_buf in (
+                        "expert.split.m2048.k5120.n2304.e48.partial",
+                        "batch.prefill.m2048.expert.up.output",
+                        "batch.prefill.m2048.expert.output",
+                    ):
+                        if moe_buf in defs and defs[moe_buf]["bytes"] <= dp_bytes:
+                            alias(moe_buf, "expert.split.m2048.down.partial", 0)
+            else:
+                alias(eg_names[0], "expert.split.m2048.k5120.n2304.e48.partial", 0)
+                alias(eg_names[1], "batch.prefill.m2048.expert.up.output", 0)
+                alias(eg_names[2], "batch.prefill.m2048.expert.output", 0)
+        else:
+            alias(
+                "batch.prefill.m2048.engram.gathered",
+                "expert.split.m2048.k5120.n2304.e48.partial",
+                0,
+            )
+            alias("batch.prefill.m2048.engram.projected", "batch.prefill.m2048.expert.up.output", 0)
+            alias("batch.prefill.m2048.engram.key", "batch.prefill.m2048.expert.output", 0)
 
         # Topologically order rank["buffers"] so every view parent precedes its children.
         ordered, placed = [], set()

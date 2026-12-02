@@ -43,12 +43,14 @@ pub(super) enum Command {
         tokens: usize,
         shared_tokens: usize,
         reserve: usize,
+        rollback: Option<Vec<(usize, usize)>>,
         evictions: Vec<u64>,
         releases: Vec<usize>,
     },
     Reset(Vec<usize>),
     Release(Option<usize>),
     ReleaseMany(Vec<usize>),
+    PrewarmVmmSets(usize),
     #[cfg(test)]
     Cached(Layout),
     #[cfg(test)]
@@ -134,9 +136,19 @@ pub(super) enum Reply {
     Cached(CacheState),
     SplitCached(SplitStates, bool),
     SplitCachedAndVerification(SplitStates, bool, bool),
-    Outputs(Vec<Output>, bool),
+    Outputs(Vec<Output>, bool, Option<(usize, usize, usize)>),
     Shared(Vec<super::shared::State>),
     Allocations(BTreeMap<u64, usize>),
+    SavedAllocations {
+        allocations: BTreeMap<u64, usize>,
+        device_free: usize,
+        session_free: usize,
+    },
+    BudgetFree {
+        device_free: usize,
+        session_free: usize,
+        idle_owners: usize,
+    },
     SaveSkipped(String),
     SnapshotPlan {
         allocations: BTreeMap<u64, usize>,
@@ -155,6 +167,7 @@ pub(super) enum Reply {
         fits: bool,
         device_free: usize,
         session_free: usize,
+        idle_owners: usize,
     },
 }
 #[derive(serde::Serialize)]
@@ -359,6 +372,11 @@ pub(super) struct Team {
     pub(super) host_prepare: Arc<std::sync::atomic::AtomicBool>,
     rank_free_range: std::cell::Cell<(usize, usize)>,
     cached_budget: std::cell::Cell<Option<(usize, usize, bool)>>,
+    min_idle_owners: std::cell::Cell<usize>,
+    owner_budget_spec: Option<(
+        super::memory::Allocation,
+        Vec<crate::backend::growth::TokenLayout>,
+    )>,
     cached_owner_req:
         std::cell::RefCell<BTreeMap<(usize, usize, usize), super::memory::Requirement>>,
     resident_graphs: std::cell::RefCell<BTreeSet<ResidentKey>>,
@@ -497,6 +515,45 @@ impl Team {
             .filter(|p| p.role == super::PacketRole::Target)
             .map(|p| (p.batch_decode, p.min_rows, p.max_rows.unwrap_or(p.rows)))
             .collect();
+        model.resolved_placement = super::load::ExpertPlacement::resolve(
+            &model.ranks,
+            model.expert_placement.as_ref(),
+            super::diag().expert_placement_path.as_deref(),
+        )?
+        .map(Arc::new);
+        let owner_budget_spec =
+            if let (Some(contract), Some(rank0)) = (model.batch.as_ref(), model.ranks.first()) {
+                let growth = super::memory::growth_layouts(contract, &rank0.buffers)?;
+                let mut max_alloc = super::memory::Allocation {
+                    bytes: 0,
+                    resident: 0,
+                };
+                for rank in &model.ranks {
+                    let r_growth = super::memory::growth_layouts(contract, &rank.buffers)?;
+                    let r_views: BTreeSet<&str> = rank
+                        .buffers
+                        .iter()
+                        .filter(|b| b.view.is_some())
+                        .map(|b| b.name.as_str())
+                        .collect();
+                    let r_bytes: BTreeMap<&str, usize> = rank
+                        .buffers
+                        .iter()
+                        .map(|b| (b.name.as_str(), b.bytes))
+                        .collect();
+                    let entries = contract
+                        .private
+                        .iter()
+                        .filter(|n| !r_views.contains(n.as_str()) && !r_growth.contains_key(*n))
+                        .filter_map(|n| r_bytes.get(n.as_str()).map(|&b| (n.as_str(), b, 256)));
+                    let (_, alloc) = super::memory::owner_layout(entries)?;
+                    max_alloc.bytes = max_alloc.bytes.max(alloc.bytes);
+                    max_alloc.resident = max_alloc.resident.max(alloc.resident);
+                }
+                Some((max_alloc, growth.into_values().collect()))
+            } else {
+                None
+            };
         let ranks = std::mem::take(&mut model.ranks);
         let snapshots = super::diag().batch_trace.is_some();
         let cpus = affinity::from_env(ranks.len())?;
@@ -527,6 +584,8 @@ impl Team {
             host_prepare: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             rank_free_range: std::cell::Cell::new((0, 0)),
             cached_budget: std::cell::Cell::new(None),
+            min_idle_owners: std::cell::Cell::new(0),
+            owner_budget_spec,
             cached_owner_req: std::cell::RefCell::new(BTreeMap::new()),
             resident_graphs: std::cell::RefCell::new(BTreeSet::new()),
             verified_journal_rows: std::cell::RefCell::new(BTreeMap::new()),
@@ -585,12 +644,13 @@ impl Team {
                         let session = Session::new(
                             index,
                             Limits {
-                                device_bytes: 58 << 30,
+                                device_bytes: 60 << 30,
                                 pinned_bytes: 128 << 20,
                                 timeout_ms: heavy_timeout.as_millis() as i32,
                             },
                         )?;
                         session.set_graphs_enabled(graphs_enabled);
+                        session.enable_device_pools();
                         Worker::load(
                             session, &root, rank, &model, &model_dir, &package, layout, snapshots,
                             &shared,
@@ -624,6 +684,74 @@ impl Team {
                             }
                         };
                     #[allow(clippy::too_many_arguments)]
+                    let apply_reclaims =
+                        |worker: &mut Worker,
+                         evictions: Vec<u64>,
+                         releases: &[usize],
+                         snapshots: &mut BTreeMap<u64, super::state::Snapshot>,
+                         host_snapshots: &mut BTreeMap<u64, super::state::HostSnapshot>,
+                         lineage: &mut BTreeMap<usize, u64>,
+                         journal: &mut BTreeMap<usize, super::state::Journal>,
+                         journal_pool: &mut BTreeMap<usize, super::state::Journal>,
+                         idle_journals: &mut Vec<super::Buffer>|
+                         -> Result<()> {
+                            if !evictions.is_empty() {
+                                let removed: BTreeSet<u64> = evictions.into_iter().collect();
+                                for id in &removed {
+                                    snapshots.remove(id);
+                                    host_snapshots.remove(id);
+                                }
+                                lineage.retain(|_, id| !removed.contains(id));
+                                worker.prune_orphaned_idle_pages(&removed)?;
+                            }
+                            for &owner in releases {
+                                if let Some(j) = journal_pool.remove(&owner) {
+                                    recycle_journal(j, idle_journals);
+                                }
+                                if let Some(j) = journal.remove(&owner) {
+                                    recycle_journal(j, idle_journals);
+                                }
+                                let snap = lineage
+                                    .remove(&owner)
+                                    .filter(|id| snapshots.contains_key(id));
+                                worker.release_owner(owner, snap)?;
+                            }
+                            Ok(())
+                        };
+                    let apply_rollback = |worker: &mut Worker,
+                                          rollback: Option<Vec<(usize, usize)>>,
+                                          released: &[usize],
+                                          journal: &mut BTreeMap<usize, super::state::Journal>,
+                                          journal_pool: &mut BTreeMap<
+                        usize,
+                        super::state::Journal,
+                    >|
+                     -> Result<()> {
+                        if let Some(rb) = rollback {
+                            let mut copies = vec![];
+                            let r = rb
+                                .into_iter()
+                                .filter(|(id, _)| !released.contains(id))
+                                .try_for_each(|(id, keep)| {
+                                    worker.restore_mutable(
+                                        id,
+                                        journal.get(&id).ok_or("Missing DSpark state journal")?,
+                                        keep,
+                                        &mut copies,
+                                    )
+                                })
+                                .and_then(|_| {
+                                    if !copies.is_empty() {
+                                        worker.copy_many(&copies)?;
+                                    }
+                                    Ok(())
+                                });
+                            journal_pool.append(journal);
+                            r?;
+                        }
+                        Ok(())
+                    };
+                    #[allow(clippy::too_many_arguments)]
                     let apply_piggybacked =
                         |worker: &mut Worker,
                          rollback: Option<Vec<(usize, usize)>>,
@@ -636,48 +764,20 @@ impl Team {
                          journal_pool: &mut BTreeMap<usize, super::state::Journal>,
                          idle_journals: &mut Vec<super::Buffer>|
                          -> Result<()> {
-                            if let Some(rb) = rollback {
-                                let mut copies = vec![];
-                                let r = rb
-                                    .into_iter()
-                                    .try_for_each(|(id, keep)| {
-                                        worker.restore_mutable(
-                                            id,
-                                            journal
-                                                .get(&id)
-                                                .ok_or("Missing DSpark state journal")?,
-                                            keep,
-                                            &mut copies,
-                                        )
-                                    })
-                                    .and_then(|_| {
-                                        if !copies.is_empty() {
-                                            worker.copy_many(&copies)?;
-                                        }
-                                        Ok(())
-                                    });
-                                journal_pool.append(journal);
-                                r?;
-                            }
-                            if !evictions.is_empty() {
-                                let removed: BTreeSet<u64> = evictions.into_iter().collect();
-                                for id in &removed {
-                                    snapshots.remove(id);
-                                    host_snapshots.remove(id);
-                                }
-                                lineage.retain(|_, id| !removed.contains(id));
-                            }
-                            for owner in releases {
-                                if let Some(j) = journal_pool.remove(&owner) {
-                                    recycle_journal(j, idle_journals);
-                                }
-                                if let Some(j) = journal.remove(&owner) {
-                                    recycle_journal(j, idle_journals);
-                                }
-                                lineage.remove(&owner);
-                                worker.release_owner(owner)?;
-                            }
-                            Ok(())
+                            // Run VMM reclaims/releases BEFORE rollback so compute stream
+                            // stays clean (avoiding synchronize stalls behind SpanCopier).
+                            apply_reclaims(
+                                worker,
+                                evictions,
+                                &releases,
+                                snapshots,
+                                host_snapshots,
+                                lineage,
+                                journal,
+                                journal_pool,
+                                idle_journals,
+                            )?;
+                            apply_rollback(worker, rollback, &releases, journal, journal_pool)
                         };
                     while let Ok(command) = commands.recv() {
                         let result = match command {
@@ -749,16 +849,13 @@ impl Team {
                                 journal_pool.append(&mut journal);
                                 result
                             }
-                            Command::Budget(requirement) => {
-                                worker.check_budget(requirement).and_then(|fits| {
-                                    let (device_free, session_free) = worker.available_memory()?;
-                                    Ok(Reply::BudgetStatus {
-                                        fits,
-                                        device_free,
-                                        session_free,
-                                    })
-                                })
-                            }
+                            Command::Budget(requirement) => worker.check_budget(requirement).map(
+                                |(fits, device_free, session_free)| Reply::BudgetStatus {
+                                    fits,
+                                    device_free,
+                                    session_free,
+                                },
+                            ),
                             Command::Reclaim => {
                                 if let Some(bank) = idle_journals.pop() {
                                     drop(bank);
@@ -853,7 +950,19 @@ impl Team {
                                                 let saved_allocs = saved.allocations();
                                                 snapshots.insert(snapshot, saved);
                                                 lineage.insert(owner, snapshot);
-                                                Ok(Reply::Allocations(saved_allocs))
+                                                worker
+                                                    .available_memory_cached(
+                                                        std::time::Duration::from_millis(500),
+                                                    )
+                                                    .map(|cached| {
+                                                        let (device_free, session_free) = cached
+                                                            .unwrap_or((usize::MAX, usize::MAX));
+                                                        Reply::SavedAllocations {
+                                                            allocations: saved_allocs,
+                                                            device_free,
+                                                            session_free,
+                                                        }
+                                                    })
                                             }
                                             Ok(super::state::PlanAndSaveOutcome::Skipped(
                                                 error,
@@ -985,43 +1094,68 @@ impl Team {
                                 rollback,
                                 evictions,
                                 releases,
-                            } => apply_piggybacked(
-                                &mut worker,
-                                rollback,
-                                evictions,
-                                releases,
-                                &mut snapshots,
-                                &mut host_snapshots,
-                                &mut lineage,
-                                &mut journal,
-                                &mut journal_pool,
-                                &mut idle_journals,
-                            )
-                            .and_then(|()| worker.admit(&[slot]))
-                            .and_then(|()| {
-                                // Restore shared prefix pages before reserving future KV budget
-                                // so zero-copy device prefix hits are not double-charged.
-                                let step = if let Some(snapshot) = snapshot {
-                                    let restored = if let Some(saved) = snapshots.get(&snapshot) {
-                                        worker.restore_owner(slot, saved)
-                                    } else if let Some(saved) = host_snapshots.get(&snapshot) {
-                                        worker.restore_host_snapshot(slot, saved)
+                            } => {
+                                // Run VMM reclaims, owner admission, and KV restore while the
+                                // compute stream is still clean; apply DSpark rollback for
+                                // other live owners afterward (and always even on error).
+                                let reclaim = apply_reclaims(
+                                    &mut worker,
+                                    evictions,
+                                    &releases,
+                                    &mut snapshots,
+                                    &mut host_snapshots,
+                                    &mut lineage,
+                                    &mut journal,
+                                    &mut journal_pool,
+                                    &mut idle_journals,
+                                );
+                                let start_res = reclaim.and_then(|()| {
+                                    let target_snap = snapshot.and_then(|id| snapshots.get(&id));
+                                    worker.admit_with_snapshot(&[slot], target_snap)?;
+                                    // Restore shared prefix pages before reserving future KV budget
+                                    // so zero-copy device prefix hits are not double-charged.
+                                    let step = if let Some(snapshot) = snapshot {
+                                        let restored = if let Some(saved) = snapshots.get(&snapshot)
+                                        {
+                                            worker.restore_owner(slot, saved)
+                                        } else if let Some(saved) = host_snapshots.get(&snapshot) {
+                                            worker.restore_host_snapshot(slot, saved)
+                                        } else {
+                                            Err("Missing A2 prefix snapshot".into())
+                                        };
+                                        restored.map(|()| {
+                                            lineage.insert(slot, snapshot);
+                                        })
                                     } else {
-                                        Err("Missing A2 prefix snapshot".into())
-                                    };
-                                    restored.map(|()| {
-                                        lineage.insert(slot, snapshot);
+                                        Ok(())
+                                    }
+                                    .and_then(|()| worker.limit_owner(slot, limit));
+                                    if step.is_err() {
+                                        lineage.remove(&slot);
+                                        let _ = worker.release_owner(slot, None);
+                                    }
+                                    step
+                                });
+                                let rb_res = apply_rollback(
+                                    &mut worker,
+                                    rollback,
+                                    &releases,
+                                    &mut journal,
+                                    &mut journal_pool,
+                                );
+                                start_res.and(rb_res).and_then(|()| {
+                                    let (device_free, session_free) = worker
+                                        .available_memory_cached(std::time::Duration::from_millis(
+                                            500,
+                                        ))?
+                                        .unwrap_or((usize::MAX, usize::MAX));
+                                    Ok(Reply::BudgetFree {
+                                        device_free,
+                                        session_free,
+                                        idle_owners: worker.idle_owner_count(),
                                     })
-                                } else {
-                                    Ok(())
-                                }
-                                .and_then(|()| worker.limit_owner(slot, limit));
-                                if step.is_err() {
-                                    lineage.remove(&slot);
-                                    let _ = worker.release_owner(slot);
-                                }
-                                step.map(|()| Reply::Ready)
-                            }),
+                                })
+                            }
                             Command::GrowCached(layout) => worker
                                 .grow_batch(&layout)
                                 .and_then(|()| worker.batch_split_cached(&layout))
@@ -1104,32 +1238,46 @@ impl Team {
                                 tokens,
                                 shared_tokens,
                                 reserve,
+                                rollback,
                                 evictions,
                                 releases,
-                            } => apply_piggybacked(
-                                &mut worker,
-                                None,
-                                evictions,
-                                releases,
-                                &mut snapshots,
-                                &mut host_snapshots,
-                                &mut lineage,
-                                &mut journal,
-                                &mut journal_pool,
-                                &mut idle_journals,
-                            )
-                            .and_then(|()| {
-                                let requirement =
-                                    worker.owner_requirement(tokens, shared_tokens, reserve)?;
-                                let fits = worker.check_budget(requirement)?;
-                                let (device_free, session_free) = worker.available_memory()?;
-                                Ok(Reply::OwnerBudgetStatus {
-                                    requirement,
-                                    fits,
-                                    device_free,
-                                    session_free,
-                                })
-                            }),
+                            } => {
+                                let reclaim = apply_reclaims(
+                                    &mut worker,
+                                    evictions,
+                                    &releases,
+                                    &mut snapshots,
+                                    &mut host_snapshots,
+                                    &mut lineage,
+                                    &mut journal,
+                                    &mut journal_pool,
+                                    &mut idle_journals,
+                                );
+                                let budget_res = reclaim.and_then(|()| {
+                                    let requirement =
+                                        worker.owner_requirement(tokens, shared_tokens, reserve)?;
+                                    let (fits, device_free, session_free) =
+                                        worker.check_budget(requirement)?;
+                                    Ok(Reply::OwnerBudgetStatus {
+                                        requirement,
+                                        fits,
+                                        device_free,
+                                        session_free,
+                                        idle_owners: worker.idle_owner_count(),
+                                    })
+                                });
+                                let rb_res = apply_rollback(
+                                    &mut worker,
+                                    rollback,
+                                    &releases,
+                                    &mut journal,
+                                    &mut journal_pool,
+                                );
+                                match (budget_res, rb_res) {
+                                    (Ok(reply), Ok(())) => Ok(reply),
+                                    (Err(err), _) | (_, Err(err)) => Err(err),
+                                }
+                            }
                             Command::Reset(ids) => ids
                                 .into_iter()
                                 .try_for_each(|id| {
@@ -1157,8 +1305,10 @@ impl Team {
                                 if let Some(j) = journal.remove(&owner) {
                                     recycle_journal(j, &mut idle_journals);
                                 }
-                                lineage.remove(&owner);
-                                worker.release_owner(owner).map(|_| Reply::Ready)
+                                let snap = lineage
+                                    .remove(&owner)
+                                    .filter(|id| snapshots.contains_key(id));
+                                worker.release_owner(owner, snap).map(|_| Reply::Ready)
                             }
                             Command::ReleaseMany(owners) => owners
                                 .into_iter()
@@ -1169,10 +1319,15 @@ impl Team {
                                     if let Some(j) = journal.remove(&owner) {
                                         recycle_journal(j, &mut idle_journals);
                                     }
-                                    lineage.remove(&owner);
-                                    worker.release_owner(owner)
+                                    let snap = lineage
+                                        .remove(&owner)
+                                        .filter(|id| snapshots.contains_key(id));
+                                    worker.release_owner(owner, snap)
                                 })
                                 .map(|_| Reply::Ready),
+                            Command::PrewarmVmmSets(count) => {
+                                worker.prewarm_vmm_sets(count).map(|_| Reply::Ready)
+                            }
                             #[cfg(test)]
                             Command::Cached(layout) => {
                                 worker.batch_cached(&layout).map(Reply::Cached)
@@ -1200,7 +1355,16 @@ impl Team {
                             Command::Forward(layout, tokens, readout, shared) => worker
                                 .select_shared(&layout, &shared)
                                 .and_then(|()| worker.forward_batch(&layout, &tokens, &readout))
-                                .map(|values| Reply::Outputs(values, !shared.is_empty())),
+                                .map(|values| {
+                                    let budget = worker
+                                        .available_memory_cached(std::time::Duration::from_millis(
+                                            500,
+                                        ))
+                                        .ok()
+                                        .flatten()
+                                        .map(|(d, s)| (d, s, worker.idle_owner_count()));
+                                    Reply::Outputs(values, !shared.is_empty(), budget)
+                                }),
                             Command::FastForward(
                                 layout,
                                 tokens,
@@ -1229,7 +1393,14 @@ impl Team {
                                 worker.grow_batch_protected(&layout, &protected)?;
                                 worker.forward_batch(&layout, &tokens, &readout)
                             })
-                            .map(|values| Reply::Outputs(values, false)),
+                            .map(|values| {
+                                let budget = worker
+                                    .available_memory_cached(std::time::Duration::from_millis(500))
+                                    .ok()
+                                    .flatten()
+                                    .map(|(d, s)| (d, s, worker.idle_owner_count()));
+                                Reply::Outputs(values, false, budget)
+                            }),
                             Command::FastVerifyForward(
                                 layout,
                                 owners,
@@ -1275,7 +1446,14 @@ impl Team {
                                 }
                                 worker.forward_batch(&layout, &tokens, &readout)
                             })
-                            .map(|values| Reply::Outputs(values, false)),
+                            .map(|values| {
+                                let budget = worker
+                                    .available_memory_cached(std::time::Duration::from_millis(500))
+                                    .ok()
+                                    .flatten()
+                                    .map(|(d, s)| (d, s, worker.idle_owner_count()));
+                                Reply::Outputs(values, false, budget)
+                            }),
                             Command::Save {
                                 owner,
                                 snapshot,
@@ -1313,7 +1491,10 @@ impl Team {
                                 snapshots.remove(&snapshot);
                                 host_snapshots.remove(&snapshot);
                                 lineage.retain(|_, id| *id != snapshot);
-                                Ok(Reply::Ready)
+                                let removed = BTreeSet::from([snapshot]);
+                                worker
+                                    .prune_orphaned_idle_pages(&removed)
+                                    .map(|()| Reply::Ready)
                             }
                             Command::EvictMany(ids) => {
                                 let removed: BTreeSet<u64> = ids.into_iter().collect();
@@ -1322,7 +1503,9 @@ impl Team {
                                     host_snapshots.remove(id);
                                 }
                                 lineage.retain(|_, id| !removed.contains(id));
-                                Ok(Reply::Ready)
+                                worker
+                                    .prune_orphaned_idle_pages(&removed)
+                                    .map(|()| Reply::Ready)
                             }
                             Command::RollbackSave { owner, snapshot } => {
                                 snapshots.remove(&snapshot);
@@ -1332,7 +1515,10 @@ impl Team {
                                 // divergent parent snapshots on future plans.
                                 lineage.remove(&owner);
                                 lineage.retain(|_, id| *id != snapshot);
-                                Ok(Reply::Ready)
+                                let removed = BTreeSet::from([snapshot]);
+                                worker
+                                    .prune_orphaned_idle_pages(&removed)
+                                    .map(|()| Reply::Ready)
                             }
                             Command::RoutingGroups(decode) => {
                                 worker.routing_groups(decode).map(Reply::RoutingGroups)
@@ -1374,12 +1560,20 @@ impl Team {
     }
     pub fn defer_evict_many(&self, ids: Vec<u64>) {
         if !ids.is_empty() {
-            self.cached_budget.set(None);
+            // Evictions only free memory; keep the conservative lower bound
+            // while clearing exhausted_idle so tight checks can flush & re-query.
+            if let Some((min_dev, min_sess, _)) = self.cached_budget.get() {
+                self.cached_budget.set(Some((min_dev, min_sess, false)));
+            }
             self.pending_evictions.borrow_mut().extend(ids);
         }
     }
     pub fn defer_release(&self, slot: usize) {
-        self.cached_budget.set(None);
+        // Releasing an owner only increases free memory; preserve the
+        // conservative lower bound while clearing exhausted_idle.
+        if let Some((min_dev, min_sess, _)) = self.cached_budget.get() {
+            self.cached_budget.set(Some((min_dev, min_sess, false)));
+        }
         self.cached_owner_req.borrow_mut().clear();
         self.track_journal_command(&Command::Release(Some(slot)));
         let mut pending = self.pending_releases.borrow_mut();
@@ -1479,15 +1673,7 @@ impl Team {
                 }
             }
             Command::ReleaseMany(slots) => {
-                let mut rows = self.verified_journal_rows.borrow_mut();
-                let mut idle = self.idle_journal_rows.borrow_mut();
-                for slot in slots {
-                    if let Some(cap) = rows.remove(slot)
-                        && idle.len() < MAX_IDLE_JOURNALS
-                    {
-                        idle.push(cap);
-                    }
-                }
+                self.track_released_journals(slots);
             }
             Command::Reset(ids) => {
                 let mut rows = self.verified_journal_rows.borrow_mut();
@@ -1504,6 +1690,21 @@ impl Team {
                 self.idle_journal_rows.borrow_mut().pop();
             }
             _ => {}
+        }
+    }
+    fn track_released_journals(&self, slots: &[usize]) {
+        const MAX_IDLE_JOURNALS: usize = 16;
+        if slots.is_empty() {
+            return;
+        }
+        let mut rows = self.verified_journal_rows.borrow_mut();
+        let mut idle = self.idle_journal_rows.borrow_mut();
+        for slot in slots {
+            if let Some(cap) = rows.remove(slot)
+                && idle.len() < MAX_IDLE_JOURNALS
+            {
+                idle.push(cap);
+            }
         }
     }
     pub fn has_fused_small_target(&self) -> bool {
@@ -1576,6 +1777,46 @@ impl Team {
         self.sync_resident_graphs();
         Ok(replies)
     }
+    fn local_owner_requirement(
+        &self,
+        tokens: usize,
+        shared_tokens: usize,
+        reserve: usize,
+        new_banks: usize,
+    ) -> Option<super::memory::Requirement> {
+        let (allocation, growth) = self.owner_budget_spec.as_ref()?;
+        if tokens == 0 || tokens > self.model.capacity {
+            return None;
+        }
+        let mut needed =
+            super::memory::Requirement::owners(*allocation, new_banks, reserve).ok()?;
+        let shared = shared_tokens.min(tokens);
+        const VMM_PAGE: usize = 2 << 20;
+        for layout in growth {
+            let total = super::memory::round_pages(layout.extent(tokens).ok()?).ok()?;
+            let closed_shared = (shared / layout.tokens_per_row).checked_mul(layout.row_bytes)?
+                / VMM_PAGE
+                * VMM_PAGE;
+            let bytes = total.saturating_sub(closed_shared);
+            needed.device = needed.device.checked_add(bytes)?;
+            needed.session = needed.session.checked_add(bytes)?;
+        }
+        Some(needed)
+    }
+    fn local_owner_delta(&self, tokens: usize) -> Option<(usize, usize)> {
+        let (allocation, growth) = self.owner_budget_spec.as_ref()?;
+        if tokens == 0 || tokens > self.model.capacity {
+            return None;
+        }
+        let mut dev = allocation.resident;
+        let mut sess = allocation.bytes;
+        for layout in growth {
+            let total = super::memory::round_pages(layout.extent(tokens).ok()?).ok()?;
+            dev = dev.checked_add(total)?;
+            sess = sess.checked_add(total)?;
+        }
+        Some((dev, sess))
+    }
     pub fn start_owner(
         &self,
         slot: usize,
@@ -1586,6 +1827,8 @@ impl Team {
         let rollback = self.pending_finish_verification.borrow_mut().take();
         let evictions = std::mem::take(&mut *self.pending_evictions.borrow_mut());
         let releases = std::mem::take(&mut *self.pending_releases.borrow_mut());
+        self.track_released_journals(&releases);
+        let prev_budget = self.cached_budget.get();
         self.cached_budget.set(None);
         self.cached_owner_req.borrow_mut().clear();
         let cmd = Command::StartOwner {
@@ -1596,10 +1839,49 @@ impl Team {
             evictions,
             releases,
         };
-        if heavy {
-            self.peers.exchange_heavy(cmd)?;
+        let replies = if heavy {
+            self.peers.exchange_heavy(cmd)?
         } else {
-            exchange(&self.peers, cmd)?;
+            exchange(&self.peers, cmd)?
+        };
+        let mut min_free = usize::MAX;
+        let mut max_free = 0usize;
+        let mut min_sess = usize::MAX;
+        let mut min_idle = usize::MAX;
+        let mut all_valid = !replies.is_empty();
+        for reply in replies {
+            if let Reply::BudgetFree {
+                device_free,
+                session_free,
+                idle_owners,
+            } = reply
+            {
+                min_idle = min_idle.min(idle_owners);
+                if device_free != usize::MAX && session_free != usize::MAX {
+                    min_free = min_free.min(device_free);
+                    max_free = max_free.max(device_free);
+                    min_sess = min_sess.min(session_free);
+                } else {
+                    all_valid = false;
+                }
+            } else {
+                all_valid = false;
+                min_idle = 0;
+            }
+        }
+        self.min_idle_owners
+            .set(if min_idle == usize::MAX { 0 } else { min_idle });
+        if all_valid && min_free != usize::MAX {
+            self.rank_free_range.set((min_free, max_free));
+            self.cached_budget.set(Some((min_free, min_sess, false)));
+        } else if let (Some((min_dev, min_sess, _)), Some((delta_dev, delta_sess))) =
+            (prev_budget, self.local_owner_delta(limit))
+        {
+            self.cached_budget.set(Some((
+                min_dev.saturating_sub(delta_dev),
+                min_sess.saturating_sub(delta_sess),
+                false,
+            )));
         }
         self.sync_resident_graphs();
         Ok(())
@@ -1898,6 +2180,26 @@ impl Team {
             if let Ok(mut pure) = pure {
                 pure.enable_bucketing();
                 if capture_one(pure).unwrap_or(false) {
+                    captured += 1;
+                }
+            }
+            if contract
+                .decoder_replay
+                .as_ref()
+                .is_some_and(|r| r.final_prompt_only && pure_rows >= r.keep)
+                && let Ok(mut pure_final) = Layout::new(
+                    vec![orinfer_model_sdk::architecture::BatchSegment {
+                        slot: 0,
+                        tokens: pure_rows,
+                    }],
+                    vec![0],
+                    false,
+                    capacity,
+                    owners,
+                )
+            {
+                pure_final.enable_bucketing();
+                if capture_one(pure_final).unwrap_or(false) {
                     captured += 1;
                 }
             }
@@ -2266,36 +2568,45 @@ impl Team {
                         let pad_len = keep.saturating_sub(dec_toks);
                         let pad_out = target_out.saturating_sub(2 + dec_toks);
                         let prod_toks = total_rows.saturating_sub(keep * 2 + dec_toks + pad_len);
-                        if prod_toks > 0 && pad_out <= pad_len {
-                            let segs = vec![
-                                orinfer_model_sdk::architecture::BatchSegment {
+                        if pad_out <= pad_len {
+                            let mut segs = Vec::with_capacity(4);
+                            let base = usize::from(prod_toks > 0);
+                            if prod_toks > 0 {
+                                segs.push(orinfer_model_sdk::architecture::BatchSegment {
                                     slot: 0,
                                     tokens: prod_toks,
-                                },
-                                orinfer_model_sdk::architecture::BatchSegment {
-                                    slot: 1,
-                                    tokens: keep,
-                                },
-                                orinfer_model_sdk::architecture::BatchSegment {
-                                    slot: 2,
-                                    tokens: keep,
-                                },
-                                orinfer_model_sdk::architecture::BatchSegment {
-                                    slot: 3,
-                                    tokens: dec_toks,
-                                },
-                            ];
+                                });
+                            }
+                            segs.push(orinfer_model_sdk::architecture::BatchSegment {
+                                slot: base,
+                                tokens: keep,
+                            });
+                            segs.push(orinfer_model_sdk::architecture::BatchSegment {
+                                slot: base + 1,
+                                tokens: keep,
+                            });
+                            segs.push(orinfer_model_sdk::architecture::BatchSegment {
+                                slot: base + 2,
+                                tokens: dec_toks,
+                            });
                             if let Ok(mut fin2) =
-                                Layout::new(segs, vec![1, 2], false, capacity, owners)
+                                Layout::new(segs, vec![base, base + 1], false, capacity, owners)
                             {
-                                fin2.decoder_roles[3] = super::replay::Role::Continue;
+                                fin2.decoder_roles[base + 2] = super::replay::Role::Continue;
                                 for pos in 0..dec_toks {
-                                    fin2.outputs.push(3);
+                                    fin2.outputs.push(base + 2);
                                     fin2.output_positions.push(pos);
                                 }
                                 let ready = if pad_len > 0 {
-                                    fin2.append_pad(4, pad_len, pad_out, None, capacity, owners)
-                                        .is_ok()
+                                    fin2.append_pad(
+                                        base + 3,
+                                        pad_len,
+                                        pad_out,
+                                        None,
+                                        capacity,
+                                        owners,
+                                    )
+                                    .is_ok()
                                 } else {
                                     fin2.enable_bucketing();
                                     true
@@ -2305,36 +2616,39 @@ impl Team {
                                 }
                             }
                         }
-                        // >8-owner Two-Final (1 Producer + 2 Final + 6 Continue + 1 Pad = 10 total, 9 decoder owners).
+                        // >8-owner Two-Final ([Producer +] 2 Final + 6 Continue + 1 Pad = 9 decoder owners).
                         if draft_owners >= 10 {
                             let per = (dec_toks / 7).max(1);
                             let rem = keep.saturating_sub(per * 6);
                             let pad_out9 = target_out.saturating_sub(2 + per * 6);
                             let prod_toks9 = total_rows.saturating_sub(keep * 2 + per * 6 + rem);
-                            if rem > 0 && prod_toks9 > 0 && pad_out9 <= rem {
-                                let mut segs = Vec::with_capacity(9);
+                            if rem > 0 && pad_out9 <= rem {
+                                let base = usize::from(prod_toks9 > 0);
+                                let mut segs = Vec::with_capacity(base + 8);
+                                if prod_toks9 > 0 {
+                                    segs.push(orinfer_model_sdk::architecture::BatchSegment {
+                                        slot: 0,
+                                        tokens: prod_toks9,
+                                    });
+                                }
                                 segs.push(orinfer_model_sdk::architecture::BatchSegment {
-                                    slot: 0,
-                                    tokens: prod_toks9,
-                                });
-                                segs.push(orinfer_model_sdk::architecture::BatchSegment {
-                                    slot: 1,
+                                    slot: base,
                                     tokens: keep,
                                 });
                                 segs.push(orinfer_model_sdk::architecture::BatchSegment {
-                                    slot: 2,
+                                    slot: base + 1,
                                     tokens: keep,
                                 });
-                                for slot in 3..9 {
+                                for slot in (base + 2)..(base + 8) {
                                     segs.push(orinfer_model_sdk::architecture::BatchSegment {
                                         slot,
                                         tokens: per,
                                     });
                                 }
                                 if let Ok(mut fin2_9) =
-                                    Layout::new(segs, vec![1, 2], false, capacity, owners)
+                                    Layout::new(segs, vec![base, base + 1], false, capacity, owners)
                                 {
-                                    for lane in 3..9 {
+                                    for lane in (base + 2)..(base + 8) {
                                         fin2_9.decoder_roles[lane] = super::replay::Role::Continue;
                                         for pos in 0..per {
                                             fin2_9.outputs.push(lane);
@@ -2342,7 +2656,7 @@ impl Team {
                                         }
                                     }
                                     if fin2_9
-                                        .append_pad(9, rem, pad_out9, None, capacity, owners)
+                                        .append_pad(base + 8, rem, pad_out9, None, capacity, owners)
                                         .is_ok()
                                         && capture_one(fin2_9).unwrap_or(false)
                                     {
@@ -2355,8 +2669,8 @@ impl Team {
                 }
             }
         }
-        // 4. DSpark Draft block buckets (1..=14 owners).
-        if let Some(block) = draft_block {
+        // 4. DSpark Draft block buckets (1..=16 owners) for the active auto draft block.
+        if let Some(&block) = self.draft_blocks.first() {
             for n in 1..=draft_owners {
                 let segments = (0..n)
                     .map(|slot| orinfer_model_sdk::architecture::BatchSegment {
@@ -2380,6 +2694,10 @@ impl Team {
         if !started_slots.is_empty() {
             self.exchange(Command::Release(None))?;
         }
+        // Pre-reserve zero-HBM VMM virtual address sets for up to `draft_owners`
+        // so admissions avoid cold `aclrtReserveMemAddress` syscalls without
+        // pinning physical owner HBM away from the prefix cache.
+        self.exchange(Command::PrewarmVmmSets(draft_owners))?;
         eprintln!(
             "A2 PREWARM READY after {:.3}s; graphs={captured}; resident={}",
             started.elapsed().as_secs_f64(),
@@ -2394,7 +2712,6 @@ impl Team {
         readout: impl Into<Readout>,
         maintenance: impl FnOnce(),
     ) -> Result<(Vec<Output>, Timing)> {
-        self.cached_budget.set(None);
         let started = Instant::now();
         let readout = readout.into();
         let replicated = layout.role == super::PacketRole::Draft;
@@ -2405,13 +2722,19 @@ impl Team {
         let rollback = self.pending_finish_verification.borrow_mut().take();
         let evictions = std::mem::take(&mut *self.pending_evictions.borrow_mut());
         let releases = std::mem::take(&mut *self.pending_releases.borrow_mut());
+        if (!evictions.is_empty() || !releases.is_empty())
+            && let Some((min_dev, min_sess, _)) = self.cached_budget.get()
+        {
+            self.cached_budget.set(Some((min_dev, min_sess, false)));
+        }
+        self.track_released_journals(&releases);
         self.peers.send(Command::FastForward(
             layout, tokens, readout, rollback, evictions, releases,
         ))?;
         maintenance();
         let results = self.peers.collect()?;
         self.sync_resident_graphs();
-        collect_forward_outputs(
+        let (outputs, timing, budget_hint) = collect_forward_outputs(
             results,
             ForwardOutcome {
                 replicated,
@@ -2429,7 +2752,16 @@ impl Team {
                 shared_setup: 0.,
                 setup: 0.,
             },
-        )
+        )?;
+        if let Some((min_free, max_free, min_sess, min_idle)) = budget_hint {
+            self.rank_free_range.set((min_free, max_free));
+            self.cached_budget.set(Some((min_free, min_sess, false)));
+            self.min_idle_owners.set(min_idle);
+        } else {
+            self.cached_budget.set(None);
+            self.min_idle_owners.set(0);
+        }
+        Ok((outputs, timing))
     }
     pub fn fast_verify_forward(
         &self,
@@ -2438,7 +2770,6 @@ impl Team {
         tokens: Vec<Vec<u32>>,
         readout: impl Into<Readout>,
     ) -> Result<(Vec<Output>, Timing)> {
-        self.cached_budget.set(None);
         let started = Instant::now();
         let readout = readout.into();
         let sampled = !readout.draws.is_empty();
@@ -2448,12 +2779,18 @@ impl Team {
         let rollback = self.pending_finish_verification.borrow_mut().take();
         let evictions = std::mem::take(&mut *self.pending_evictions.borrow_mut());
         let releases = std::mem::take(&mut *self.pending_releases.borrow_mut());
+        if (!evictions.is_empty() || !releases.is_empty())
+            && let Some((min_dev, min_sess, _)) = self.cached_budget.get()
+        {
+            self.cached_budget.set(Some((min_dev, min_sess, false)));
+        }
+        self.track_released_journals(&releases);
         self.peers.send(Command::FastVerifyForward(
             layout, journal, tokens, readout, rollback, evictions, releases,
         ))?;
         let results = self.peers.collect()?;
         self.sync_resident_graphs();
-        collect_forward_outputs(
+        let (outputs, timing, budget_hint) = collect_forward_outputs(
             results,
             ForwardOutcome {
                 replicated: false,
@@ -2471,7 +2808,16 @@ impl Team {
                 shared_setup: 0.,
                 setup: 0.,
             },
-        )
+        )?;
+        if let Some((min_free, max_free, min_sess, min_idle)) = budget_hint {
+            self.rank_free_range.set((min_free, max_free));
+            self.cached_budget.set(Some((min_free, min_sess, false)));
+            self.min_idle_owners.set(min_idle);
+        } else {
+            self.cached_budget.set(None);
+            self.min_idle_owners.set(0);
+        }
+        Ok((outputs, timing))
     }
     pub fn begin_forward(&self, layout: &Layout) -> Result<PreparedForward> {
         self.flush_pending_verification()?;
@@ -2551,6 +2897,7 @@ impl Team {
         let rollback = self.pending_finish_verification.borrow_mut().take();
         let evictions = std::mem::take(&mut *self.pending_evictions.borrow_mut());
         let releases = std::mem::take(&mut *self.pending_releases.borrow_mut());
+        self.track_released_journals(&releases);
         self.cached_budget.set(None);
         if !releases.is_empty() {
             self.cached_owner_req.borrow_mut().clear();
@@ -2570,24 +2917,57 @@ impl Team {
         self.sync_resident_graphs();
         let mut any_not_saved = false;
         let mut any_saved = false;
+        let mut all_budget_valid = !replies.is_empty();
         let mut min_device = usize::MAX;
         let mut max_device = 0usize;
+        let mut min_session = usize::MAX;
         for reply in &replies {
             match reply {
-                Reply::Allocations(_) => any_saved = true,
-                Reply::SnapshotPlan { device_free, .. } => {
-                    any_not_saved = true;
-                    if *device_free != usize::MAX {
+                Reply::Allocations(_) => {
+                    any_saved = true;
+                    all_budget_valid = false;
+                }
+                Reply::SavedAllocations {
+                    device_free,
+                    session_free,
+                    ..
+                } => {
+                    any_saved = true;
+                    if *device_free != usize::MAX && *session_free != usize::MAX {
                         min_device = min_device.min(*device_free);
                         max_device = max_device.max(*device_free);
+                        min_session = min_session.min(*session_free);
+                    } else {
+                        all_budget_valid = false;
                     }
                 }
-                Reply::SaveSkipped(_) => any_not_saved = true,
+                Reply::SnapshotPlan {
+                    device_free,
+                    session_free,
+                    ..
+                } => {
+                    any_not_saved = true;
+                    if *device_free != usize::MAX && *session_free != usize::MAX {
+                        min_device = min_device.min(*device_free);
+                        max_device = max_device.max(*device_free);
+                        min_session = min_session.min(*session_free);
+                    } else {
+                        all_budget_valid = false;
+                    }
+                }
+                Reply::SaveSkipped(_) => {
+                    any_not_saved = true;
+                    all_budget_valid = false;
+                }
                 _ => return Err("Invalid A2 plan-and-save reply".into()),
             }
         }
         if min_device != usize::MAX {
             self.rank_free_range.set((min_device, max_device));
+            if !any_not_saved && all_budget_valid {
+                self.cached_budget
+                    .set(Some((min_device, min_session, false)));
+            }
         }
         if any_not_saved {
             if any_saved {
@@ -2607,8 +2987,9 @@ impl Team {
         maintenance: impl FnOnce(),
     ) -> Result<(Vec<Output>, Timing)> {
         self.cached_budget.set(None);
+        self.min_idle_owners.set(0);
         let key = self.resident_key(&layout);
-        let (outputs, timing) = finish_forward(
+        let (outputs, timing, budget_hint) = finish_forward(
             &self.peers,
             ForwardDispatch {
                 prepared,
@@ -2620,6 +3001,11 @@ impl Team {
             maintenance,
             self.graphs_enabled,
         )?;
+        if let Some((min_free, max_free, min_sess, min_idle)) = budget_hint {
+            self.rank_free_range.set((min_free, max_free));
+            self.cached_budget.set(Some((min_free, min_sess, false)));
+            self.min_idle_owners.set(min_idle);
+        }
         let evicted = self.peers.take_programs_evicted();
         if evicted || timing.invalidated {
             let mut resident = self.resident_graphs.borrow_mut();
@@ -2746,19 +3132,35 @@ impl Team {
         let key = (tokens, shared_tokens, reserve);
         let no_pending =
             self.pending_evictions.borrow().is_empty() && self.pending_releases.borrow().is_empty();
-        if no_pending
-            && let Some(&req) = self.cached_owner_req.borrow().get(&key)
-            && let Some((min_dev, min_sess, exhausted_idle)) = self.cached_budget.get()
-        {
-            if req.fits(min_dev, min_sess) {
+        if let Some((min_dev, min_sess, exhausted_idle)) = self.cached_budget.get() {
+            // Pending non-zero owner releases and existing pooled idle owners
+            // guarantee an idle arena is available without allocating a new bank.
+            let pending_idle = self
+                .pending_releases
+                .borrow()
+                .iter()
+                .filter(|&&slot| slot != 0)
+                .count();
+            let new_banks = usize::from(self.min_idle_owners.get() + pending_idle == 0);
+            if let Some(req) =
+                self.local_owner_requirement(tokens, shared_tokens, reserve, new_banks)
+                && req.fits(min_dev, min_sess)
+            {
                 return Ok((req, true));
             }
-            if exhausted_idle {
-                return Ok((req, false));
+            if no_pending && let Some(&req) = self.cached_owner_req.borrow().get(&key) {
+                if req.fits(min_dev, min_sess) {
+                    return Ok((req, true));
+                }
+                if exhausted_idle {
+                    return Ok((req, false));
+                }
             }
         }
+        let rollback = self.pending_finish_verification.borrow_mut().take();
         let evictions = std::mem::take(&mut *self.pending_evictions.borrow_mut());
         let releases = std::mem::take(&mut *self.pending_releases.borrow_mut());
+        self.track_released_journals(&releases);
         if !releases.is_empty() {
             self.cached_owner_req.borrow_mut().clear();
         }
@@ -2768,6 +3170,7 @@ impl Team {
                 tokens,
                 shared_tokens,
                 reserve,
+                rollback,
                 evictions,
                 releases,
             },
@@ -2781,12 +3184,14 @@ impl Team {
         let mut min_free = usize::MAX;
         let mut max_free = 0usize;
         let mut min_sess = usize::MAX;
+        let mut min_idle = usize::MAX;
         for reply in replies {
             let Reply::OwnerBudgetStatus {
                 requirement,
                 fits,
                 device_free,
                 session_free,
+                idle_owners,
             } = reply
             else {
                 return Err("Invalid A2 owner budget reply".into());
@@ -2797,7 +3202,14 @@ impl Team {
             min_free = min_free.min(device_free);
             max_free = max_free.max(device_free);
             min_sess = min_sess.min(session_free);
+            min_idle = min_idle.min(idle_owners);
         }
+        self.min_idle_owners
+            .set(if min_idle == usize::MAX || !all_fit {
+                0
+            } else {
+                min_idle
+            });
         if min_free != usize::MAX {
             self.rank_free_range.set((min_free, max_free));
             self.cached_budget.set(Some((min_free, min_sess, !all_fit)));
@@ -2988,8 +3400,11 @@ fn try_combine_allocations_with(
     }
     let mut result: Option<BTreeMap<u64, usize>> = None;
     for (rank, reply) in replies.into_iter().enumerate() {
-        let Reply::Allocations(allocations) = reply else {
-            return Err("Invalid A2 snapshot allocation reply".into());
+        let allocations = match reply {
+            Reply::Allocations(allocations) | Reply::SavedAllocations { allocations, .. } => {
+                allocations
+            }
+            _ => return Err("Invalid A2 snapshot allocation reply".into()),
         };
         if let Some(combined) = &mut result {
             if !combined.keys().eq(allocations.keys()) {
@@ -3147,6 +3562,7 @@ fn forward_with(
         maintenance,
         graphs_enabled,
     )
+    .map(|(outputs, timing, _)| (outputs, timing))
 }
 
 fn plan_split_execution(
@@ -3316,12 +3732,14 @@ fn plan_split_execution(
     })
 }
 
+type ForwardBudgetHint = Option<(usize, usize, usize, usize)>;
+
 fn finish_forward(
     peers: &Transport,
     dispatch: ForwardDispatch,
     maintenance: impl FnOnce(),
     graphs_enabled: bool,
-) -> Result<(Vec<Output>, Timing)> {
+) -> Result<(Vec<Output>, Timing, ForwardBudgetHint)> {
     let ForwardDispatch {
         prepared,
         layout,
@@ -3455,7 +3873,7 @@ fn finish_forward(
 fn collect_forward_outputs(
     results: Vec<Reply>,
     outcome: ForwardOutcome,
-) -> Result<(Vec<Output>, Timing)> {
+) -> Result<(Vec<Output>, Timing, ForwardBudgetHint)> {
     let ForwardOutcome {
         replicated,
         shared_mode,
@@ -3486,13 +3904,33 @@ fn collect_forward_outputs(
             })
         ));
     }
+    let mut min_free = usize::MAX;
+    let mut max_free = 0usize;
+    let mut min_sess = usize::MAX;
+    let mut min_idle = usize::MAX;
+    let mut all_budget = !results.is_empty();
     let ranks = results
         .into_iter()
         .map(|reply| match reply {
-            Reply::Outputs(outputs, actual_shared) if actual_shared == shared_mode => Ok(outputs),
+            Reply::Outputs(outputs, actual_shared, budget) if actual_shared == shared_mode => {
+                if let Some((dev, sess, idle)) = budget
+                    && dev != usize::MAX
+                    && sess != usize::MAX
+                {
+                    min_free = min_free.min(dev);
+                    max_free = max_free.max(dev);
+                    min_sess = min_sess.min(sess);
+                    min_idle = min_idle.min(idle);
+                } else {
+                    all_budget = false;
+                }
+                Ok(outputs)
+            }
             _ => Err("Invalid A2 output reply".into()),
         })
         .collect::<Result<Vec<_>>>()?;
+    let budget_hint =
+        (all_budget && min_free != usize::MAX).then_some((min_free, max_free, min_sess, min_idle));
     let mut outputs = ranks.first().cloned().ok_or("Missing A2 TP output")?;
     if ranks.iter().any(|rank| rank.len() != outputs.len()) {
         return Err("A2 TP output count differs".into());
@@ -3591,6 +4029,7 @@ fn collect_forward_outputs(
             },
             setup,
         },
+        budget_hint,
     ))
 }
 

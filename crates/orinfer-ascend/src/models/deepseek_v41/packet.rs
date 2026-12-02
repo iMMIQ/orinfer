@@ -21,7 +21,8 @@ pub(super) struct Inputs<'a> {
     pub valid: &'a [bool],
     pub visual_rows: &'a [super::vision::Overlay],
     pub device: Option<super::device_inputs::Prepared>,
-    pub first: Option<&'a super::host_inputs::First>,
+    pub first: Option<&'a Arc<super::host_inputs::First>>,
+    pub first_matched: bool,
     pub next: &'a [Arc<super::host_inputs::Window>],
 }
 
@@ -432,6 +433,7 @@ impl Worker {
                 visual_rows: &[],
                 device: None,
                 first: None,
+                first_matched: false,
                 next: &[],
             },
             logits,
@@ -452,6 +454,7 @@ impl Worker {
             visual_rows,
             device,
             first,
+            first_matched,
             next,
         } = input;
         let head = if logits { execution.head_steps() } else { &[] };
@@ -499,12 +502,16 @@ impl Worker {
                     && *layer != first.layer
                     && first.handles_layer(*layer)
                 {
-                    first.prefetch_extra(
-                        *layer,
-                        Arc::clone(&self.tables),
-                        || self.lookup_ids(*layer, tokens.len(), hashes, valid),
-                        valid,
-                    );
+                    if first_matched {
+                        first.prefetch_extra_matched(*layer, Arc::clone(&self.tables));
+                    } else {
+                        first.prefetch_extra(
+                            *layer,
+                            Arc::clone(&self.tables),
+                            || self.lookup_ids(*layer, tokens.len(), hashes, valid),
+                            valid,
+                        );
+                    }
                 }
             }
         }
@@ -634,7 +641,8 @@ impl Worker {
                                         tokens.len(),
                                         hashes,
                                         valid,
-                                        first,
+                                        first.map(Arc::as_ref),
+                                        first_matched,
                                         true,
                                     )?;
                                     self.session.wait_on_compute(&uploaded)?;
@@ -653,7 +661,8 @@ impl Worker {
                                         tokens.len(),
                                         hashes,
                                         valid,
-                                        first,
+                                        first.map(Arc::as_ref),
+                                        first_matched,
                                         false,
                                     )?;
                                 }
@@ -1002,6 +1011,7 @@ impl Worker {
         }
         Ok(ids)
     }
+    #[allow(clippy::too_many_arguments)]
     fn upload_lookup(
         &self,
         target: LookupTarget<'_>,
@@ -1009,6 +1019,7 @@ impl Worker {
         hashes: &[i64],
         valid: &[bool],
         first: Option<&super::host_inputs::First>,
+        first_matched: bool,
         on_transfer: bool,
     ) -> Result<Ticket> {
         const VALUE_ROW_BYTES: usize = 24 * 256;
@@ -1033,13 +1044,17 @@ impl Worker {
             (r * local, (r + 1) * local)
         });
         if let Some(first) = first.filter(|f| f.handles_layer(layer)) {
-            let table = self.tables.get(&layer).ok_or("Engram table missing")?;
-            let data = first.get(
-                layer,
-                table,
-                || self.lookup_ids(layer, rows, hashes, valid),
-                valid,
-            )?;
+            let data = if first_matched {
+                first.get_matched(layer, &self.tables)?
+            } else {
+                let table = self.tables.get(&layer).ok_or("Engram table missing")?;
+                first.get(
+                    layer,
+                    table,
+                    || self.lookup_ids(layer, rows, hashes, valid),
+                    valid,
+                )?
+            };
             let buffers = [values, scales, mask];
             let mut regions = Vec::new();
             for (plane, offset, bytes) in data.regions() {
@@ -1068,23 +1083,26 @@ impl Worker {
         }
         let ids = self.lookup_ids(layer, rows, hashes, valid)?;
         let table = self.tables.get(&layer).ok_or("Engram table missing")?;
-        let planes = table.gather_split(&ids, rows * 24 * 288)?;
         let mask_bytes: Vec<u8> = valid.iter().map(|&v| u8::from(v)).collect();
         if let Some((r_start, r_end)) = shard_range {
-            let v_s = (r_start * VALUE_ROW_BYTES).min(planes.0.len());
-            let v_e = (r_end * VALUE_ROW_BYTES).min(planes.0.len());
-            let s_s = (r_start * SCALE_ROW_BYTES).min(planes.1.len());
-            let s_e = (r_end * SCALE_ROW_BYTES).min(planes.1.len());
+            let row_start = r_start.min(rows);
+            let row_end = r_end.min(rows);
             let mut regions = Vec::with_capacity(3);
-            if v_s < v_e {
-                regions.push((values.clone(), 0usize, &planes.0[v_s..v_e]));
-            }
-            if s_s < s_e {
-                regions.push((scales.clone(), 0usize, &planes.1[s_s..s_e]));
+            let local_planes = if row_start < row_end {
+                let id_start = row_start * 24;
+                let id_end = row_end * 24;
+                Some(table.gather_split(&ids[id_start..id_end], (row_end - row_start) * 24 * 288)?)
+            } else {
+                None
+            };
+            if let Some(planes) = &local_planes {
+                regions.push((values.clone(), 0usize, planes.0.as_slice()));
+                regions.push((scales.clone(), 0usize, planes.1.as_slice()));
             }
             regions.push((mask.clone(), 0usize, mask_bytes.as_slice()));
             return submit(&regions);
         }
+        let planes = table.gather_split(&ids, rows * 24 * 288)?;
         let regions = [
             (values.clone(), 0usize, planes.0.as_slice()),
             (scales.clone(), 0usize, planes.1.as_slice()),

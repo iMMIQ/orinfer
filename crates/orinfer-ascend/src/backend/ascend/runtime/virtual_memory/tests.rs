@@ -68,7 +68,7 @@ fn growth_batch_fences_once_and_keeps_history_and_disjoint_owners() {
     session
         .grow_many(&[(first.clone(), grain + 3), (second.clone(), 17)])
         .unwrap();
-    assert_eq!(fixture.counter(12) - syncs, 3);
+    assert_eq!(fixture.counter(12) - syncs, 2);
     assert_eq!(session.allocated_bytes(), 3 * grain);
     assert_eq!(session.download(&first, 0, 1).unwrap(), [73]);
     assert_eq!(session.download(&first, grain, 3).unwrap(), [0; 3]);

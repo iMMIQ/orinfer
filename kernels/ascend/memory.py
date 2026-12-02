@@ -66,49 +66,203 @@ def partition_rows(
     block = width if width <= max_cols else math.gcd(width, max_cols)
     blocks = width // block
 
+    if (
+        not all_partitions
+        and not repeat_last
+        and 8 <= width <= 2048
+        and dtype
+        in (
+            "int8",
+            "bfloat16",
+            "float16",
+            "int32",
+            "float32",
+        )
+    ):
+        chunk_b = min(16, max(4, 16384 // max(1, width * elem_bytes)))
+
+        @T.prim_func
+        def main_burst(
+            source: T.Tensor((rows, width), dtype),
+            out: T.Tensor((total, width), dtype),
+        ):
+            with T.Kernel(20, is_npu=True) as (cid, vid):
+                with T.Scope("V"):
+                    d0 = T.alloc_ub((chunk_b, width), dtype)
+                    d1 = T.alloc_ub((chunk_b, width), dtype)
+                    z_i16 = T.alloc_ub((max(1, (width * elem_bytes) // 2),), "int16")
+                    z_row = T.alloc_ub((width,), dtype)
+                    if dtype == "int8":
+                        T.reinterpretcast(z_row, z_i16, "int8_t")
+                        T.tile.fill(z_i16, 0)
+                    else:
+                        T.tile.fill(z_row, 0)
+                    aiv = cid * 2 + vid
+                    n_chunks = T.ceildiv(count, chunk_b)
+                    n_steps = T.ceildiv(T.max(0, n_chunks - aiv), 40)
+                    if n_steps > 0:
+                        c0 = aiv * chunk_b
+                        l0 = T.min(chunk_b, count - c0)
+                        for j in T.serial(l0):
+                            idx = first + (c0 + j) * stride
+                            if idx < rows:
+                                T.copy(source[idx, :], d0[j, :])
+                        T.set_flag("MTE2", "V", 0)
+                        T.set_flag("MTE2", "MTE3", 0)
+                        for step in T.serial(n_steps):
+                            cb = (aiv + step * 40) * chunk_b
+                            cl = T.min(chunk_b, count - cb)
+                            nxt = step + 1
+                            if nxt < n_steps:
+                                ncb = (aiv + nxt * 40) * chunk_b
+                                ncl = T.min(chunk_b, count - ncb)
+                                if nxt >= 2:
+                                    if nxt % 2 == 0:
+                                        T.wait_flag("MTE3", "MTE2", 0)
+                                    else:
+                                        T.wait_flag("MTE3", "MTE2", 1)
+                                if nxt % 2 == 0:
+                                    for j in T.serial(ncl):
+                                        nidx = first + (ncb + j) * stride
+                                        if nidx < rows:
+                                            T.copy(source[nidx, :], d0[j, :])
+                                    T.set_flag("MTE2", "V", 0)
+                                    T.set_flag("MTE2", "MTE3", 0)
+                                else:
+                                    for j in T.serial(ncl):
+                                        nidx = first + (ncb + j) * stride
+                                        if nidx < rows:
+                                            T.copy(source[nidx, :], d1[j, :])
+                                    T.set_flag("MTE2", "V", 1)
+                                    T.set_flag("MTE2", "MTE3", 1)
+                            if step % 2 == 0:
+                                T.wait_flag("MTE2", "V", 0)
+                                T.wait_flag("MTE2", "MTE3", 0)
+                                if first + (cb + cl - 1) * stride >= rows:
+                                    for j in T.serial(cl):
+                                        if first + (cb + j) * stride >= rows:
+                                            T.copy(z_row, d0[j, :])
+                                    T.set_flag("V", "MTE3", 0)
+                                    T.wait_flag("V", "MTE3", 0)
+                                T.copy(d0[:cl, :], out[cb : cb + cl, :])
+                                if step + 2 < n_steps:
+                                    T.set_flag("MTE3", "MTE2", 0)
+                            else:
+                                T.wait_flag("MTE2", "V", 1)
+                                T.wait_flag("MTE2", "MTE3", 1)
+                                if first + (cb + cl - 1) * stride >= rows:
+                                    for j in T.serial(cl):
+                                        if first + (cb + j) * stride >= rows:
+                                            T.copy(z_row, d1[j, :])
+                                    T.set_flag("V", "MTE3", 1)
+                                    T.wait_flag("V", "MTE3", 1)
+                                T.copy(d1[:cl, :], out[cb : cb + cl, :])
+                                if step + 2 < n_steps:
+                                    T.set_flag("MTE3", "MTE2", 1)
+                        T.pipe_barrier("ALL")
+
+        return main_burst.with_attr("orinfer.explicit_sync", True).with_attr(
+            "orinfer.linear_allocation", True
+        )
+
     @T.prim_func
     def main(
         source: T.Tensor((rows, width), dtype),
         out: T.Tensor((total, width), dtype),
     ):
         with T.Kernel(20, is_npu=True) as (cid, vid):
-            data = T.alloc_ub((block,), dtype)
-            zero_buf = T.alloc_ub((block,), dtype)
-            zeros = T.alloc_ub((max(1, block // 2),), "int16")
-            aiv = cid * 2 + vid
-            items = total * blocks
-            if aiv < items:
-                if not repeat_last:
-                    if dtype == "int8" and block >= 8:
-                        T.reinterpretcast(zero_buf, zeros, "int8_t")
-                        T.tile.fill(zeros, 0)
-                    elif block < 8:
-                        for lane in T.serial(block):
-                            zero_buf[lane] = 0
-                    else:
-                        T.tile.fill(zero_buf, 0)
-                    T.pipe_barrier("ALL")
-                for step in T.serial(T.ceildiv(items - aiv, 40)):
-                    flat = aiv + step * 40
-                    row = flat // blocks
-                    column = (flat % blocks) * block
-                    index = (
-                        row // count + (row % count) * stride
+            with T.Scope("V"):
+                d0 = T.alloc_ub((block,), dtype)
+                d1 = T.alloc_ub((block,), dtype)
+                zero_buf = T.alloc_ub((block,), dtype)
+                zeros = T.alloc_ub((max(1, block // 2),), "int16")
+                aiv = cid * 2 + vid
+                items = total * blocks
+                iters = T.ceildiv(T.max(0, items - aiv), 40)
+                if iters > 0:
+                    if not repeat_last:
+                        if dtype == "int8" and block >= 8:
+                            T.reinterpretcast(zero_buf, zeros, "int8_t")
+                            T.tile.fill(zeros, 0)
+                            T.set_flag("V", "MTE3", 2)
+                            T.wait_flag("V", "MTE3", 2)
+                        elif block < 8:
+                            for lane in T.serial(block):
+                                zero_buf[lane] = 0
+                            T.set_flag("S", "MTE3", 2)
+                            T.wait_flag("S", "MTE3", 2)
+                        else:
+                            T.tile.fill(zero_buf, 0)
+                            T.set_flag("V", "MTE3", 2)
+                            T.wait_flag("V", "MTE3", 2)
+                    row0 = aiv // blocks
+                    col0 = (aiv % blocks) * block
+                    idx0 = (
+                        row0 // count + (row0 % count) * stride
                         if all_partitions
-                        else first + row * stride
+                        else first + row0 * stride
                     )
                     if repeat_last:
-                        src_row = T.min(index, rows - 1)
-                        T.copy(source[src_row, column : column + block], data)
-                        T.copy(data, out[row, column : column + block])
-                    else:
-                        if index < rows:
-                            T.copy(source[index, column : column + block], data)
-                            T.copy(data, out[row, column : column + block])
+                        T.copy(source[T.min(idx0, rows - 1), col0 : col0 + block], d0)
+                        T.set_flag("MTE2", "MTE3", 0)
+                    elif idx0 < rows:
+                        T.copy(source[idx0, col0 : col0 + block], d0)
+                        T.set_flag("MTE2", "MTE3", 0)
+                    for step in T.serial(iters):
+                        flat = aiv + step * 40
+                        row = flat // blocks
+                        col = (flat % blocks) * block
+                        idx = (
+                            row // count + (row % count) * stride
+                            if all_partitions
+                            else first + row * stride
+                        )
+                        if step + 1 < iters:
+                            nflat = flat + 40
+                            nrow = nflat // blocks
+                            ncol = (nflat % blocks) * block
+                            nidx = (
+                                nrow // count + (nrow % count) * stride
+                                if all_partitions
+                                else first + nrow * stride
+                            )
+                            if (step + 1) % 2 == 0:
+                                if step >= 1:
+                                    T.wait_flag("MTE3", "MTE2", 0)
+                                if repeat_last:
+                                    T.copy(source[T.min(nidx, rows - 1), ncol : ncol + block], d0)
+                                    T.set_flag("MTE2", "MTE3", 0)
+                                elif nidx < rows:
+                                    T.copy(source[nidx, ncol : ncol + block], d0)
+                                    T.set_flag("MTE2", "MTE3", 0)
+                            else:
+                                if step >= 1:
+                                    T.wait_flag("MTE3", "MTE2", 1)
+                                if repeat_last:
+                                    T.copy(source[T.min(nidx, rows - 1), ncol : ncol + block], d1)
+                                    T.set_flag("MTE2", "MTE3", 1)
+                                elif nidx < rows:
+                                    T.copy(source[nidx, ncol : ncol + block], d1)
+                                    T.set_flag("MTE2", "MTE3", 1)
+                        if step % 2 == 0:
+                            if repeat_last or idx < rows:
+                                T.wait_flag("MTE2", "MTE3", 0)
+                                T.copy(d0, out[row, col : col + block])
+                            else:
+                                T.copy(zero_buf, out[row, col : col + block])
+                            if step + 2 < iters:
+                                T.set_flag("MTE3", "MTE2", 0)
                         else:
-                            T.copy(zero_buf, out[row, column : column + block])
+                            if repeat_last or idx < rows:
+                                T.wait_flag("MTE2", "MTE3", 1)
+                                T.copy(d1, out[row, col : col + block])
+                            else:
+                                T.copy(zero_buf, out[row, col : col + block])
+                            if step + 2 < iters:
+                                T.set_flag("MTE3", "MTE2", 1)
+                    T.pipe_barrier("ALL")
 
-    return main
+    return main.with_attr("orinfer.explicit_sync", True)
 
 
 def interleave_rows(
@@ -132,19 +286,50 @@ def interleave_rows(
         out: T.Tensor((rows, width), dtype),
     ):
         with T.Kernel(20, is_npu=True) as (cid, vid):
-            data = T.alloc_ub((block,), dtype)
-            aiv = cid * 2 + vid
-            items = rows * blocks
-            if aiv < items:
-                for step in T.serial(T.ceildiv(items - aiv, 40)):
-                    flat = aiv + step * 40
-                    row = flat // blocks
-                    column = (flat % blocks) * block
-                    index = row % ranks * count + row // ranks
-                    T.copy(source[index, column : column + block], data)
-                    T.copy(data, out[row, column : column + block])
+            with T.Scope("V"):
+                d0 = T.alloc_ub((block,), dtype)
+                d1 = T.alloc_ub((block,), dtype)
+                aiv = cid * 2 + vid
+                items = rows * blocks
+                iters = T.ceildiv(T.max(0, items - aiv), 40)
+                if iters > 0:
+                    row0 = aiv // blocks
+                    col0 = (aiv % blocks) * block
+                    idx0 = row0 % ranks * count + row0 // ranks
+                    T.copy(source[idx0, col0 : col0 + block], d0)
+                    T.set_flag("MTE2", "MTE3", 0)
+                    for step in T.serial(iters):
+                        flat = aiv + step * 40
+                        row = flat // blocks
+                        col = (flat % blocks) * block
+                        if step + 1 < iters:
+                            nflat = flat + 40
+                            nrow = nflat // blocks
+                            ncol = (nflat % blocks) * block
+                            nidx = nrow % ranks * count + nrow // ranks
+                            if (step + 1) % 2 == 0:
+                                if step >= 1:
+                                    T.wait_flag("MTE3", "MTE2", 0)
+                                T.copy(source[nidx, ncol : ncol + block], d0)
+                                T.set_flag("MTE2", "MTE3", 0)
+                            else:
+                                if step >= 1:
+                                    T.wait_flag("MTE3", "MTE2", 1)
+                                T.copy(source[nidx, ncol : ncol + block], d1)
+                                T.set_flag("MTE2", "MTE3", 1)
+                        if step % 2 == 0:
+                            T.wait_flag("MTE2", "MTE3", 0)
+                            T.copy(d0, out[row, col : col + block])
+                            if step + 2 < iters:
+                                T.set_flag("MTE3", "MTE2", 0)
+                        else:
+                            T.wait_flag("MTE2", "MTE3", 1)
+                            T.copy(d1, out[row, col : col + block])
+                            if step + 2 < iters:
+                                T.set_flag("MTE3", "MTE2", 1)
+                    T.pipe_barrier("ALL")
 
-    return main
+    return main.with_attr("orinfer.explicit_sync", True)
 
 
 def zero_row_tail(rows, capacity, width, dtype="bfloat16", partitions=0, first=None):
@@ -327,6 +512,71 @@ def gather_columns(rows, width, ranks=8, dtype="bfloat16", output_width=0, paths
     local = width // ranks
     logical = output // ranks
     output_shape = (rows, output) if paths == 1 else (rows, paths, output)
+
+    if logical * element_bytes * 2 <= 131072:
+
+        @T.prim_func
+        def main_fast(
+            gathered: T.Tensor((ranks, rows, local), dtype),
+            out: T.Tensor(output_shape, dtype),
+        ):
+            with T.Kernel(20, is_npu=True) as (cid, vid):
+                with T.Scope("V"):
+                    d0 = T.alloc_ub((logical,), dtype)
+                    d1 = T.alloc_ub((logical,), dtype)
+                    aiv = cid * 2 + vid
+                    items = rows * ranks
+                    n_steps = T.ceildiv(T.max(0, items - aiv), 40)
+                    if n_steps > 0:
+                        r0, rk0 = aiv // ranks, aiv % ranks
+                        f0 = T.max(0, rk0 * logical + local - output)
+                        T.copy(gathered[rk0, r0, f0 : f0 + logical], d0)
+                        T.set_flag("MTE2", "MTE3", 0)
+                        for step in T.serial(n_steps):
+                            index = aiv + step * 40
+                            row, rank = index // ranks, index % ranks
+                            if step + 1 < n_steps:
+                                nidx = index + 40
+                                nr, nrk = nidx // ranks, nidx % ranks
+                                nf = T.max(0, nrk * logical + local - output)
+                                if (step + 1) % 2 == 0:
+                                    T.wait_flag("MTE3", "MTE2", 0)
+                                    T.copy(gathered[nrk, nr, nf : nf + logical], d0)
+                                    T.set_flag("MTE2", "MTE3", 0)
+                                else:
+                                    if step >= 1:
+                                        T.wait_flag("MTE3", "MTE2", 1)
+                                    T.copy(gathered[nrk, nr, nf : nf + logical], d1)
+                                    T.set_flag("MTE2", "MTE3", 1)
+                            if step % 2 == 0:
+                                T.wait_flag("MTE2", "MTE3", 0)
+                                if paths == 1:
+                                    T.copy(d0, out[row, rank * logical : (rank + 1) * logical])
+                                else:
+                                    for path in T.serial(paths):
+                                        T.copy(
+                                            d0,
+                                            out[row, path, rank * logical : (rank + 1) * logical],
+                                        )
+                                if step + 2 < n_steps:
+                                    T.set_flag("MTE3", "MTE2", 0)
+                            else:
+                                T.wait_flag("MTE2", "MTE3", 1)
+                                if paths == 1:
+                                    T.copy(d1, out[row, rank * logical : (rank + 1) * logical])
+                                else:
+                                    for path in T.serial(paths):
+                                        T.copy(
+                                            d1,
+                                            out[row, path, rank * logical : (rank + 1) * logical],
+                                        )
+                                if step + 2 < n_steps:
+                                    T.set_flag("MTE3", "MTE2", 1)
+                        T.pipe_barrier("ALL")
+
+        return main_fast.with_attr("orinfer.explicit_sync", True).with_attr(
+            "orinfer.linear_allocation", True
+        )
 
     @T.prim_func
     def main(

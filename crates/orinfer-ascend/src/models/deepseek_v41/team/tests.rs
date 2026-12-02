@@ -295,7 +295,7 @@ fn collective_capture_is_coordinated_after_an_asymmetric_cache_eviction() {
                     ));
                     // Workers cannot complete until host maintenance has run.
                     completed.recv_timeout(Duration::from_secs(5)).unwrap();
-                    reply.send(Ok(Reply::Outputs(vec![], false))).unwrap();
+                    reply.send(Ok(Reply::Outputs(vec![], false, None))).unwrap();
                 });
             }
             let layout = Layout::new(
@@ -366,7 +366,7 @@ fn split_packet_reuses_trunk_graph_while_building_tail_and_head_direct_without_i
                     commands.recv_timeout(Duration::from_secs(5)).unwrap(),
                     Command::Forward(_, _, _, _)
                 ));
-                reply.send(Ok(Reply::Outputs(vec![], false))).unwrap();
+                reply.send(Ok(Reply::Outputs(vec![], false, None))).unwrap();
             });
         }
         let layout = Layout::new(

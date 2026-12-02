@@ -545,11 +545,13 @@ impl Runtime {
     ) -> Result<scheduler::RequestHint> {
         self.require_text(images, audios)?;
         let media = Media::images(input, images, self.vision())?;
-        let cached = self
-            .matched(input, &media)
-            .map_or(0, |hit| self.entry(hit).tokens.len());
         let mut image_work = 0usize;
-        if let Some(spec) = self.vision() {
+        if let Some(spec) = self.vision()
+            && !images.is_empty()
+        {
+            let cached = self
+                .matched(input, &media)
+                .map_or(0, |hit| self.entry(hit).tokens.len());
             for (image, (start, identity)) in images.iter().zip(&media.0) {
                 if start + spec.feature_count(image)? > cached
                     && !self.vision_cache.contains(identity)
@@ -1200,6 +1202,13 @@ impl Runtime {
         let cached = self
             .matched_hint(hint)
             .map_or(0, |hit| self.entry(hit).tokens.len());
+        if request
+            .input
+            .get(cached)
+            .is_none_or(|t| hint.tokens.get(cached) != Some(t))
+        {
+            return Ok(false);
+        }
         if request.offset >= 256
             && request.offset > cached
             && request.media.common_tokens(&hint.media, request.offset) == request.offset
@@ -1435,6 +1444,26 @@ impl Runtime {
             let mut readout =
                 packet::target_readout(requests, full, &BTreeMap::new(), self.vocab(), &selected)?;
             self.prepare_host_inputs(&layout, &selected, requests, &mut readout);
+            if let Some(first) = readout.first_input.as_ref() {
+                let pairs = tokens
+                    .iter()
+                    .enumerate()
+                    .map(|(lane, tok)| {
+                        if let Some(&(req_idx, _)) = selected.get(lane) {
+                            let req = &requests[req_idx];
+                            let worker_hist = if req.prefilling {
+                                &req.input[..req.offset.min(req.input.len())]
+                            } else {
+                                &req.history[..req.history.len().saturating_sub(1)]
+                            };
+                            (worker_hist, tok.as_slice())
+                        } else {
+                            (&[][..], tok.as_slice())
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                self.team.prefetch_first_primary(first, &pairs);
+            }
             self.team
                 .fast_forward(layout, tokens, readout, maintenance)?
         } else {
@@ -1459,6 +1488,26 @@ impl Runtime {
             let mut readout =
                 packet::target_readout(requests, full, &BTreeMap::new(), self.vocab(), &selected)?;
             self.prepare_host_inputs(&layout, &selected, requests, &mut readout);
+            if let Some(first) = readout.first_input.as_ref() {
+                let pairs = tokens
+                    .iter()
+                    .enumerate()
+                    .map(|(lane, tok)| {
+                        if let Some(&(req_idx, _)) = selected.get(lane) {
+                            let req = &requests[req_idx];
+                            let worker_hist = if req.prefilling {
+                                &req.input[..req.offset.min(req.input.len())]
+                            } else {
+                                &req.history[..req.history.len().saturating_sub(1)]
+                            };
+                            (worker_hist, tok.as_slice())
+                        } else {
+                            (&[][..], tok.as_slice())
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                self.team.prefetch_first_primary(first, &pairs);
+            }
             self.team.finish_forward(
                 prepared,
                 layout,
@@ -1546,6 +1595,7 @@ impl Runtime {
                     || (request.shared_prefix_wanted && request.offset.is_multiple_of(4096))
                     || keep > 0
                         && request.offset >= 512
+                        && request.offset.saturating_sub(request.prefix.cached_tokens) >= 512
                         && request.input.len() - request.offset == keep)
             {
                 self.store(request, None)?;

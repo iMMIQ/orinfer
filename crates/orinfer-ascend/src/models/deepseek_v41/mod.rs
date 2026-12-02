@@ -68,6 +68,8 @@ pub(in crate::models::deepseek_v41) struct DiagFlags {
     pub w4_no_capture: bool,
     pub logits_dir: Option<PathBuf>,
     pub shared_graph: bool,
+    pub expert_counts_dir: Option<PathBuf>,
+    pub expert_placement_path: Option<PathBuf>,
 }
 
 pub(in crate::models::deepseek_v41) fn diag() -> &'static DiagFlags {
@@ -86,6 +88,8 @@ pub(in crate::models::deepseek_v41) fn diag() -> &'static DiagFlags {
         w4_no_capture: std::env::var_os("ORINFER_A2_W4_NO_CAPTURE").is_some(),
         logits_dir: std::env::var_os("ORINFER_A2_LOGITS_DIR").map(PathBuf::from),
         shared_graph: std::env::var("ORINFER_A2_SHARED_GRAPH").is_ok_and(|v| v == "1"),
+        expert_counts_dir: std::env::var_os("ORINFER_A2_EXPERT_COUNTS_DIR").map(PathBuf::from),
+        expert_placement_path: std::env::var_os("ORINFER_A2_EXPERT_PLACEMENT").map(PathBuf::from),
     })
 }
 
@@ -115,6 +119,10 @@ struct Model {
     sampling: Option<crate::backend::ascend::sampling::Contract>,
     #[serde(default)]
     device_inputs: Option<device_inputs::Contract>,
+    #[serde(default)]
+    expert_placement: Option<BTreeMap<usize, Vec<u16>>>,
+    #[serde(skip)]
+    resolved_placement: Option<Arc<load::ExpertPlacement>>,
     #[serde(skip)]
     graph_launches: std::collections::BTreeSet<batch::WorkLaunch>,
 }
@@ -744,7 +752,141 @@ impl Worker {
             })
             .flatten()
             .collect();
+        let mut hoisted_lookups = std::collections::BTreeSet::<usize>::new();
+        // On small non-SP packets (<128 rows, e.g. decode/verify P[1]/P[2]), hoist
+        // disjoint Engram lookups before layer 0 so L0..L39 fuse into one ACL Graph
+        // without mid-forward host-to-NPU sync bubbles.
+        if actual < 128 {
+            let mut candidates: Vec<(usize, usize, Buffer, Buffer, Buffer, usize)> = Vec::new();
+            let mut safe = true;
+            for (index, instruction) in instructions.iter().enumerate() {
+                if (!clipped || empty_decoder) && boundary.as_ref().is_some_and(|b| b.skip(index)) {
+                    continue;
+                }
+                if let Instruction::Lookup {
+                    layer,
+                    values,
+                    scales,
+                    mask,
+                    sharded_ranks,
+                } = instruction
+                {
+                    let v = get(&self.buffers, values)?;
+                    let s = get(&self.buffers, scales)?;
+                    let m = get(&self.buffers, mask)?;
+                    let targets = [&v, &s, &m];
+                    // Ensure pairwise disjointness across hoisted lookups and zero
+                    // earlier writes/reads/row-changes before this lookup.
+                    let pairwise_ok = candidates.iter().all(|(_, _, pv, ps, pm, _)| {
+                        [pv, ps, pm]
+                            .iter()
+                            .all(|prev| targets.iter().all(|t| !prev.overlaps(t)))
+                    });
+                    let earlier_ok = pairwise_ok
+                        && instructions[..index].iter().enumerate().all(|(j, prev)| {
+                            if (!clipped || empty_decoder)
+                                && boundary.as_ref().is_some_and(|b| b.skip(j))
+                            {
+                                return true;
+                            }
+                            if matches!(
+                                prev,
+                                Instruction::DecoderRows { .. } | Instruction::LimitRows { .. }
+                            ) {
+                                return false;
+                            }
+                            let touches = |name: &str| {
+                                self.buffers
+                                    .get(name)
+                                    .is_some_and(|buf| targets.iter().any(|t| buf.overlaps(t)))
+                            };
+                            match prev {
+                                Instruction::Kernel { buffers, .. } => {
+                                    buffers.iter().all(|b| !touches(b))
+                                }
+                                Instruction::W4 {
+                                    buffers,
+                                    workspace,
+                                    groups,
+                                    ..
+                                }
+                                | Instruction::W4A4 {
+                                    buffers,
+                                    workspace,
+                                    groups,
+                                    ..
+                                }
+                                | Instruction::W8 {
+                                    buffers,
+                                    workspace,
+                                    groups,
+                                    ..
+                                } => {
+                                    !touches(workspace)
+                                        && groups.as_deref().is_none_or(|g| !touches(g))
+                                        && buffers.iter().all(|b| !touches(b))
+                                }
+                                Instruction::Reduce {
+                                    source,
+                                    destination,
+                                    ..
+                                }
+                                | Instruction::Gather {
+                                    source,
+                                    destination,
+                                    ..
+                                }
+                                | Instruction::Exchange {
+                                    source,
+                                    destination,
+                                    ..
+                                } => !touches(source) && !touches(destination),
+                                Instruction::Embed { destination, .. } => !touches(destination),
+                                Instruction::Route {
+                                    indices,
+                                    gather,
+                                    restore,
+                                    ..
+                                } => !touches(indices) && !touches(gather) && !touches(restore),
+                                Instruction::Lookup {
+                                    values,
+                                    scales,
+                                    mask,
+                                    ..
+                                } => !touches(values) && !touches(scales) && !touches(mask),
+                                Instruction::Fork
+                                | Instruction::Switch
+                                | Instruction::Join
+                                | Instruction::Snapshot { .. }
+                                | Instruction::LimitRows { .. }
+                                | Instruction::DecoderRows { .. } => true,
+                            }
+                        });
+                    if earlier_ok {
+                        candidates.push((index, *layer, v, s, m, *sharded_ranks));
+                    } else {
+                        safe = false;
+                        break;
+                    }
+                }
+            }
+            if safe && !candidates.is_empty() {
+                for (index, layer, values, scales, mask, sharded_ranks) in candidates {
+                    hoisted_lookups.insert(index);
+                    steps.push(Step::Lookup {
+                        layer,
+                        values,
+                        scales,
+                        mask,
+                        sharded_ranks,
+                    });
+                }
+            }
+        }
         for (index, instruction) in instructions.iter().enumerate() {
+            if hoisted_lookups.contains(&index) {
+                continue;
+            }
             // The explicit eager mode serializes the same operations on the
             // owning stream and allocates no fork/join event dependencies.
             if !self.session.graphs_enabled()
@@ -1136,6 +1278,21 @@ impl Worker {
                     .iter()
                     .map(|n| self.row_buffer(n, active_rows))
                     .collect::<Result<Vec<_>>>()?;
+                // Select the ACLNN grouped-matmul tile hint for the active row
+                // regime: large prefill/mixed segments (>= 2048 rows) average
+                // 64..192 rows per expert where expected=128 is ~1.25-1.89x
+                // faster and bit-exact with identical workspace size, while
+                // smaller decode/tail segments keep the small-M / default path.
+                let effective_expected_rows = match *expected_expert_rows {
+                    Some(hint) if split_int4 && active_rows >= 2048 => Some(hint.max(128)),
+                    None if weight_int8
+                        && *weight_layout == W4Layout::Nz
+                        && active_rows >= 2048 =>
+                    {
+                        Some(128)
+                    }
+                    other => other,
+                };
                 // Device group counts bound actual work. A tuned instruction
                 // keeps its capacity descriptor across row counts; pointers and
                 // the tuning identity still participate in executor reuse.
@@ -1172,7 +1329,7 @@ impl Worker {
                     pointers: std::array::from_fn(|i| b[i].pointer() as usize),
                     groups: counts.as_ref().map(|b| b.pointer() as usize),
                     workspace: shared_workspace.pointer() as usize,
-                    expected_expert_rows: *expected_expert_rows,
+                    expected_expert_rows: effective_expected_rows,
                     weight_layout: *weight_layout,
                     weight_int8,
                     split_int4,
@@ -1206,7 +1363,7 @@ impl Worker {
                         Some(&shared_workspace),
                         counts.as_ref(),
                         GroupedConfig {
-                            expected_rows: *expected_expert_rows,
+                            expected_rows: effective_expected_rows,
                             weight_layout: *weight_layout,
                             weight_int8,
                         },

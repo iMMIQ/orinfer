@@ -19,6 +19,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+pub(crate) use virtual_memory::PagedPhysical;
 
 static QUARANTINED: AtomicBool = AtomicBool::new(false);
 
@@ -74,12 +75,22 @@ pub(crate) struct Context {
     pinned_bytes: Cell<usize>,
     pub(crate) poisoned: Cell<bool>,
     graphs_enabled: Cell<bool>,
+    pool_enabled: Cell<bool>,
     // Only retired completion generations enter this context-local cache.
     // Raw handles avoid an Rc cycle back into their owning context.
     completion_events: RefCell<Vec<Handle>>,
     // Fenced auxiliary branch streams/events returned by dropped Branches.
     pub(crate) branch_streams: RefCell<Vec<Handle>>,
     pub(crate) branch_events: RefCell<Vec<Handle>>,
+    // Optional context-local recycling pools for snapshot/device buffers (<=24 MiB)
+    // and VMM physical pages (2 MiB), avoiding hot-path aclrtMalloc/Free ioctls.
+    pub(crate) device_pool: RefCell<Vec<(Handle, usize)>>,
+    pub(crate) physical_page_pool: RefCell<Vec<(u64, usize)>>,
+    last_hbm_free: Cell<Option<(std::time::Instant, usize, usize)>>,
+    compute_seq: Cell<u64>,
+    compute_synced_seq: Cell<u64>,
+    transfer_seq: Cell<u64>,
+    transfer_synced_seq: Cell<u64>,
 }
 
 pub(crate) struct Current<'a> {
@@ -91,7 +102,28 @@ impl Context {
         self.poisoned.set(true);
         QUARANTINED.store(true, Ordering::Release);
     }
+    pub(crate) fn mark_dirty(&self, stream: Handle) -> u64 {
+        if stream == self.transfer {
+            let next = self.transfer_seq.get().wrapping_add(1);
+            self.transfer_seq.set(next);
+            next
+        } else {
+            let next = self.compute_seq.get().wrapping_add(1);
+            self.compute_seq.set(next);
+            next
+        }
+    }
+    pub(crate) fn mark_synced(&self, stream: Handle, seq: u64) {
+        if stream == self.transfer {
+            if seq > self.transfer_synced_seq.get() {
+                self.transfer_synced_seq.set(seq);
+            }
+        } else if seq > self.compute_synced_seq.get() {
+            self.compute_synced_seq.set(seq);
+        }
+    }
     pub(crate) fn compute_stream(&self) -> Handle {
+        self.mark_dirty(self.compute);
         self.compute
     }
     pub(crate) fn timeout_ms(&self) -> i32 {
@@ -118,6 +150,20 @@ impl Context {
         })
     }
     fn sync(&self, stream: Handle) -> Result<()> {
+        self.ready()?;
+        let target_seq = if stream == self.transfer {
+            let seq = self.transfer_seq.get();
+            if seq == self.transfer_synced_seq.get() {
+                return Ok(());
+            }
+            seq
+        } else {
+            let seq = self.compute_seq.get();
+            if stream == self.compute && seq == self.compute_synced_seq.get() {
+                return Ok(());
+            }
+            seq
+        };
         let _current = self.enter()?;
         // SAFETY: This live stream belongs to this retained context.
         let result = check(
@@ -126,6 +172,8 @@ impl Context {
         );
         if result.is_err() {
             self.retire();
+        } else {
+            self.mark_synced(stream, target_seq);
         }
         result
     }
@@ -134,6 +182,41 @@ impl Context {
             return Err("Ascend session retired after an execution failure".into());
         }
         Ok(())
+    }
+    pub(crate) fn pooled_device_bytes(&self) -> usize {
+        let buf_bytes: usize = self.device_pool.borrow().iter().map(|&(_, b)| b).sum();
+        let page_bytes: usize = self
+            .physical_page_pool
+            .borrow()
+            .iter()
+            .map(|&(_, b)| b)
+            .sum();
+        buf_bytes + page_bytes
+    }
+    pub(crate) fn trim_device_caches(&self) {
+        if self.poisoned.get() {
+            return;
+        }
+        let bufs: Vec<(Handle, usize)> = self.device_pool.borrow_mut().drain(..).collect();
+        let pages: Vec<(u64, usize)> = self.physical_page_pool.borrow_mut().drain(..).collect();
+        if bufs.is_empty() && pages.is_empty() {
+            return;
+        }
+        if let Ok(_current) = self.enter() {
+            for (pointer, bytes) in bufs {
+                // SAFETY: Cached allocations have zero remaining live Rc<Allocation> owners.
+                if unsafe { (self.api.free)(pointer) } == 0 {
+                    self.device_bytes.set(self.device_bytes.get() - bytes);
+                }
+            }
+            if let Some(vmm) = self.vmm.get() {
+                for (handle, bytes) in pages {
+                    if vmm.free_physical(handle) == 0 {
+                        self.device_bytes.set(self.device_bytes.get() - bytes);
+                    }
+                }
+            }
+        }
     }
 }
 impl Drop for Current<'_> {
@@ -180,6 +263,14 @@ impl Drop for Context {
                 if !stream.is_null() {
                     (self.api.sync_stream)(stream, self.limits.timeout_ms);
                     (self.api.destroy_stream)(stream);
+                }
+            }
+            for (pointer, _) in self.device_pool.get_mut().drain(..) {
+                (self.api.free)(pointer);
+            }
+            if let Some(vmm) = self.vmm.get() {
+                for (handle, _) in self.physical_page_pool.get_mut().drain(..) {
+                    vmm.free_physical(handle);
                 }
             }
             if !self.handle.is_null() {
@@ -240,6 +331,22 @@ impl Drop for Allocation {
         if self.virtual_memory.is_some() {
             return;
         }
+        const MAX_POOLED_BUF_BYTES: usize = 24 << 20;
+        const MAX_POOLED_BUF_TOTAL: usize = 128 << 20;
+        const MAX_POOLED_BUFS: usize = 64;
+        if !self.context.poisoned.get()
+            && self.context.pool_enabled.get()
+            && self.bytes <= MAX_POOLED_BUF_BYTES
+        {
+            let mut pool = self.context.device_pool.borrow_mut();
+            let used: usize = pool.iter().map(|&(_, b)| b).sum();
+            if pool.len() < MAX_POOLED_BUFS
+                && used.saturating_add(self.bytes) <= MAX_POOLED_BUF_TOTAL
+            {
+                pool.push((self.pointer, self.bytes));
+                return;
+            }
+        }
         if let Ok(_current) = self.context.enter() {
             // SAFETY: Async users retain Buffer until their completion. This is
             // the last allocation reference; the context remains live.
@@ -276,6 +383,7 @@ struct Completion {
     context: Rc<Context>,
     stream: Handle,
     event: Handle,
+    seq: u64,
     complete: Cell<bool>,
     retained: RefCell<Option<Retained>>,
 }
@@ -324,6 +432,7 @@ impl Completion {
                 )
             })?;
             self.complete.set(true);
+            self.context.mark_synced(self.stream, self.seq);
         }
         // Release retained resources only after the event really completed;
         // a failed fence leaves them quarantined through Drop instead.
@@ -422,9 +531,17 @@ impl Session {
             pinned_bytes: Cell::new(0),
             poisoned: Cell::new(false),
             graphs_enabled: Cell::new(true),
+            pool_enabled: Cell::new(false),
             completion_events: RefCell::new(vec![]),
             branch_streams: RefCell::new(vec![]),
             branch_events: RefCell::new(vec![]),
+            device_pool: RefCell::new(vec![]),
+            physical_page_pool: RefCell::new(vec![]),
+            last_hbm_free: Cell::new(None),
+            compute_seq: Cell::new(1),
+            compute_synced_seq: Cell::new(0),
+            transfer_seq: Cell::new(1),
+            transfer_synced_seq: Cell::new(0),
         };
         let previous = api.current()?;
         // SAFETY: Valid device index and live output slots. Only successful
@@ -471,10 +588,26 @@ impl Session {
             unsafe { (self.context.api.memory_info)(1, &mut free, &mut total) },
             "ACL HBM memory info",
         )?;
+        self.context.last_hbm_free.set(Some((
+            std::time::Instant::now(),
+            free,
+            self.allocated_bytes(),
+        )));
         Ok((free, total))
     }
+    pub(crate) fn cached_hbm_free_conservative(
+        &self,
+        max_age: std::time::Duration,
+    ) -> Option<usize> {
+        let (at, free, alloc_at) = self.context.last_hbm_free.get()?;
+        if at.elapsed() > max_age {
+            return None;
+        }
+        let extra = self.allocated_bytes().saturating_sub(alloc_at);
+        Some(free.saturating_sub(extra))
+    }
     pub(crate) fn compute_stream(&self) -> Handle {
-        self.context.compute
+        self.context.compute_stream()
     }
     pub(crate) fn same_context(&self, context: &Rc<Context>) -> Result<()> {
         self.context.ready()?;
@@ -485,6 +618,40 @@ impl Session {
     }
     pub fn allocated_bytes(&self) -> usize {
         self.context.device_bytes.get()
+    }
+    pub(crate) fn enable_device_pools(&self) {
+        self.context.pool_enabled.set(true);
+    }
+    pub(crate) fn pooled_device_bytes(&self) -> usize {
+        self.context.pooled_device_bytes()
+    }
+    pub(crate) fn trim_device_caches(&self) {
+        self.context.trim_device_caches();
+    }
+    /// Allocate a mutable prefix snapshot bank as an individual pooled buffer so
+    /// evicting any snapshot immediately releases or recycles 100% of its HBM.
+    pub(crate) fn allocate_snapshot_bank(&self, bytes: usize) -> Result<Buffer> {
+        self.allocate(bytes)
+    }
+    fn pool_matches(requested: usize, cached: usize) -> bool {
+        if requested < 64 << 10 {
+            cached == requested
+        } else if requested <= 1 << 20 {
+            cached >= requested && cached <= requested.saturating_add(256 << 10)
+        } else if requested <= 4 << 20 {
+            cached >= requested && cached <= requested.saturating_add(512 << 10)
+        } else {
+            cached >= requested && cached <= requested.saturating_add(2 << 20)
+        }
+    }
+    pub(crate) fn has_pooled_buffer(&self, bytes: usize) -> bool {
+        self.context.pool_enabled.get()
+            && self
+                .context
+                .device_pool
+                .borrow()
+                .iter()
+                .any(|&(_, b)| Self::pool_matches(bytes, b))
     }
     pub fn remaining_device_bytes(&self) -> usize {
         self.context
@@ -512,16 +679,67 @@ impl Session {
     pub fn allocate(&self, bytes: usize) -> Result<Buffer> {
         self.context.ready()?;
         self.reap()?;
-        if bytes == 0
-            || bytes
-                > self
-                    .context
-                    .limits
-                    .device_bytes
-                    .saturating_sub(self.allocated_bytes())
+        if bytes == 0 {
+            return Err("Ascend allocation must be nonempty".into());
+        }
+        if self.context.pool_enabled.get() {
+            let mut pool = self.context.device_pool.borrow_mut();
+            if let Some((pos, _)) = pool
+                .iter()
+                .enumerate()
+                .filter(|&(_, &(_, b))| Self::pool_matches(bytes, b))
+                .min_by_key(|&(_, &(_, b))| b)
+            {
+                let (pointer, alloc_bytes) = pool.swap_remove(pos);
+                return Ok(Buffer {
+                    offset: 0,
+                    bytes,
+                    allocation: Rc::new(Allocation {
+                        context: Rc::clone(&self.context),
+                        pointer,
+                        bytes: alloc_bytes,
+                        virtual_memory: None,
+                    }),
+                });
+            }
+        }
+        // Quantize pooled allocations (64 KiB..=24 MiB) into clean bucket sizes so
+        // varying mutable snapshot lengths reuse pooled buffers without fragmentation.
+        let alloc_bytes =
+            if self.context.pool_enabled.get() && (64 << 10..=24 << 20).contains(&bytes) {
+                let step = if bytes <= 1 << 20 {
+                    128 << 10
+                } else if bytes <= 4 << 20 {
+                    512 << 10
+                } else {
+                    2 << 20
+                };
+                let aligned = bytes.next_multiple_of(step);
+                if aligned <= self.remaining_device_bytes() {
+                    aligned
+                } else {
+                    bytes
+                }
+            } else {
+                bytes
+            };
+        if alloc_bytes > self.remaining_device_bytes() && self.pooled_device_bytes() > 0 {
+            self.trim_device_caches();
+        }
+        let alloc_bytes = if alloc_bytes > self.remaining_device_bytes() {
+            bytes
+        } else {
+            alloc_bytes
+        };
+        if alloc_bytes
+            > self
+                .context
+                .limits
+                .device_bytes
+                .saturating_sub(self.allocated_bytes())
         {
             return Err(format!(
-                "Ascend allocation {bytes} bytes exceeds remaining session budget {} bytes or is empty",
+                "Ascend allocation {alloc_bytes} bytes exceeds remaining session budget {} bytes or is empty",
                 self.context
                     .limits
                     .device_bytes
@@ -530,13 +748,19 @@ impl Session {
         }
         let _current = self.context.enter()?;
         let mut pointer = ptr::null_mut();
+        // SAFETY: Valid byte size and output slot. HUGE_FIRST=0 uses the
+        // device's large-page pool with normal-page fallback; NORMAL_ONLY
+        // exhausts the smaller normal-page pool before HBM is full.
+        let mut status = unsafe { (self.context.api.malloc)(&mut pointer, alloc_bytes, 0) };
+        if status != 0 && self.pooled_device_bytes() > 0 {
+            self.trim_device_caches();
+            // SAFETY: Same valid byte size and output slot after reclaiming pooled caches.
+            status = unsafe { (self.context.api.malloc)(&mut pointer, alloc_bytes, 0) };
+        }
         check(
-            // SAFETY: Valid byte size and output slot. HUGE_FIRST=0 uses the
-            // device's large-page pool with normal-page fallback; NORMAL_ONLY
-            // exhausts the smaller normal-page pool before HBM is full.
-            unsafe { (self.context.api.malloc)(&mut pointer, bytes, 0) },
+            status,
             &format!(
-                "allocate ACL device memory ({bytes} bytes, {} already allocated)",
+                "allocate ACL device memory ({alloc_bytes} bytes, {} already allocated)",
                 self.allocated_bytes()
             ),
         )?;
@@ -545,14 +769,14 @@ impl Session {
         }
         self.context
             .device_bytes
-            .set(self.allocated_bytes() + bytes);
+            .set(self.allocated_bytes() + alloc_bytes);
         Ok(Buffer {
             offset: 0,
             bytes,
             allocation: Rc::new(Allocation {
                 context: Rc::clone(&self.context),
                 pointer,
-                bytes,
+                bytes: alloc_bytes,
                 virtual_memory: None,
             }),
         })
@@ -774,6 +998,7 @@ impl Session {
                 "create ACL completion",
             )?;
         }
+        let seq = self.context.mark_dirty(stream);
         let result = enqueue(stream).and_then(|()| {
             check(
                 // SAFETY: Event and stream belong to this context, and retained
@@ -797,6 +1022,7 @@ impl Session {
             context: Rc::clone(&self.context),
             stream,
             event,
+            seq,
             complete: Cell::new(false),
             retained: RefCell::new(Some(retained)),
         });

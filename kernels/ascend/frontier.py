@@ -43,6 +43,8 @@ def tokens(rows, owners, drafts=16):
 
 
 def coordinates(rows, context, draft=0, storage=128, source=False):
+    blk = 16
+
     @T.prim_func
     def main(
         mapping: T.Tensor((rows, 8), "int32"),
@@ -61,62 +63,121 @@ def coordinates(rows, context, draft=0, storage=128, source=False):
         ring: T.Tensor((rows, 8), "int32"),
         premix: T.Tensor((rows, 8), "float32"),
     ):
-        with T.Kernel(T.ceildiv(rows, 2), is_npu=True) as (cid, vid):
-            row = cid * 2 + vid
-            b = T.alloc_ub((1, 64), "bfloat16")
-            sw = T.alloc_ub((1, 128), "int32")
-            rs = T.alloc_ub((1, 8), "int32")
-            mix = T.alloc_ub((1, 8), "float32")
-            if row < rows:
-                position = positions[row]
-                offset = mapping[row, 1]
-                base = position - offset
-                for plane in T.unroll(4):
-                    T.copy(rope[plane, position : position + 1, :], b)
-                    if plane == 0:
-                        T.copy(b, base_cos[row : row + 1, :])
-                    elif plane == 1:
-                        T.copy(b, base_sin[row : row + 1, :])
-                    elif plane == 2:
-                        T.copy(b, long_cos[row : row + 1, :])
-                    else:
-                        T.copy(b, long_sin[row : row + 1, :])
-                even = position // 2 * 2
-                T.copy(rope[2, even : even + 1, :], b)
-                T.copy(b, source_cos[row : row + 1, :])
-                T.copy(rope[3, even : even + 1, :], b)
-                T.copy(b, source_sin[row : row + 1, :])
-                rs[0, 0] = position
-                T.copy(rs[0, :1], slots[row : row + 1])
-                if draft != 0:
-                    rs[0, 0] = offset
-                else:
-                    rs[0, 0] = T.if_then_else(position % 2 == 1, position // 2, -1)
-                T.copy(rs[0, :1], c2_slots[row : row + 1])
-                first = T.max(0, base - 128) if draft != 0 else T.max(0, position - 127)
-                last = base if draft != 0 else position + 1
-                for lane in T.serial(128):
-                    previous = first + lane
-                    sw[0, lane] = T.if_then_else(
-                        previous < last, previous % storage if draft != 0 else previous, -1
-                    )
-                T.copy(sw, swa[row : row + 1, :])
-                if source:
-                    T.copy(sw, source_swa[row : row + 1, :])
-                for lane in T.serial(8):
-                    rs[0, lane] = 0
-                    mix[0, lane] = 0.0
-                rs[0, 0] = position
-                rs[0, 1] = 1
-                rs[0, 2] = T.if_then_else(offset == 0, -1, offset - 1)
-                rs[0, 3] = 1
-                rs[0, 4] = base + mapping[row, 2] - 1
-                rs[0, 5] = 1
-                mix[0, 0] = 1.0
-                T.copy(rs, ring[row : row + 1, :])
-                T.copy(mix, premix[row : row + 1, :])
+        with T.Kernel(20, is_npu=True) as (cid, vid):
+            with T.Scope("V"):
+                pos_blk = T.alloc_ub((blk,), "int32")
+                map_blk = T.alloc_ub((blk, 8), "int32")
+                slots_blk = T.alloc_ub((blk,), "int32")
+                c2_blk = T.alloc_ub((blk,), "int32")
+                ring_blk = T.alloc_ub((blk, 8), "int32")
+                mix_blk = T.alloc_ub((blk, 8), "float32")
+                b0 = T.alloc_ub((1, 64), "bfloat16")
+                b1 = T.alloc_ub((1, 64), "bfloat16")
+                b2 = T.alloc_ub((1, 64), "bfloat16")
+                b3 = T.alloc_ub((1, 64), "bfloat16")
+                b4 = T.alloc_ub((1, 64), "bfloat16")
+                b5 = T.alloc_ub((1, 64), "bfloat16")
+                lane_f = T.alloc_ub((1, 128), "float32")
+                prev_f = T.alloc_ub((1, 128), "float32")
+                sw_i = T.alloc_ub((1, 128), "int32")
+                neg1 = T.alloc_ub((1, 128), "float32")
+                mask = T.alloc_ub((1, 128), "uint8")
+                T.tile.createvecindex(lane_f, 0.0)
+                T.tile.fill(neg1, -1.0)
+                T.tile.fill(mix_blk, 0.0)
+                T.pipe_barrier("V")
+                for j in T.unroll(blk):
+                    mix_blk[j, 0] = 1.0
+                T.pipe_barrier("ALL")
+                aiv = cid * 2 + vid
+                n_chunks = T.ceildiv(rows, blk)
+                for c_idx in T.serial(T.ceildiv(T.max(0, n_chunks - aiv), 40)):
+                    chunk = aiv + c_idx * 40
+                    r0 = chunk * blk
+                    cnt = T.min(blk, rows - r0)
+                    T.copy(positions[r0 : r0 + cnt], pos_blk[:cnt])
+                    T.copy(mapping[r0 : r0 + cnt, :], map_blk[:cnt, :])
+                    T.set_flag("MTE2", "S", 0)
+                    T.wait_flag("MTE2", "S", 0)
+                    for j in T.serial(cnt):
+                        row = r0 + j
+                        position = pos_blk[j]
+                        offset = map_blk[j, 1]
+                        base = position - offset
+                        even = (position // 2) * 2
+                        T.copy(rope[0, position : position + 1, :], b0)
+                        T.copy(rope[1, position : position + 1, :], b1)
+                        T.copy(rope[2, position : position + 1, :], b2)
+                        T.copy(rope[3, position : position + 1, :], b3)
+                        T.copy(rope[2, even : even + 1, :], b4)
+                        T.copy(rope[3, even : even + 1, :], b5)
+                        T.set_flag("MTE2", "MTE3", 1)
+                        slots_blk[j] = position
+                        if draft != 0:
+                            c2_blk[j] = offset
+                        else:
+                            c2_blk[j] = T.if_then_else(position % 2 == 1, position // 2, -1)
+                        ring_blk[j, 0] = position
+                        ring_blk[j, 1] = 1
+                        ring_blk[j, 2] = T.if_then_else(offset == 0, -1, offset - 1)
+                        ring_blk[j, 3] = 1
+                        ring_blk[j, 4] = base + map_blk[j, 2] - 1
+                        ring_blk[j, 5] = 1
+                        ring_blk[j, 6] = 0
+                        ring_blk[j, 7] = 0
+                        first = T.max(0, base - 128) if draft != 0 else T.max(0, position - 127)
+                        last = base if draft != 0 else position + 1
+                        if draft == 0:
+                            T.tile.add(prev_f, lane_f, T.cast(first, "float32"))
+                            T.pipe_barrier("V")
+                            T.tile.compare(mask, prev_f, T.cast(last, "float32"), "LT")
+                            T.pipe_barrier("V")
+                            T.tile.select(prev_f, mask, prev_f, neg1, "VSEL_TENSOR_TENSOR_MODE")
+                            T.pipe_barrier("V")
+                            T.tile.cast(sw_i, prev_f, "CAST_RINT", 128)
+                            T.set_flag("V", "MTE3", 2)
+                        else:
+                            for lane in T.serial(128):
+                                previous = first + lane
+                                sw_i[0, lane] = T.if_then_else(
+                                    previous < last, previous % storage, -1
+                                )
+                            T.set_flag("S", "MTE3", 2)
+                        T.wait_flag("MTE2", "MTE3", 1)
+                        T.copy(b0, base_cos[row : row + 1, :])
+                        T.copy(b1, base_sin[row : row + 1, :])
+                        T.copy(b2, long_cos[row : row + 1, :])
+                        T.copy(b3, long_sin[row : row + 1, :])
+                        T.copy(b4, source_cos[row : row + 1, :])
+                        T.copy(b5, source_sin[row : row + 1, :])
+                        if draft == 0:
+                            T.wait_flag("V", "MTE3", 2)
+                        else:
+                            T.wait_flag("S", "MTE3", 2)
+                        T.copy(sw_i, swa[row : row + 1, :])
+                        if source:
+                            T.copy(sw_i, source_swa[row : row + 1, :])
+                        T.set_flag("MTE3", "MTE2", 1)
+                        T.wait_flag("MTE3", "MTE2", 1)
+                        if draft == 0:
+                            T.set_flag("MTE3", "V", 2)
+                            T.wait_flag("MTE3", "V", 2)
+                        else:
+                            T.set_flag("MTE3", "S", 2)
+                            T.wait_flag("MTE3", "S", 2)
+                    T.set_flag("S", "MTE3", 3)
+                    T.wait_flag("S", "MTE3", 3)
+                    T.copy(slots_blk[:cnt], slots[r0 : r0 + cnt])
+                    T.copy(c2_blk[:cnt], c2_slots[r0 : r0 + cnt])
+                    T.copy(ring_blk[:cnt, :], ring[r0 : r0 + cnt, :])
+                    T.copy(mix_blk[:cnt, :], premix[r0 : r0 + cnt, :])
+                    T.set_flag("MTE3", "S", 3)
+                    T.wait_flag("MTE3", "S", 3)
+                T.pipe_barrier("ALL")
 
-    return main
+    return main.with_attr("orinfer.explicit_sync", True).with_attr(
+        "orinfer.linear_allocation", True
+    )
 
 
 def embedding(rows, vocab, width):

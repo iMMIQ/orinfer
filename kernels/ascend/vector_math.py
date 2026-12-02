@@ -7,12 +7,18 @@ import tilelang.language as T
 def rsqrt_fp32(source, destination, correction):
     """Refine A2's hardware estimate twice; source and destination are disjoint."""
     T.tile.rsqrt(destination, source)
+    T.pipe_barrier("V")
     for _ in T.serial(2):
         T.tile.mul(correction, destination, destination)
+        T.pipe_barrier("V")
         T.tile.mul(correction, correction, source)
+        T.pipe_barrier("V")
         T.tile.mul(correction, correction, -0.5)
+        T.pipe_barrier("V")
         T.tile.add(correction, correction, 1.5)
+        T.pipe_barrier("V")
         T.tile.mul(destination, destination, correction)
+        T.pipe_barrier("V")
 
 
 @T.macro

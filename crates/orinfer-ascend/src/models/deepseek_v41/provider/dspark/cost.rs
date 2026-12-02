@@ -256,8 +256,8 @@ impl Model {
     pub fn profiled(&self, stage: Stage, block: usize, full: bool, work: Work) -> bool {
         let group = family(stage, block, full, work);
         self.cells
-            .iter()
-            .any(|(Key(f, rows, _, _), cell)| *f == group && *rows == work.rows && cell.prior > 0.)
+            .range(Key(group, work.rows, false, false)..=Key(group, work.rows, true, true))
+            .any(|(_, cell)| cell.prior > 0.)
     }
     /// True when a neighboring execution size in the same stage/mode already
     /// established hot calibration, so a single local observation suffices to
@@ -290,20 +290,45 @@ impl Model {
         } else {
             2
         };
-        self.cells.iter().any(|(Key(f, rows, replay, _), cell)| {
-            (!replay_only || *replay)
-                && f.0 == stage
-                && f.1 == 0
-                && (is_mixed_target || f.2 == full)
-                && f.3 == requested.3
-                && cell.time.samples() >= crate::mtp::adaptive::HOT_SAMPLES
-                && (*rows >= 128) == (work.rows >= 128)
-                && (is_mixed_target
-                    || (work.rows <= rows.saturating_mul(max_row_factor)
-                        && *rows <= work.rows.saturating_mul(max_row_factor)))
-                && f.4.ilog2().abs_diff(requested.4.ilog2()) <= max_ctx_diff
-                && f.5.abs_diff(requested.5) <= max_prefill_diff
-        })
+        let lo = Key(
+            Family(
+                stage,
+                0,
+                if is_mixed_target { false } else { full },
+                requested.3,
+                0,
+                0,
+            ),
+            0,
+            false,
+            false,
+        );
+        let hi = Key(
+            Family(
+                stage,
+                0,
+                if is_mixed_target { true } else { full },
+                requested.3,
+                usize::MAX,
+                usize::MAX,
+            ),
+            usize::MAX,
+            true,
+            true,
+        );
+        self.cells
+            .range(lo..=hi)
+            .any(|(Key(f, rows, replay, _), cell)| {
+                (!replay_only || *replay)
+                    && f.3 == requested.3
+                    && cell.time.samples() >= crate::mtp::adaptive::HOT_SAMPLES
+                    && (*rows >= 128) == (work.rows >= 128)
+                    && (is_mixed_target
+                        || (work.rows <= rows.saturating_mul(max_row_factor)
+                            && *rows <= work.rows.saturating_mul(max_row_factor)))
+                    && f.4.ilog2().abs_diff(requested.4.ilog2()) <= max_ctx_diff
+                    && f.5.abs_diff(requested.5) <= max_prefill_diff
+            })
     }
     /// Actual local observations; LRU eviction keeps the bounded surface able
     /// to learn new shapes even after filling 2048 entries.
@@ -355,15 +380,32 @@ impl Model {
         let requested = family(stage, block, full, work);
         // Select a context/prompt-work neighborhood before interpolating rows.
         let shared = !replay && self.shared_modes.contains(&(requested, work.rows));
+        if let Some(cell) = self.cells.get(&Key(requested, work.rows, replay, shared)) {
+            return Some(Prediction {
+                seconds: cell.mean(),
+                replay,
+                samples: cell.time.samples(),
+                observations: cell.time.observations(),
+                nearby: true,
+            });
+        }
+        let fam_lo = Key(
+            Family(stage, block, full, requested.3, 0, 0),
+            0,
+            false,
+            false,
+        );
+        let fam_hi = Key(
+            Family(stage, block, full, requested.3, usize::MAX, usize::MAX),
+            usize::MAX,
+            true,
+            true,
+        );
         let group = self
             .cells
-            .keys()
-            .filter(|Key(f, rows, mode, shared_mode)| {
-                f.0 == stage
-                    && f.1 == block
-                    && f.2 == full
-                    && f.3 == requested.3
-                    && *mode == replay
+            .range(fam_lo..=fam_hi)
+            .filter(|(Key(_, rows, mode, shared_mode), _)| {
+                *mode == replay
                     && *shared_mode == shared
                     // Native verification changes its execution strategy at
                     // 128 rows. Never interpolate across that boundary.
@@ -373,22 +415,19 @@ impl Model {
                     // batch; leave that cost unknown for bounded calibration.
                     && work.rows <= rows.saturating_mul(2)
             })
-            .min_by_key(|Key(f, rows, _, _)| {
+            .min_by_key(|(Key(f, rows, _, _), _)| {
                 (
                     rows.ilog2().abs_diff(work.rows.max(1).ilog2()) * 2
                         + f.4.ilog2().abs_diff(requested.4.ilog2()),
                     f.5.abs_diff(requested.5),
                 )
             })
-            .map(|Key(f, _, _, _)| *f)?;
+            .map(|(Key(f, _, _, _), _)| *f)?;
         let points = self
             .cells
-            .iter()
-            .filter(|(Key(f, rows, mode, shared_mode), _)| {
-                *f == group
-                    && *mode == replay
-                    && *shared_mode == shared
-                    && (*rows >= 128) == (work.rows >= 128)
+            .range(Key(group, 0, false, false)..=Key(group, usize::MAX, true, true))
+            .filter(|(Key(_, rows, mode, shared_mode), _)| {
+                *mode == replay && *shared_mode == shared && (*rows >= 128) == (work.rows >= 128)
             });
         let mut lower = None;
         let mut previous = None;
@@ -469,8 +508,13 @@ impl Model {
         comparable: bool,
     ) -> Option<f64> {
         let requested = family(stage, block, false, work);
+        let lo = (Family(stage, block, false, false, 0, 0), 0);
+        let hi = (
+            Family(stage, block, false, true, usize::MAX, usize::MAX),
+            usize::MAX,
+        );
         self.cold
-            .iter()
+            .range(lo..=hi)
             .filter(|((f, rows), c)| {
                 f.0 == stage
                     && f.1 == block

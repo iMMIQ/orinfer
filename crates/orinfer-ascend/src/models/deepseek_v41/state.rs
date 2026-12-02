@@ -3,7 +3,7 @@ use super::{Buffer, Kernel, Template, Worker, batch::Owner, get};
 use crate::artifact::{Dtype, Result, resolve_file};
 use crate::backend::ascend::{
     kernels::{Access, Spec},
-    runtime::{Session, Ticket},
+    runtime::{PagedPhysical, Session, Ticket},
 };
 use crate::backend::{
     kv,
@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::BTreeMap, ops::Range, path::Path, rc::Rc};
 
 /// Batched 20-AIC pointer-table D2D copy engine replacing per-span aclrtMemcpyAsync.
-/// Uses a 4-slot pointer-table ring so consecutive async copies do not stall on
+/// Uses an 8-slot pointer-table ring so consecutive async copies do not stall on
 /// host-side stream synchronization before reusing the device pointer buffer.
-const COPIER_RING_SLOTS: usize = 4;
+const COPIER_RING_SLOTS: usize = 8;
 
 pub(super) struct SpanCopier {
     template: Rc<Template>,
@@ -65,12 +65,11 @@ impl SpanCopier {
         let (capacity, chunk_bytes) = Self::preflight(base, manifest)?;
         let template = Template::load(session, &resolve_file(base, manifest)?)?;
         let work = session.allocate(capacity * 2 * 8)?;
-        let pointers = [
-            session.allocate(capacity * 3 * 8)?,
-            session.allocate(capacity * 3 * 8)?,
-            session.allocate(capacity * 3 * 8)?,
-            session.allocate(capacity * 3 * 8)?,
-        ];
+        let pointers: [Buffer; COPIER_RING_SLOTS] = (0..COPIER_RING_SLOTS)
+            .map(|_| session.allocate(capacity * 3 * 8))
+            .collect::<Result<Vec<_>>>()?
+            .try_into()
+            .map_err(|_| "SpanCopier ring allocation mismatch")?;
         let active = session.allocate(4)?;
         let mut work_bytes = Vec::with_capacity(capacity * 2 * 8);
         for i in 0..capacity {
@@ -95,7 +94,7 @@ impl SpanCopier {
             pointers,
             active,
             ring_cursor: std::cell::Cell::new(0),
-            ring_tickets: RefCell::new([None, None, None, None]),
+            ring_tickets: RefCell::new(std::array::from_fn(|_| None)),
             bindings: RefCell::new(BTreeMap::new()),
         })
     }
@@ -109,28 +108,35 @@ impl SpanCopier {
             return session.copy_many(copies);
         }
         let (spans, buffers) = session.prepare_copy_many(copies)?;
-        if spans.iter().any(|&(src, dst, bytes)| {
-            !bytes.is_multiple_of(16)
-                || !(src as usize).is_multiple_of(16)
-                || !(dst as usize).is_multiple_of(16)
-        }) {
-            return session.copy_many(copies);
-        }
-        let mut chunks = Vec::with_capacity(spans.len());
-        for &(src, dst, bytes) in &spans {
-            let mut offset = 0usize;
-            while offset < bytes {
-                let n = self.chunk_bytes.min(bytes - offset);
-                chunks.push((
-                    (n / 4) as u64,
-                    (src as usize + offset) as u64,
-                    (dst as usize + offset) as u64,
-                ));
-                offset += n;
+        // Partition into 16-byte-aligned spans handled by the batched SpanCopier
+        // kernel and any small unaligned tail spans (e.g. odd-length key_scale)
+        // so a handful of unaligned spans never demotes 100+ spans to serial copies.
+        let mut aligned_chunks = Vec::with_capacity(spans.len());
+        let mut unaligned = Vec::new();
+        for (copy, &(src, dst, bytes)) in copies.iter().zip(&spans) {
+            if bytes.is_multiple_of(16)
+                && (src as usize).is_multiple_of(16)
+                && (dst as usize).is_multiple_of(16)
+            {
+                let mut offset = 0usize;
+                while offset < bytes {
+                    let n = self.chunk_bytes.min(bytes - offset);
+                    aligned_chunks.push((
+                        (n / 4) as u64,
+                        (src as usize + offset) as u64,
+                        (dst as usize + offset) as u64,
+                    ));
+                    offset += n;
+                }
+            } else {
+                unaligned.push(copy.clone());
             }
         }
+        if aligned_chunks.len() < 16 {
+            return session.copy_many(copies);
+        }
         let mut last = None;
-        for batch in chunks.chunks(self.capacity) {
+        for batch in aligned_chunks.chunks(self.capacity) {
             let m = batch.len().div_ceil(2);
             let mut table = Vec::with_capacity(m * 2 * 24);
             for &(words, src, dst) in batch {
@@ -174,6 +180,9 @@ impl SpanCopier {
             let ticket = kernel.enqueue_retaining(session, buffers.clone())?;
             self.ring_tickets.borrow_mut()[slot] = Some(ticket.clone());
             last = Some(ticket);
+        }
+        if !unaligned.is_empty() {
+            last = Some(session.copy_many(&unaligned)?);
         }
         last.ok_or_else(|| "ACL device copy batch is empty".into())
     }
@@ -553,7 +562,6 @@ fn publish_shared(
             .and_modify(|end| *end = (*end).max(p.range.offset + p.range.bytes))
             .or_insert(p.range.offset + p.range.bytes);
     }
-    session.synchronize()?;
     let mut pieces = vec![];
     for (name, end) in extents {
         for (allocation, range, source) in session.publish_kv(&get(buffers, name)?, end)? {
@@ -580,13 +588,19 @@ pub(super) struct DeviceBuffer {
     bytes: usize,
 }
 impl DeviceBuffer {
-    fn native(&self) -> Result<Buffer> {
-        self.allocation
+    fn native(&self, session: &Session) -> Result<Buffer> {
+        let native = self
+            .allocation
             .native
             .as_ref()
-            .and_then(|b| b.downcast_ref::<Buffer>())
-            .ok_or("Foreign A2 snapshot backing")?
-            .slice(self.source, self.bytes)
+            .ok_or("Foreign A2 snapshot backing")?;
+        if let Some(buf) = native.downcast_ref::<Buffer>() {
+            buf.slice(self.source, self.bytes)
+        } else if let Some(paged) = native.downcast_ref::<PagedPhysical>() {
+            paged.ensure_buffer(session)?.slice(self.source, self.bytes)
+        } else {
+            Err("Foreign A2 snapshot backing".into())
+        }
     }
     fn shared_piece(&self, name: &str, offset: usize) -> SharedPiece {
         SharedPiece {
@@ -693,7 +707,8 @@ impl Snapshot {
         // already idle, and finally enqueue SpanCopier asynchronously on the
         // 4-slot ring so publish_shared's synchronize() never blocks on copies.
         let prepared_bank = if !pending.is_empty() {
-            let bank = session.allocate(bytes.checked_add(255).ok_or("Snapshot size overflow")?)?;
+            let bank = session
+                .allocate_snapshot_bank(bytes.checked_add(255).ok_or("Snapshot size overflow")?)?;
             let base = (bank.pointer() as usize).div_ceil(256) * 256 - bank.pointer() as usize;
             let allocation = session.snapshot_allocation(&bank, kv::checkpoint_id(bank_id)?)?;
             let mut copies = Vec::with_capacity(pending.len());
@@ -734,7 +749,12 @@ impl Snapshot {
             .map(|p| (p.bank_id, p.buffer.host_capacity()))
             .collect()
     }
-    fn restore_kv(&self, session: &Session, buffers: &BTreeMap<String, Buffer>) -> Result<()> {
+    /// Exact `(unmaps, maps)` VMM page transition count if `self` is restored onto `buffers`.
+    pub(super) fn kv_restore_cost<'a>(
+        &self,
+        buffers: &BTreeMap<String, Buffer>,
+        growth_names: impl Iterator<Item = &'a str>,
+    ) -> (usize, usize) {
         let mut groups = BTreeMap::<&str, Vec<SharedPiece>>::new();
         for piece in &self.pieces {
             if piece.buffer.allocation.handle.is_some() {
@@ -744,14 +764,63 @@ impl Snapshot {
                     .push(piece.buffer.shared_piece(&piece.name, piece.offset));
             }
         }
-        if groups.is_empty() {
+        let mut unmaps = 0usize;
+        let mut maps = 0usize;
+        for name in growth_names {
+            if let Some(pieces) = groups.get(name) {
+                if let Some(buffer) = buffers.get(name) {
+                    let (u, m) = buffer.kv_restore_cost(pieces);
+                    unmaps += u;
+                    maps += m;
+                } else {
+                    maps += pieces.len();
+                }
+            } else if let Some(buffer) = buffers.get(name) {
+                let (u, m) = buffer.kv_restore_cost(&[]);
+                unmaps += u;
+                maps += m;
+            }
+        }
+        (unmaps, maps)
+    }
+    fn restore_kv<'a>(
+        &'a self,
+        session: &Session,
+        buffers: &BTreeMap<String, Buffer>,
+        growth_names: impl Iterator<Item = &'a str>,
+    ) -> Result<()> {
+        let mut groups = BTreeMap::<&str, Vec<SharedPiece>>::new();
+        for piece in &self.pieces {
+            if piece.buffer.allocation.handle.is_some() {
+                groups
+                    .entry(&piece.name)
+                    .or_default()
+                    .push(piece.buffer.shared_piece(&piece.name, piece.offset));
+            }
+        }
+        let mut uncovered = Vec::new();
+        for name in growth_names {
+            if !groups.contains_key(name)
+                && let Some(buffer) = buffers.get(name)
+                && buffer.has_mapped_pages()
+            {
+                uncovered.push(buffer.clone());
+            }
+        }
+        if uncovered.is_empty() && groups.is_empty() {
             return Ok(());
         }
-        if groups
-            .keys()
-            .any(|name| buffers.get(*name).is_some_and(Buffer::has_mapped_pages))
-        {
+        let needs_sync = !uncovered.is_empty()
+            || groups.iter().any(|(name, pieces)| {
+                buffers
+                    .get(*name)
+                    .is_some_and(|buffer| buffer.kv_restore_needs_unmap(pieces))
+            });
+        if needs_sync {
             session.synchronize()?;
+        }
+        if !uncovered.is_empty() {
+            session.release_pages_many(&uncovered)?;
         }
         for (name, pieces) in groups {
             session.restore_kv(&get(buffers, name)?, &pieces)?;
@@ -760,7 +829,7 @@ impl Snapshot {
     }
     #[cfg(test)]
     fn restore_into(&self, session: &Session, buffers: &BTreeMap<String, Buffer>) -> Result<()> {
-        self.restore_kv(session, buffers)?;
+        self.restore_kv(session, buffers, std::iter::empty())?;
         self.grow_restored(session, buffers)?;
         self.restore_mutable_into(session, None, buffers)
     }
@@ -786,7 +855,7 @@ impl Snapshot {
             .filter(|p| p.buffer.allocation.handle.is_none())
             .map(|p| {
                 Ok((
-                    p.buffer.native()?,
+                    p.buffer.native(session)?,
                     0,
                     get(buffers, &p.name)?,
                     p.offset,
@@ -829,7 +898,7 @@ fn grow_restored<'a>(
 }
 
 impl Worker {
-    pub(super) fn release_owner(&mut self, id: usize) -> Result<()> {
+    pub(super) fn release_owner(&mut self, id: usize, snapshot_id: Option<u64>) -> Result<()> {
         if let Some(inputs) = &mut self.device_inputs {
             inputs.invalidate(id)?;
         }
@@ -845,17 +914,77 @@ impl Worker {
                 .keys()
                 .map(|name| get(&owner.buffers, name))
                 .collect::<Result<Vec<_>>>()?;
-            self.session.release_pages_many(&kv_buffers)?;
-            if let Some(bank) = owner.bank {
-                const MAX_IDLE_OWNERS: usize = 16;
-                let runtime = self.batch.as_mut().unwrap();
-                if runtime.idle_owners.len() < MAX_IDLE_OWNERS.min(runtime.contract.owners) {
-                    runtime.idle_owners.push(super::batch::IdleOwner {
-                        bank,
+            const MAX_IDLE_OWNERS: usize = 16;
+            let pool_accepts = owner.bank.is_some() && {
+                let runtime = self.batch.as_ref().unwrap();
+                runtime.idle_owners.len() < MAX_IDLE_OWNERS.min(runtime.contract.owners)
+            };
+            if pool_accepts && snapshot_id.is_some() {
+                // Keep zero-copy shared prefix aliases mapped on idle owners so
+                // returning turns skip VMM unmap/remap syscalls for shared pages.
+                self.session.release_private_pages_many(&kv_buffers)?;
+                let has_shared = kv_buffers.iter().any(Buffer::has_mapped_pages);
+                self.batch
+                    .as_mut()
+                    .unwrap()
+                    .idle_owners
+                    .push(super::batch::IdleOwner {
+                        bank: owner.bank.unwrap(),
                         buffers: owner.buffers,
+                        snapshot_id: has_shared.then_some(snapshot_id).flatten(),
                     });
-                }
+            } else if pool_accepts {
+                self.session.release_pages_many(&kv_buffers)?;
+                self.batch
+                    .as_mut()
+                    .unwrap()
+                    .idle_owners
+                    .push(super::batch::IdleOwner {
+                        bank: owner.bank.unwrap(),
+                        buffers: owner.buffers,
+                        snapshot_id: None,
+                    });
+            } else {
+                // Physical bank is freed immediately; recycle the 0-byte VMM VA
+                // reservations so future owner admissions avoid ~60ms reserves.
+                self.recycle_vmm_set(owner.buffers)?;
             }
+        }
+        Ok(())
+    }
+    /// Release any shared VMM aliases on idle owners whose snapshot was evicted
+    /// or whose backing physical allocations have no other remaining holders.
+    pub(super) fn prune_orphaned_idle_pages(
+        &mut self,
+        evicted: &std::collections::BTreeSet<u64>,
+    ) -> Result<()> {
+        let Some(runtime) = self.batch.as_mut() else {
+            return Ok(());
+        };
+        let mut to_release = Vec::new();
+        for idle in &mut runtime.idle_owners {
+            let targeted = idle
+                .snapshot_id
+                .is_some_and(|snapshot| evicted.contains(&snapshot));
+            let orphaned = targeted
+                || self.growth.keys().any(|name| {
+                    idle.buffers
+                        .get(name)
+                        .is_some_and(Buffer::has_orphaned_shared_pages)
+                });
+            if orphaned {
+                for name in self.growth.keys() {
+                    if let Some(buffer) = idle.buffers.get(name)
+                        && buffer.has_mapped_pages()
+                    {
+                        to_release.push(buffer.clone());
+                    }
+                }
+                idle.snapshot_id = None;
+            }
+        }
+        if !to_release.is_empty() {
+            self.session.release_pages_many(&to_release)?;
         }
         Ok(())
     }
@@ -948,7 +1077,38 @@ impl Worker {
             .copied()
             .unwrap_or(0);
         let (device_free, session_free) = if incoming != 0 {
-            self.available_memory()?
+            let alloc_bytes = plan
+                .bytes
+                .checked_add(255)
+                .ok_or("Snapshot size overflow")?;
+            let req = super::memory::Requirement::snapshot(incoming)?;
+            let fast = if incoming <= max_incoming_bytes
+                && let Some(cached_hbm) = self
+                    .session
+                    .cached_hbm_free_conservative(std::time::Duration::from_millis(500))
+            {
+                let held = self.held_future_bytes()?;
+                let pooled = self.session.pooled_device_bytes();
+                let est_dev = cached_hbm.saturating_add(pooled).saturating_sub(held);
+                let sess_free = self
+                    .session
+                    .remaining_device_bytes()
+                    .saturating_add(pooled)
+                    .saturating_sub(held);
+                let margin = if self.session.has_pooled_buffer(alloc_bytes) {
+                    256 << 20
+                } else {
+                    512 << 20
+                };
+                (est_dev >= req.device.saturating_add(margin) && sess_free >= req.session)
+                    .then_some((est_dev, sess_free))
+            } else {
+                None
+            };
+            match fast {
+                Some(pair) => pair,
+                None => self.available_memory()?,
+            }
         } else {
             (usize::MAX, usize::MAX)
         };
@@ -985,17 +1145,20 @@ impl Worker {
             .get(&id)
             .ok_or("Unknown A2 owner")?
             .clean;
-        if !clean {
-            self.reset_owner(id)?;
-        }
         {
             let runtime = self.batch.as_ref().ok_or("Missing A2 runtime")?;
             snapshot.restore_kv(
                 &self.session,
                 &runtime.owners.get(&id).ok_or("Unknown owner")?.buffers,
+                self.growth.keys().map(String::as_str),
             )?;
         }
         self.grow_owner_readonly(id, snapshot.history.len())?;
+        // Run async reset_owner AFTER VMM restore/growth so restore_kv's fence
+        // never stalls on reset_owner's memset before mutable snapshot copies.
+        if !clean {
+            self.reset_owner(id)?;
+        }
         let runtime = self.batch.as_mut().ok_or("Missing A2 batch runtime")?;
         let owner = runtime.owners.get_mut(&id).ok_or("Unknown A2 owner")?;
         snapshot.restore_mutable_into(&self.session, self.span_copier.as_ref(), &owner.buffers)?;

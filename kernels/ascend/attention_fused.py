@@ -420,7 +420,7 @@ def selected_int8(
         if balanced
         else (T.ceildiv(rows, rows_per_cta) if grouped else rows)
     )
-    use_explicit_cube_pipe = (
+    use_explicit_cube_pipe_h64 = (
         balanced
         and cross_row_pipe
         and direct_bf16
@@ -431,21 +431,54 @@ def selected_int8(
         and dma_scales
         and tile_d == 128
         and pv_l0_k == 128
+        and dimension == 512
+        and tile_k == 128
         and (not compressed or long_selected == 512)
     )
-    if use_explicit_cube_pipe:
+    use_explicit_cube_pipe_h8 = (
+        balanced
+        and direct_bf16
+        and not staged_swa
+        and heads == 8
+        and tile_slots == 32
+        and softmax_heads == 4
+        and dma_scales
+        and tile_d == 256
+        and pv_l0_k == 64
+        and dimension == 512
+        and tile_k == 128
+        and compressed
+        and not reuse_long
+        and long_selected == 512
+    )
+    use_explicit_cube_pipe = use_explicit_cube_pipe_h64 or use_explicit_cube_pipe_h8
+    use_row_cube_pipe = (
+        not balanced
+        and rows_per_cta == 1
+        and direct_bf16
+        and not staged_swa
+        and heads == 8
+        and tile_slots == 32
+        and softmax_heads == 4
+        and dma_scales
+        and tile_d == 256
+        and pv_l0_k == 64
+        and dimension == 512
+        and tile_k == 128
+        and (not compressed or long_selected == 512)
+    )
+    if use_explicit_cube_pipe or use_row_cube_pipe:
         from tilelang import tvm
 
         n_slots = selected // tile_k
-        pv_kl0 = 64
-        pv_ksteps = selected // pv_kl0
         pv_tile_d = 256
+        qk_kl0 = 64 if heads == 8 else 128
 
         def _qk_mma(q_l1, k_l1, sc_acc):
             return tvm.tir.call_intrin(
                 "handle",
                 tvm.ir.Op.get("tl.ascend_mma"),
-                f"orinfer_mma_pipe<bfloat16_t, float, {padded_heads}, {tile_k}, {dimension}, 128, 1>",
+                f"orinfer_mma_pipe<bfloat16_t, float, {padded_heads}, {tile_k}, {dimension}, {qk_kl0}, 1>",
                 q_l1.access_ptr("r"),
                 k_l1.access_ptr("r"),
                 sc_acc.access_ptr("rw"),
@@ -453,11 +486,35 @@ def selected_int8(
                 0,
             )
 
-        def _pv_mma(p_l1, v_l1, out_acc, k_idx):
+        def _qk_load_q(q_l1, k_l1, sc_acc):
             return tvm.tir.call_intrin(
                 "handle",
                 tvm.ir.Op.get("tl.ascend_mma"),
-                f"orinfer_mma_pv<bfloat16_t, float, {padded_heads}, {pv_tile_d}, {selected}, {pv_kl0}, {pv_ksteps}>",
+                f"orinfer_qk_load_q_l0a<{padded_heads}, {dimension}>",
+                q_l1.access_ptr("r"),
+                k_l1.access_ptr("r"),
+                sc_acc.access_ptr("rw"),
+                0,
+                0,
+            )
+
+        def _qk_mma_res(q_l1, k_l1, sc_acc, sl_idx):
+            return tvm.tir.call_intrin(
+                "handle",
+                tvm.ir.Op.get("tl.ascend_mma"),
+                f"orinfer_qk_mma_l0a_res<{padded_heads}, {tile_k}, {dimension}, {n_slots}>",
+                q_l1.access_ptr("r"),
+                k_l1.access_ptr("r"),
+                sc_acc.access_ptr("rw"),
+                sl_idx,
+                0,
+            )
+
+        def _pv_shared(p_l1, v_l1, out_acc, k_idx):
+            return tvm.tir.call_intrin(
+                "handle",
+                tvm.ir.Op.get("tl.ascend_mma"),
+                f"orinfer_pv128_dual_shared_l0a<{padded_heads}, {selected}, {n_slots}>",
                 p_l1.access_ptr("r"),
                 v_l1.access_ptr("r"),
                 out_acc.access_ptr("rw"),
@@ -465,208 +522,867 @@ def selected_int8(
                 0,
             )
 
-        @T.macro
-        def _decode_values_sync(q, half_values, values, half_scales, scale, broadcast, y, groups):
-            output_groups = _contiguous_view(y, (groups, 64))
-            for part in T.serial(groups // 128):
-                first = part * 128
-                T.tile.cast(half_values, q[first : first + 128, :], "CAST_NONE", 128 * 64)
-                T.tile.cast(scale, half_scales[first : first + 128, :], "CAST_NONE", 128)
-                T.pipe_barrier("V")
-                T.tile.cast(values, half_values, "CAST_NONE", 128 * 64)
-                T.tile.broadcast(broadcast, scale)
-                T.pipe_barrier("V")
-                T.tile.mul(values, values, broadcast)
-                T.pipe_barrier("V")
-                T.tile.cast(output_groups[first : first + 128, :], values, "CAST_RINT", 128 * 64)
-                T.pipe_barrier("V")
+        def _pv_mma_dual(p_l1, v_l1, out_acc, k_idx, d_idx):
+            return tvm.tir.call_intrin(
+                "handle",
+                tvm.ir.Op.get("tl.ascend_mma"),
+                f"orinfer_mma_pv128_dual<{padded_heads}, {selected}, {n_slots}>",
+                p_l1.access_ptr("r"),
+                v_l1.access_ptr("r"),
+                out_acc.access_ptr("rw"),
+                k_idx,
+                d_idx,
+            )
+
+        dec_tile_slots = 16
+        dec_groups = dec_tile_slots * 8
+        need_long_gather = compressed and (not reuse_long)
+        overlap_reuse = compressed and reuse_long and n_slots > 1
+        half_produced = produced // 2
 
         @T.macro
-        def _gather_tile_sync(
+        def _decode_128_pp(q_pp, half_values, values, hs_pp, scale, broadcast, dec_grp_pp, db):
+            T.tile.cast(half_values, q_pp[db, :, :], "CAST_NONE", 128 * 64)
+            T.tile.cast(scale, hs_pp[db, :, :], "CAST_NONE", 128)
+            T.pipe_barrier("V")
+            T.tile.cast(values, half_values, "CAST_NONE", 128 * 64)
+            T.tile.broadcast(broadcast, scale)
+            T.pipe_barrier("V")
+            T.tile.mul(values, values, broadcast)
+            T.pipe_barrier("V")
+            T.tile.cast(dec_grp_pp[db, :, :], values, "CAST_RINT", 128 * 64)
+            T.pipe_barrier("V")
+
+        @T.macro
+        def _gather_swa_hoisted_pp(
             swa,
-            swa_scales,
-            long_kv,
-            long_scales,
-            swa_indices,
-            long_indices,
-            out,
-            mask,
-            q,
-            zeros,
-            half_values,
-            values,
-            half_scales,
-            scale,
-            broadcast,
-            y,
-            flag,
-            contiguous,
-            slot_indices,
-            scale_packets,
-            scale_lanes,
-            scale_blocks,
-            scale_indices,
-            scale_addresses,
-            row,
-            first,
+            flat_swa,
+            flat_scales,
+            my_idx,
+            q_pp,
+            zeros_pp,
+            hs_pp,
+            hs_flat_pp,
+            contig_pp,
+            spkt_pp,
+            idx_off,
+            buf,
         ):
-            flat_swa = _contiguous_view(swa, (storage * 8, 64))
-            flat_scales = _contiguous_view(swa_scales, (storage * 8,))
-            packed_scales = _contiguous_view(half_scales, (decode_groups,))
-            flat_long_scales = _contiguous_view(long_scales, (compressed_capacity * 8,))
-            contiguous[0] = 0
-            if first < 128:
-                T.copy(swa_indices[row, first : first + tile_slots], slot_indices)
-                T.set_flag("MTE2", "S", 5)
-                T.wait_flag("MTE2", "S", 5)
-                first_source = slot_indices[0]
-                if (
-                    first_source >= 0
-                    and first_source + tile_slots <= capacity
-                    and first_source % storage + tile_slots <= storage
-                ):
-                    contiguous[0] = 1
-                    for lane in T.serial(1, tile_slots):
-                        if slot_indices[lane] != first_source + lane:
-                            contiguous[0] = 0
-                if contiguous[0] != 0:
-                    source_begin = first_source % storage
-                    T.copy(flat_swa[source_begin * 8 : (source_begin + tile_slots) * 8, :], q)
-                    T.copy(
-                        flat_scales[source_begin * 8 : (source_begin + tile_slots) * 8],
-                        packed_scales,
-                    )
-                    T.tile.fill(flag, 0)
-                else:
-                    T.tile.fill(zeros, 0)
-                    T.tile.fill(half_scales, 0.0)
-                    T.tile.fill(scale_packets, 0.0)
+            contig_pp[buf, 0] = 0
+            fs = my_idx[idx_off]
+            if (
+                fs >= 0
+                and fs + dec_tile_slots <= capacity
+                and fs % storage + dec_tile_slots <= storage
+            ):
+                contig_pp[buf, 0] = 1
+                for lane in T.serial(1, dec_tile_slots):
+                    if my_idx[idx_off + lane] != fs + lane:
+                        contig_pp[buf, 0] = 0
+            if contig_pp[buf, 0] != 0:
+                sb = fs % storage
+                T.copy(flat_swa[sb * 8 : (sb + dec_tile_slots) * 8, :], q_pp[buf, :, :])
+                T.copy(flat_scales[sb * 8 : (sb + dec_tile_slots) * 8], hs_flat_pp[buf, :])
+            else:
+                contig_pp[buf, 1] = 0
+                for lane in T.serial(dec_tile_slots):
+                    src_i = my_idx[idx_off + lane]
+                    if src_i < 0 or src_i >= capacity:
+                        contig_pp[buf, 1] = 1
+                if contig_pp[buf, 1] != 0:
+                    T.tile.fill(zeros_pp[buf, :, :], 0)
+                    T.tile.fill(hs_pp[buf, :, :], 0.0)
+                    T.tile.fill(spkt_pp[buf, :], 0.0)
                     T.set_flag("V", "MTE2", 5)
                     T.wait_flag("V", "MTE2", 5)
-            else:
-                T.tile.fill(zeros, 0)
-                T.tile.fill(half_scales, 0.0)
-                T.tile.fill(scale_packets, 0.0)
-                T.copy(long_indices[row, first - 128 : first - 128 + tile_slots], slot_indices)
-                T.set_flag("MTE2", "S", 5)
-                T.wait_flag("MTE2", "S", 5)
-                T.set_flag("V", "MTE2", 5)
-                T.wait_flag("V", "MTE2", 5)
-            if contiguous[0] == 0:
-                for lane in T.serial(tile_slots):
-                    slot = first + lane
-                    flag[lane] = -1
-                    source = slot_indices[lane]
-                    if slot < 128:
-                        if source >= 0 and source < capacity:
-                            T.copy(swa[source % storage, :, :], q[lane * 8 : (lane + 1) * 8, :])
-                            T.copy(
-                                flat_scales[(source % storage) * 8 : (source % storage + 1) * 8],
-                                scale_packets[lane * 16 : lane * 16 + 8],
-                            )
-                            flag[lane] = 0
-                    else:
-                        if compressed:
-                            if source >= 0 and source < compressed_capacity:
-                                T.copy(long_kv[source, :, :], q[lane * 8 : (lane + 1) * 8, :])
-                                T.copy(
-                                    flat_long_scales[source * 8 : (source + 1) * 8],
-                                    scale_packets[lane * 16 : lane * 16 + 8],
-                                )
-                                flag[lane] = 0
-            T.set_flag("MTE2", "V", 5)
-            T.wait_flag("MTE2", "V", 5)
-            if contiguous[0] == 0:
-                T.tile.createvecindex(scale_lanes, 0.0)
-                T.pipe_barrier("V")
-                T.tile.mul(scale_blocks, scale_lanes, 0.125)
-                T.pipe_barrier("V")
-                T.tile.cast(scale_indices, scale_blocks, "CAST_FLOOR", decode_groups)
-                T.pipe_barrier("V")
-                T.tile.cast(scale_blocks, scale_indices, "CAST_NONE", decode_groups)
-                T.pipe_barrier("V")
-                T.tile.mul(scale_blocks, scale_blocks, 8.0)
-                T.pipe_barrier("V")
-                T.tile.add(scale_lanes, scale_lanes, scale_blocks)
-                T.pipe_barrier("V")
-                T.tile.mul(scale_lanes, scale_lanes, 2.0)
-                T.pipe_barrier("V")
-                T.tile.cast(scale_indices, scale_lanes, "CAST_RINT", decode_groups)
-                T.pipe_barrier("V")
-                T.reinterpretcast(scale_addresses, scale_indices, "uint32_t")
-                T.tile.gather(packed_scales, scale_packets, scale_addresses, 0)
-                T.pipe_barrier("V")
-            _decode_values_sync(
-                q, half_values, values, half_scales, scale, broadcast, y, decode_groups
-            )
-            T.set_flag("V", "MTE3", 5)
-            T.set_flag("S", "MTE3", 5)
-            T.wait_flag("V", "MTE3", 5)
-            T.wait_flag("S", "MTE3", 5)
-            T.copy(y, out[row, first : first + tile_slots, :])
-            T.copy(flag[:tile_slots], mask[row, first : first + tile_slots])
-            T.set_flag("MTE3", "V", 5)
-            T.set_flag("MTE3", "S", 5)
-            T.set_flag("MTE3", "MTE2", 5)
-            T.wait_flag("MTE3", "V", 5)
-            T.wait_flag("MTE3", "S", 5)
-            T.wait_flag("MTE3", "MTE2", 5)
+                for lane in T.serial(dec_tile_slots):
+                    src_i = my_idx[idx_off + lane]
+                    if src_i >= 0 and src_i < capacity:
+                        T.copy(
+                            swa[src_i % storage, :, :],
+                            q_pp[buf, lane * 8 : (lane + 1) * 8, :],
+                        )
+                for lane in T.serial(dec_tile_slots):
+                    src_i = my_idx[idx_off + lane]
+                    if src_i >= 0 and src_i < capacity:
+                        T.copy(
+                            flat_scales[(src_i % storage) * 8 : (src_i % storage + 1) * 8],
+                            spkt_pp[buf, lane * 16 : lane * 16 + 8],
+                        )
 
         @T.macro
-        def _softmax_head_tile_sync(
-            scores,
-            sink,
-            probabilities,
-            ws_row,
-            head,
-            x,
-            mask,
-            maximum,
-            denominator,
-            sink_value,
-            p,
-            expanded,
+        def _gather_long_hoisted_pp(
+            long_kv,
+            flat_long,
+            flat_long_scales,
+            my_idx,
+            q_pp,
+            zeros_pp,
+            hs_pp,
+            hs_flat_pp,
+            contig_pp,
+            spkt_pp,
+            idx_off,
+            buf,
         ):
-            T.copy(scores[ws_row, head : head + softmax_heads, :], x)
-            T.copy(sink[head : head + softmax_heads], sink_value[:, 0])
-            T.set_flag("MTE2", "V", 6)
-            T.wait_flag("MTE2", "V", 6)
-            T.tile.mul(x, x, dimension**-0.5)
-            T.pipe_barrier("V")
-            T.tile.select(x, mask, x, -T.infinity("float32"), "VSEL_TENSOR_SCALAR_MODE")
-            T.pipe_barrier("V")
-            T.reduce_max(x, maximum, dim=1)
-            T.pipe_barrier("V")
-            T.tile.max(maximum, maximum, sink_value)
-            T.pipe_barrier("V")
-            T.tile.broadcast(expanded, maximum)
-            T.pipe_barrier("V")
-            T.tile.sub(x, x, expanded)
-            T.pipe_barrier("V")
-            T.tile.exp(x, x)
-            T.pipe_barrier("V")
-            T.reduce_sum(x, denominator, dim=1)
-            T.tile.sub(sink_value, sink_value, maximum)
-            T.pipe_barrier("V")
-            T.tile.exp(sink_value, sink_value)
-            T.pipe_barrier("V")
-            T.tile.add(denominator, denominator, sink_value)
-            T.set_flag("V", "S", 6)
-            T.wait_flag("V", "S", 6)
-            for lane in T.serial(softmax_heads):
-                T.tile.div(x[lane : lane + 1, :], x[lane : lane + 1, :], denominator[lane, 0])
-            T.pipe_barrier("V")
-            T.tile.cast(p, x, "CAST_RINT", softmax_heads * selected)
-            T.set_flag("V", "MTE3", 6)
-            T.wait_flag("V", "MTE3", 6)
-            T.copy(p, probabilities[ws_row, head : head + softmax_heads, :])
-            T.set_flag("MTE3", "V", 6)
-            T.set_flag("V", "MTE2", 6)
-            T.wait_flag("MTE3", "V", 6)
-            T.wait_flag("V", "MTE2", 6)
+            contig_pp[buf, 0] = 0
+            fs = my_idx[idx_off]
+            if fs >= 0 and fs + dec_tile_slots <= compressed_capacity:
+                contig_pp[buf, 0] = 1
+                for lane in T.serial(1, dec_tile_slots):
+                    if my_idx[idx_off + lane] != fs + lane:
+                        contig_pp[buf, 0] = 0
+            if contig_pp[buf, 0] != 0:
+                T.copy(flat_long[fs * 8 : (fs + dec_tile_slots) * 8, :], q_pp[buf, :, :])
+                T.copy(flat_long_scales[fs * 8 : (fs + dec_tile_slots) * 8], hs_flat_pp[buf, :])
+            else:
+                contig_pp[buf, 1] = 0
+                for lane in T.serial(dec_tile_slots):
+                    src_i = my_idx[idx_off + lane]
+                    if src_i < 0 or src_i >= compressed_capacity:
+                        contig_pp[buf, 1] = 1
+                if contig_pp[buf, 1] != 0:
+                    T.tile.fill(zeros_pp[buf, :, :], 0)
+                    T.tile.fill(hs_pp[buf, :, :], 0.0)
+                    T.tile.fill(spkt_pp[buf, :], 0.0)
+                    T.set_flag("V", "MTE2", 5)
+                    T.wait_flag("V", "MTE2", 5)
+                for lane in T.serial(dec_tile_slots):
+                    src_i = my_idx[idx_off + lane]
+                    if src_i >= 0 and src_i < compressed_capacity:
+                        T.copy(
+                            long_kv[src_i, :, :],
+                            q_pp[buf, lane * 8 : (lane + 1) * 8, :],
+                        )
+                for lane in T.serial(dec_tile_slots):
+                    src_i = my_idx[idx_off + lane]
+                    if src_i >= 0 and src_i < compressed_capacity:
+                        T.copy(
+                            flat_long_scales[src_i * 8 : (src_i + 1) * 8],
+                            spkt_pp[buf, lane * 16 : lane * 16 + 8],
+                        )
 
+        if use_explicit_cube_pipe:
+            # 4-stage decoupled Cube/Vector pipeline for heads=64 non-reuse / SWA-only variants
+            # with single-expansion double-buffered gather and dual-L0C PV.
+            @T.prim_func
+            def main_decoupled_wave5(
+                query: T.Tensor((rows, heads, dimension), "bfloat16"),
+                swa: T.Tensor((storage, 8, 64), "int8"),
+                swa_scales: T.Tensor((storage, 8), "float16"),
+                long_kv: T.Tensor((compressed_capacity, 8, 64), "int8"),
+                long_scales: T.Tensor((compressed_capacity, 8), "float16"),
+                swa_indices: T.Tensor((rows, 128), "int32"),
+                long_indices: T.Tensor((rows, long_selected), "int32"),
+                sink: T.Tensor((heads,), "float32"),
+                output: T.Tensor((rows, heads, dimension), "bfloat16"),
+                kv_workspace: T.Tensor((rows, selected, dimension), "bfloat16"),
+                mask_workspace: T.Tensor((rows, selected), "int32"),
+                score_workspace: T.Tensor((rows, padded_heads, selected), "float32"),
+                probability_workspace: T.Tensor((rows, padded_heads, selected), "bfloat16"),
+                output_workspace: T.Tensor((rows, padded_heads, dimension), "float32"),
+            ):
+                with T.Kernel(grid_extent, is_npu=True) as (cid, vid):
+                    T.reads(
+                        query[0:rows, :, :],
+                        swa[:, :, :],
+                        swa_scales[:, :],
+                        long_kv[:, :, :],
+                        long_scales[:, :],
+                        swa_indices[0:rows, :],
+                        long_indices[0:rows, :],
+                        sink[:],
+                        kv_workspace[0:rows, :, :],
+                        mask_workspace[0:rows, :],
+                        score_workspace[0:rows, :, :],
+                        probability_workspace[0:rows, :, :],
+                        output_workspace[0:rows, :, :],
+                    )
+                    T.writes(
+                        output[0:rows, :, :],
+                        kv_workspace[0:rows, :, :],
+                        mask_workspace[0:rows, :],
+                        score_workspace[0:rows, :, :],
+                        probability_workspace[0:rows, :, :],
+                        output_workspace[0:rows, :, :],
+                    )
+                    base_row = cid * (rows // balanced_ctas) + T.min(cid, rows % balanced_ctas)
+                    cnt = (rows // balanced_ctas) + T.if_then_else(
+                        cid < (rows % balanced_ctas), 1, 0
+                    )
+                    if cnt > 0:
+                        steps = cnt + 3
+                        with T.Scope("C"):
+                            query_l1 = T.alloc_L1((padded_heads, dimension), "bfloat16")
+                            key_l1_0 = T.alloc_L1((tile_k, dimension), "bfloat16")
+                            key_l1_1 = T.alloc_L1((tile_k, dimension), "bfloat16")
+                            prob_l1 = T.alloc_L1((padded_heads, selected), "bfloat16")
+                            if use_explicit_cube_pipe_h64:
+                                out_acc = T.alloc_L0C((2, padded_heads, pv_tile_d), "float32")
+                                sc_all = _contiguous_view(out_acc, (4, padded_heads, tile_k))
+                                for s in T.serial(steps):
+                                    if s >= 1:
+                                        T.wait_cross_flag(1)
+                                    if s >= 1 and s - 1 < cnt:
+                                        r_qk = base_row + s - 1
+                                        ws_qk = T.if_then_else(
+                                            rows >= balanced_ctas * 2,
+                                            cid * 2 + ((s - 1) % 2),
+                                            r_qk,
+                                        )
+                                        T.copy(query[r_qk, :, :], query_l1)
+                                        T.set_flag("MTE2", "MTE1", 1)
+                                        T.copy(kv_workspace[r_qk, 0:tile_k, :], key_l1_0)
+                                        T.set_flag("MTE2", "MTE1", 2)
+                                        T.wait_flag("MTE2", "MTE1", 1)
+                                        T.evaluate(_qk_load_q(query_l1, key_l1_0, out_acc))
+                                        for sl in T.serial(n_slots):
+                                            if sl + 1 < n_slots:
+                                                if (sl + 1) % 2 == 0:
+                                                    T.wait_flag("MTE1", "MTE2", 2)
+                                                    T.copy(
+                                                        kv_workspace[
+                                                            r_qk,
+                                                            (sl + 1) * tile_k : (sl + 2) * tile_k,
+                                                            :,
+                                                        ],
+                                                        key_l1_0,
+                                                    )
+                                                    T.set_flag("MTE2", "MTE1", 2)
+                                                else:
+                                                    if sl >= 1:
+                                                        T.wait_flag("MTE1", "MTE2", 3)
+                                                    T.copy(
+                                                        kv_workspace[
+                                                            r_qk,
+                                                            (sl + 1) * tile_k : (sl + 2) * tile_k,
+                                                            :,
+                                                        ],
+                                                        key_l1_1,
+                                                    )
+                                                    T.set_flag("MTE2", "MTE1", 3)
+                                            if sl % 2 == 0:
+                                                if sl >= 2:
+                                                    T.wait_flag("FIX", "M", 4)
+                                                T.wait_flag("MTE2", "MTE1", 2)
+                                                T.evaluate(
+                                                    _qk_mma_res(query_l1, key_l1_0, out_acc, sl)
+                                                )
+                                                if sl + 2 < n_slots:
+                                                    T.set_flag("MTE1", "MTE2", 2)
+                                                T.set_flag("M", "FIX", 4)
+                                                T.wait_flag("M", "FIX", 4)
+                                                T.copy(
+                                                    sc_all[0, :, :],
+                                                    score_workspace[
+                                                        ws_qk, :, sl * tile_k : (sl + 1) * tile_k
+                                                    ],
+                                                )
+                                                if sl + 2 < n_slots:
+                                                    T.set_flag("FIX", "M", 4)
+                                            else:
+                                                if sl >= 2:
+                                                    T.wait_flag("FIX", "M", 5)
+                                                T.wait_flag("MTE2", "MTE1", 3)
+                                                T.evaluate(
+                                                    _qk_mma_res(
+                                                        query_l1, key_l1_1, out_acc, 65536 + sl
+                                                    )
+                                                )
+                                                if sl + 2 < n_slots:
+                                                    T.set_flag("MTE1", "MTE2", 3)
+                                                T.set_flag("M", "FIX", 5)
+                                                T.wait_flag("M", "FIX", 5)
+                                                T.copy(
+                                                    sc_all[2, :, :],
+                                                    score_workspace[
+                                                        ws_qk, :, sl * tile_k : (sl + 1) * tile_k
+                                                    ],
+                                                )
+                                                if sl + 2 < n_slots:
+                                                    T.set_flag("FIX", "M", 5)
+                                        T.set_flag("FIX", "M", 6)
+                                        T.wait_flag("FIX", "M", 6)
+                                        T.set_flag("MTE1", "MTE2", 6)
+                                        T.wait_flag("MTE1", "MTE2", 6)
+                                    if s >= 3 and s - 3 < cnt:
+                                        r_pv = base_row + s - 3
+                                        ws_pv = T.if_then_else(
+                                            rows >= balanced_ctas * 2,
+                                            cid * 2 + ((s - 3) % 2),
+                                            r_pv,
+                                        )
+                                        T.copy(probability_workspace[ws_pv, :heads, :], prob_l1)
+                                        T.set_flag("MTE2", "MTE1", 1)
+                                        T.copy(kv_workspace[r_pv, 0:tile_k, :], key_l1_0)
+                                        T.set_flag("MTE2", "MTE1", 2)
+                                        T.wait_flag("MTE2", "MTE1", 1)
+                                        for k in T.serial(n_slots):
+                                            if k + 1 < n_slots:
+                                                if (k + 1) % 2 == 0:
+                                                    T.wait_flag("MTE1", "MTE2", 2)
+                                                    T.copy(
+                                                        kv_workspace[
+                                                            r_pv,
+                                                            (k + 1) * tile_k : (k + 2) * tile_k,
+                                                            :,
+                                                        ],
+                                                        key_l1_0,
+                                                    )
+                                                    T.set_flag("MTE2", "MTE1", 2)
+                                                else:
+                                                    if k >= 1:
+                                                        T.wait_flag("MTE1", "MTE2", 3)
+                                                    T.copy(
+                                                        kv_workspace[
+                                                            r_pv,
+                                                            (k + 1) * tile_k : (k + 2) * tile_k,
+                                                            :,
+                                                        ],
+                                                        key_l1_1,
+                                                    )
+                                                    T.set_flag("MTE2", "MTE1", 3)
+                                            if k % 2 == 0:
+                                                T.wait_flag("MTE2", "MTE1", 2)
+                                                T.evaluate(
+                                                    _pv_shared(prob_l1, key_l1_0, out_acc, k)
+                                                )
+                                                if k + 2 < n_slots:
+                                                    T.set_flag("MTE1", "MTE2", 2)
+                                            else:
+                                                T.wait_flag("MTE2", "MTE1", 3)
+                                                T.evaluate(
+                                                    _pv_shared(prob_l1, key_l1_1, out_acc, k)
+                                                )
+                                                if k + 2 < n_slots:
+                                                    T.set_flag("MTE1", "MTE2", 3)
+                                        T.set_flag("MTE1", "MTE2", 6)
+                                        T.wait_flag("MTE1", "MTE2", 6)
+                                        T.set_flag("M", "FIX", 4)
+                                        T.wait_flag("M", "FIX", 4)
+                                        T.copy(out_acc[0, :, :], output[r_pv, :heads, 0:pv_tile_d])
+                                        T.copy(
+                                            out_acc[1, :, :],
+                                            output[r_pv, :heads, pv_tile_d:dimension],
+                                        )
+                                        T.set_flag("FIX", "M", 4)
+                                        T.wait_flag("FIX", "M", 4)
+                                    if s + 1 < steps:
+                                        T.set_cross_flag("FIX", 0)
+                                T.pipe_barrier("ALL")
+                            else:
+                                out_acc_0 = T.alloc_L0C((padded_heads, pv_tile_d), "float32")
+                                out_acc_1 = T.alloc_L0C((padded_heads, pv_tile_d), "float32")
+                                sc0 = _contiguous_view(out_acc_0, (padded_heads, tile_k))
+                                sc1 = _contiguous_view(out_acc_1, (padded_heads, tile_k))
+                                for s in T.serial(steps):
+                                    if s >= 1:
+                                        T.wait_cross_flag(1)
+                                    if s >= 1 and s - 1 < cnt:
+                                        r_qk = base_row + s - 1
+                                        ws_qk = T.if_then_else(
+                                            rows >= balanced_ctas * 2,
+                                            cid * 2 + ((s - 1) % 2),
+                                            r_qk,
+                                        )
+                                        T.copy(query[r_qk, :, :], query_l1[:heads, :])
+                                        T.set_flag("MTE2", "MTE1", 1)
+                                        T.copy(kv_workspace[r_qk, 0:tile_k, :], key_l1_0)
+                                        T.set_flag("MTE2", "MTE1", 2)
+                                        T.wait_flag("MTE2", "MTE1", 1)
+                                        for sl in T.serial(n_slots):
+                                            if sl + 1 < n_slots:
+                                                if (sl + 1) % 2 == 0:
+                                                    T.wait_flag("MTE1", "MTE2", 2)
+                                                    T.copy(
+                                                        kv_workspace[
+                                                            r_qk,
+                                                            (sl + 1) * tile_k : (sl + 2) * tile_k,
+                                                            :,
+                                                        ],
+                                                        key_l1_0,
+                                                    )
+                                                    T.set_flag("MTE2", "MTE1", 2)
+                                                else:
+                                                    if sl >= 1:
+                                                        T.wait_flag("MTE1", "MTE2", 3)
+                                                    T.copy(
+                                                        kv_workspace[
+                                                            r_qk,
+                                                            (sl + 1) * tile_k : (sl + 2) * tile_k,
+                                                            :,
+                                                        ],
+                                                        key_l1_1,
+                                                    )
+                                                    T.set_flag("MTE2", "MTE1", 3)
+                                            if sl % 2 == 0:
+                                                if sl >= 2:
+                                                    T.wait_flag("FIX", "M", 4)
+                                                T.wait_flag("MTE2", "MTE1", 2)
+                                                T.evaluate(_qk_mma(query_l1, key_l1_0, sc0))
+                                                if sl + 2 < n_slots:
+                                                    T.set_flag("MTE1", "MTE2", 2)
+                                                T.set_flag("M", "FIX", 4)
+                                                T.wait_flag("M", "FIX", 4)
+                                                T.copy(
+                                                    sc0,
+                                                    score_workspace[
+                                                        ws_qk, :, sl * tile_k : (sl + 1) * tile_k
+                                                    ],
+                                                )
+                                                if sl + 2 < n_slots:
+                                                    T.set_flag("FIX", "M", 4)
+                                            else:
+                                                if sl >= 2:
+                                                    T.wait_flag("FIX", "M", 5)
+                                                T.wait_flag("MTE2", "MTE1", 3)
+                                                T.evaluate(_qk_mma(query_l1, key_l1_1, sc1))
+                                                if sl + 2 < n_slots:
+                                                    T.set_flag("MTE1", "MTE2", 3)
+                                                T.set_flag("M", "FIX", 5)
+                                                T.wait_flag("M", "FIX", 5)
+                                                T.copy(
+                                                    sc1,
+                                                    score_workspace[
+                                                        ws_qk, :, sl * tile_k : (sl + 1) * tile_k
+                                                    ],
+                                                )
+                                                if sl + 2 < n_slots:
+                                                    T.set_flag("FIX", "M", 5)
+                                        T.set_flag("FIX", "M", 6)
+                                        T.wait_flag("FIX", "M", 6)
+                                        T.set_flag("MTE1", "MTE2", 6)
+                                        T.wait_flag("MTE1", "MTE2", 6)
+                                    if s >= 3 and s - 3 < cnt:
+                                        r_pv = base_row + s - 3
+                                        ws_pv = T.if_then_else(
+                                            rows >= balanced_ctas * 2,
+                                            cid * 2 + ((s - 3) % 2),
+                                            r_pv,
+                                        )
+                                        T.copy(
+                                            probability_workspace[ws_pv, :heads, :],
+                                            prob_l1[:heads, :],
+                                        )
+                                        T.set_flag("MTE2", "MTE1", 1)
+                                        T.copy(kv_workspace[r_pv, 0:tile_k, :], key_l1_0)
+                                        T.set_flag("MTE2", "MTE1", 2)
+                                        T.wait_flag("MTE2", "MTE1", 1)
+                                        for k in T.serial(n_slots):
+                                            if k + 1 < n_slots:
+                                                if (k + 1) % 2 == 0:
+                                                    T.wait_flag("MTE1", "MTE2", 2)
+                                                    T.copy(
+                                                        kv_workspace[
+                                                            r_pv,
+                                                            (k + 1) * tile_k : (k + 2) * tile_k,
+                                                            :,
+                                                        ],
+                                                        key_l1_0,
+                                                    )
+                                                    T.set_flag("MTE2", "MTE1", 2)
+                                                else:
+                                                    if k >= 1:
+                                                        T.wait_flag("MTE1", "MTE2", 3)
+                                                    T.copy(
+                                                        kv_workspace[
+                                                            r_pv,
+                                                            (k + 1) * tile_k : (k + 2) * tile_k,
+                                                            :,
+                                                        ],
+                                                        key_l1_1,
+                                                    )
+                                                    T.set_flag("MTE2", "MTE1", 3)
+                                            if k % 2 == 0:
+                                                T.wait_flag("MTE2", "MTE1", 2)
+                                                T.evaluate(
+                                                    _pv_mma_dual(prob_l1, key_l1_0, out_acc_0, k, 0)
+                                                )
+                                                T.evaluate(
+                                                    _pv_mma_dual(prob_l1, key_l1_0, out_acc_1, k, 1)
+                                                )
+                                                if k + 2 < n_slots:
+                                                    T.set_flag("MTE1", "MTE2", 2)
+                                            else:
+                                                T.wait_flag("MTE2", "MTE1", 3)
+                                                T.evaluate(
+                                                    _pv_mma_dual(prob_l1, key_l1_1, out_acc_0, k, 0)
+                                                )
+                                                T.evaluate(
+                                                    _pv_mma_dual(prob_l1, key_l1_1, out_acc_1, k, 1)
+                                                )
+                                                if k + 2 < n_slots:
+                                                    T.set_flag("MTE1", "MTE2", 3)
+                                        T.set_flag("MTE1", "MTE2", 6)
+                                        T.wait_flag("MTE1", "MTE2", 6)
+                                        T.set_flag("M", "FIX", 4)
+                                        T.wait_flag("M", "FIX", 4)
+                                        T.copy(out_acc_0, output[r_pv, :heads, 0:pv_tile_d])
+                                        T.copy(out_acc_1, output[r_pv, :heads, pv_tile_d:dimension])
+                                        T.set_flag("FIX", "M", 4)
+                                        T.wait_flag("FIX", "M", 4)
+                                    if s + 1 < steps:
+                                        T.set_cross_flag("FIX", 0)
+                                T.pipe_barrier("ALL")
+                        with T.Scope("V"):
+                            q_pp = T.alloc_ub((2, dec_groups, 64), "int8")
+                            zeros_pp = T.alloc_ub((2, dec_groups, 16), "int32")
+                            decoded_pp = T.alloc_ub((2, dec_tile_slots, dimension), "bfloat16")
+                            dec_grp_pp = _contiguous_view(decoded_pp, (2, dec_groups, 64))
+                            half_values = T.alloc_ub((128, 64), "float16")
+                            values = T.alloc_ub((128, 64), "float32")
+                            broadcast = T.alloc_ub((128, 64), "float32")
+                            hs_pp = T.alloc_ub((2, dec_groups, 1), "float16")
+                            hs_flat_pp = _contiguous_view(hs_pp, (2, dec_groups))
+                            scale = T.alloc_ub((128, 1), "float32")
+                            contig_pp = T.alloc_ub((2, 8), "int32")
+                            spkt_pp = T.alloc_ub((2, dec_tile_slots * 16), "float16")
+                            my_idx = T.alloc_ub((half_produced,), "int32")
+                            my_idx_f = T.alloc_ub((half_produced,), "float32")
+                            my_flags = T.alloc_ub((half_produced,), "int32")
+                            my_zeros = T.alloc_ub((half_produced,), "float32")
+                            my_caps = T.alloc_ub((half_produced,), "float32")
+                            my_mask0 = T.alloc_ub((half_produced // 8,), "uint8")
+                            my_mask1 = T.alloc_ub((half_produced // 8,), "uint8")
+                            scale_lanes = T.alloc_ub((dec_groups,), "float32")
+                            scale_blocks = T.alloc_ub((dec_groups,), "float32")
+                            scale_indices = T.alloc_ub((dec_groups,), "int32")
+                            scale_addresses = T.alloc_ub((dec_groups,), "uint32")
+                            sink_all = T.alloc_ub((heads,), "float32")
+                            ids = T.alloc_ub((1, selected), "int32")
+                            valid_f = T.alloc_ub((1, selected), "float32")
+                            mask_sm = T.alloc_ub((softmax_heads * selected // 8,), "uint8")
+                            maximum = T.alloc_ub((softmax_heads, 1), "float32")
+                            denominator = T.alloc_ub((softmax_heads, 1), "float32")
+                            sink_value = T.alloc_ub((softmax_heads, 1), "float32")
+                            x_sm = _contiguous_view(values, (softmax_heads, selected))
+                            expanded_sm = _contiguous_view(broadcast, (softmax_heads, selected))
+                            prob_pp = _contiguous_view(decoded_pp, (2, softmax_heads, selected))
+
+                            T.reinterpretcast(q_pp, zeros_pp, "int8_t")
+                            T.copy(sink[:], sink_all[:])
+                            T.tile.fill(my_zeros, 0.0)
+                            if need_long_gather:
+                                T.tile.fill(my_caps, T.float32(float(compressed_capacity)))
+                                if vid == 0:
+                                    T.tile.fill(my_caps[0:128], T.float32(float(capacity)))
+                            else:
+                                T.tile.fill(my_caps, T.float32(float(capacity)))
+                            T.tile.createvecindex(scale_lanes, 0.0)
+                            T.pipe_barrier("V")
+                            T.tile.mul(scale_blocks, scale_lanes, 0.125)
+                            T.pipe_barrier("V")
+                            T.tile.cast(scale_indices, scale_blocks, "CAST_FLOOR", dec_groups)
+                            T.pipe_barrier("V")
+                            T.tile.cast(scale_blocks, scale_indices, "CAST_NONE", dec_groups)
+                            T.pipe_barrier("V")
+                            T.tile.mul(scale_blocks, scale_blocks, 8.0)
+                            T.pipe_barrier("V")
+                            T.tile.add(scale_lanes, scale_lanes, scale_blocks)
+                            T.pipe_barrier("V")
+                            T.tile.mul(scale_lanes, scale_lanes, 2.0)
+                            T.pipe_barrier("V")
+                            T.tile.cast(scale_indices, scale_lanes, "CAST_RINT", dec_groups)
+                            T.pipe_barrier("V")
+                            T.reinterpretcast(scale_addresses, scale_indices, "uint32_t")
+                            T.set_flag("MTE2", "V", 0)
+                            T.wait_flag("MTE2", "V", 0)
+                            T.set_flag("MTE2", "S", 0)
+                            T.wait_flag("MTE2", "S", 0)
+
+                            flat_swa = _contiguous_view(swa, (storage * 8, 64))
+                            flat_scales = _contiguous_view(swa_scales, (storage * 8,))
+                            flat_long = _contiguous_view(long_kv, (compressed_capacity * 8, 64))
+                            flat_long_scales = _contiguous_view(
+                                long_scales, (compressed_capacity * 8,)
+                            )
+                            n_parts = half_produced // dec_tile_slots
+
+                            for s in T.serial(steps):
+                                if s >= 1:
+                                    T.wait_cross_flag(0)
+                                if s < cnt:
+                                    r_g = base_row + s
+                                    if need_long_gather:
+                                        if vid == 0:
+                                            T.copy(swa_indices[r_g, 0:128], my_idx[0:128])
+                                            T.copy(long_indices[r_g, 0:192], my_idx[128:320])
+                                        else:
+                                            T.copy(long_indices[r_g, 192:512], my_idx[0:320])
+                                    else:
+                                        T.copy(
+                                            swa_indices[r_g, vid * 64 : (vid + 1) * 64],
+                                            my_idx[0:64],
+                                        )
+                                    T.set_flag("MTE2", "S", 5)
+                                    T.set_flag("MTE2", "V", 5)
+                                    T.wait_flag("MTE2", "V", 5)
+                                    T.tile.cast(my_idx_f, my_idx, "CAST_NONE", half_produced)
+                                    T.pipe_barrier("V")
+                                    T.tile.compare(my_mask0, my_idx_f, 0.0, "GE")
+                                    T.pipe_barrier("V")
+                                    T.tile.compare(my_mask1, my_idx_f, my_caps, "LT")
+                                    T.pipe_barrier("V")
+                                    T.tile.select(
+                                        my_idx_f,
+                                        my_mask0,
+                                        my_zeros,
+                                        -1.0,
+                                        "VSEL_TENSOR_SCALAR_MODE",
+                                    )
+                                    T.pipe_barrier("V")
+                                    T.tile.select(
+                                        my_idx_f,
+                                        my_mask1,
+                                        my_idx_f,
+                                        -1.0,
+                                        "VSEL_TENSOR_SCALAR_MODE",
+                                    )
+                                    T.pipe_barrier("V")
+                                    T.tile.cast(my_flags, my_idx_f, "CAST_RINT", half_produced)
+                                    T.set_flag("V", "MTE3", 7)
+                                    T.wait_flag("V", "MTE3", 7)
+                                    T.copy(
+                                        my_flags,
+                                        mask_workspace[
+                                            r_g, vid * half_produced : (vid + 1) * half_produced
+                                        ],
+                                    )
+                                    T.wait_flag("MTE2", "S", 5)
+
+                                    for p in T.serial(n_parts + 1):
+                                        if p < n_parts:
+                                            b = p % 2
+                                            pf_first = vid * half_produced + p * dec_tile_slots
+                                            idx_off = p * dec_tile_slots
+                                            if p >= 2:
+                                                if b == 0:
+                                                    T.wait_flag("V", "MTE2", 0)
+                                                else:
+                                                    T.wait_flag("V", "MTE2", 1)
+                                            if need_long_gather:
+                                                if pf_first < 128:
+                                                    _gather_swa_hoisted_pp(
+                                                        swa,
+                                                        flat_swa,
+                                                        flat_scales,
+                                                        my_idx,
+                                                        q_pp,
+                                                        zeros_pp,
+                                                        hs_pp,
+                                                        hs_flat_pp,
+                                                        contig_pp,
+                                                        spkt_pp,
+                                                        idx_off,
+                                                        b,
+                                                    )
+                                                else:
+                                                    _gather_long_hoisted_pp(
+                                                        long_kv,
+                                                        flat_long,
+                                                        flat_long_scales,
+                                                        my_idx,
+                                                        q_pp,
+                                                        zeros_pp,
+                                                        hs_pp,
+                                                        hs_flat_pp,
+                                                        contig_pp,
+                                                        spkt_pp,
+                                                        idx_off,
+                                                        b,
+                                                    )
+                                            else:
+                                                _gather_swa_hoisted_pp(
+                                                    swa,
+                                                    flat_swa,
+                                                    flat_scales,
+                                                    my_idx,
+                                                    q_pp,
+                                                    zeros_pp,
+                                                    hs_pp,
+                                                    hs_flat_pp,
+                                                    contig_pp,
+                                                    spkt_pp,
+                                                    idx_off,
+                                                    b,
+                                                )
+                                            if b == 0:
+                                                T.set_flag("MTE2", "V", 0)
+                                            else:
+                                                T.set_flag("MTE2", "V", 1)
+                                        if p >= 1:
+                                            db = (p - 1) % 2
+                                            dec_first = (
+                                                vid * half_produced + (p - 1) * dec_tile_slots
+                                            )
+                                            if p >= 3:
+                                                if db == 0:
+                                                    T.wait_flag("MTE3", "V", 4)
+                                                else:
+                                                    T.wait_flag("MTE3", "V", 5)
+                                            if db == 0:
+                                                T.wait_flag("MTE2", "V", 0)
+                                            else:
+                                                T.wait_flag("MTE2", "V", 1)
+                                            if contig_pp[db, 0] == 0:
+                                                T.tile.gather(
+                                                    hs_flat_pp[db, :],
+                                                    spkt_pp[db, :],
+                                                    scale_addresses,
+                                                    0,
+                                                )
+                                                T.pipe_barrier("V")
+                                            _decode_128_pp(
+                                                q_pp,
+                                                half_values,
+                                                values,
+                                                hs_pp,
+                                                scale,
+                                                broadcast,
+                                                dec_grp_pp,
+                                                db,
+                                            )
+                                            if p + 1 < n_parts:
+                                                if db == 0:
+                                                    T.set_flag("V", "MTE2", 0)
+                                                else:
+                                                    T.set_flag("V", "MTE2", 1)
+                                            if db == 0:
+                                                T.set_flag("V", "MTE3", 4)
+                                                T.wait_flag("V", "MTE3", 4)
+                                            else:
+                                                T.set_flag("V", "MTE3", 5)
+                                                T.wait_flag("V", "MTE3", 5)
+                                            T.copy(
+                                                decoded_pp[db, :, :],
+                                                kv_workspace[
+                                                    r_g, dec_first : dec_first + dec_tile_slots, :
+                                                ],
+                                            )
+                                            if p + 1 < n_parts:
+                                                if db == 0:
+                                                    T.set_flag("MTE3", "V", 4)
+                                                else:
+                                                    T.set_flag("MTE3", "V", 5)
+                                    T.set_flag("V", "MTE2", 7)
+                                    T.wait_flag("V", "MTE2", 7)
+                                    T.set_flag("MTE3", "V", 7)
+                                    T.wait_flag("MTE3", "V", 7)
+                                if s >= 2 and s - 2 < cnt:
+                                    r_sm = base_row + s - 2
+                                    ws_sm = T.if_then_else(
+                                        rows >= balanced_ctas * 2,
+                                        cid * 2 + ((s - 2) % 2),
+                                        r_sm,
+                                    )
+                                    T.copy(mask_workspace[r_sm, :], ids)
+                                    T.set_flag("MTE2", "V", 6)
+                                    T.wait_flag("MTE2", "V", 6)
+                                    T.tile.cast(valid_f, ids, "CAST_NONE", selected)
+                                    T.pipe_barrier("V")
+                                    T.tile.broadcast(expanded_sm, valid_f)
+                                    T.pipe_barrier("V")
+                                    T.tile.compare(mask_sm, expanded_sm, -1.0, "GT")
+                                    T.pipe_barrier("V")
+                                    for lane in T.serial(half_heads // softmax_heads):
+                                        head = vid * half_heads + lane * softmax_heads
+                                        pbuf = lane % 2
+                                        T.copy(
+                                            score_workspace[ws_sm, head : head + softmax_heads, :],
+                                            x_sm,
+                                        )
+                                        T.set_flag("MTE2", "V", 6)
+                                        for h_i in T.unroll(softmax_heads):
+                                            sink_value[h_i, 0] = sink_all[head + h_i]
+                                        T.set_flag("S", "V", 6)
+                                        T.wait_flag("MTE2", "V", 6)
+                                        T.tile.mul(x_sm, x_sm, dimension**-0.5)
+                                        T.pipe_barrier("V")
+                                        T.tile.select(
+                                            x_sm,
+                                            mask_sm,
+                                            x_sm,
+                                            -T.infinity("float32"),
+                                            "VSEL_TENSOR_SCALAR_MODE",
+                                        )
+                                        T.pipe_barrier("V")
+                                        T.reduce_max(x_sm, maximum, dim=1)
+                                        T.wait_flag("S", "V", 6)
+                                        T.pipe_barrier("V")
+                                        T.tile.max(maximum, maximum, sink_value)
+                                        T.pipe_barrier("V")
+                                        T.tile.broadcast(expanded_sm, maximum)
+                                        T.pipe_barrier("V")
+                                        T.tile.sub(x_sm, x_sm, expanded_sm)
+                                        T.pipe_barrier("V")
+                                        T.tile.exp(x_sm, x_sm)
+                                        T.pipe_barrier("V")
+                                        T.reduce_sum(x_sm, denominator, dim=1)
+                                        T.tile.sub(sink_value, sink_value, maximum)
+                                        T.pipe_barrier("V")
+                                        T.tile.exp(sink_value, sink_value)
+                                        T.pipe_barrier("V")
+                                        T.tile.add(denominator, denominator, sink_value)
+                                        T.pipe_barrier("V")
+                                        T.tile.broadcast(expanded_sm, denominator)
+                                        T.pipe_barrier("V")
+                                        T.tile.div(x_sm, x_sm, expanded_sm)
+                                        T.pipe_barrier("V")
+                                        if lane >= 2:
+                                            if pbuf == 0:
+                                                T.wait_flag("MTE3", "V", 2)
+                                            else:
+                                                T.wait_flag("MTE3", "V", 3)
+                                        T.tile.cast(
+                                            prob_pp[pbuf, :, :],
+                                            x_sm,
+                                            "CAST_RINT",
+                                            softmax_heads * selected,
+                                        )
+                                        T.set_flag("V", "MTE2", 6)
+                                        T.wait_flag("V", "MTE2", 6)
+                                        if pbuf == 0:
+                                            T.set_flag("V", "MTE3", 2)
+                                            T.wait_flag("V", "MTE3", 2)
+                                        else:
+                                            T.set_flag("V", "MTE3", 3)
+                                            T.wait_flag("V", "MTE3", 3)
+                                        T.copy(
+                                            prob_pp[pbuf, :, :],
+                                            probability_workspace[
+                                                ws_sm, head : head + softmax_heads, :
+                                            ],
+                                        )
+                                        if lane + 2 < half_heads // softmax_heads:
+                                            if pbuf == 0:
+                                                T.set_flag("MTE3", "V", 2)
+                                            else:
+                                                T.set_flag("MTE3", "V", 3)
+                                    T.set_flag("MTE3", "V", 7)
+                                    T.wait_flag("MTE3", "V", 7)
+                                if s + 1 < steps:
+                                    T.set_cross_flag("MTE3", 1)
+                            T.pipe_barrier("ALL")
+
+            return (
+                main_decoupled_wave5.with_attr("orinfer.coupled_resources", True)
+                .with_attr("orinfer.explicit_cross_sync", True)
+                .with_attr("orinfer.explicit_sync", True)
+                .with_attr("orinfer.linear_allocation", True)
+                .with_attr(
+                    "orinfer.component_sources",
+                    [
+                        "kernels/ascend/kv_int8.py",
+                        "kernels/ascend/attention_cube.py",
+                        "kernels/ascend/include/cube_gemm.h",
+                    ],
+                )
+            )
+
+        # Row-level fused Cube/Vector kernel for heads=8 (grid=rows, matching owner_work={'op':'rows'})
+        # with long-QK/SWA-gather overlap, 2-buf async gather, and single-pass dual-L0C PV.
         @T.prim_func
-        def main_explicit_pipe(
+        def main_row_wave5(
             query: T.Tensor((rows, heads, dimension), "bfloat16"),
             swa: T.Tensor((storage, 8, 64), "int8"),
             swa_scales: T.Tensor((storage, 8), "float16"),
@@ -682,7 +1398,7 @@ def selected_int8(
             probability_workspace: T.Tensor((rows, padded_heads, selected), "bfloat16"),
             output_workspace: T.Tensor((rows, padded_heads, dimension), "float32"),
         ):
-            with T.Kernel(grid_extent, is_npu=True) as (cid, vid):
+            with T.Kernel(rows, is_npu=True) as (cid, vid):
                 T.reads(
                     query[0:rows, :, :],
                     swa[:, :, :],
@@ -706,407 +1422,476 @@ def selected_int8(
                     probability_workspace[0:rows, :, :],
                     output_workspace[0:rows, :, :],
                 )
-                base_row = cid * (rows // balanced_ctas) + T.min(cid, rows % balanced_ctas)
-                cnt = (rows // balanced_ctas) + T.if_then_else(cid < (rows % balanced_ctas), 1, 0)
-                if cnt > 0:
-                    steps = cnt + 1
-                    with T.Scope("C"):
-                        query_l1 = T.alloc_L1((padded_heads, dimension), "bfloat16")
-                        key_l1_0 = T.alloc_L1((tile_k, dimension), "bfloat16")
-                        key_l1_1 = T.alloc_L1((tile_k, dimension), "bfloat16")
-                        prob_l1 = T.alloc_L1((padded_heads, selected), "bfloat16")
-                        val_l1_0 = T.alloc_L1((pv_kl0, pv_tile_d), "bfloat16")
-                        val_l1_1 = T.alloc_L1((pv_kl0, pv_tile_d), "bfloat16")
-                        sc_acc_0 = T.alloc_L0C((padded_heads, tile_k), "float32")
-                        sc_acc_1 = T.alloc_L0C((padded_heads, tile_k), "float32")
-                        out_acc = T.alloc_L0C((padded_heads, pv_tile_d), "float32")
-                        for s in T.serial(steps):
-                            if s < cnt:
-                                r_qk = base_row + s
-                                ws_qk = T.if_then_else(
-                                    rows >= balanced_ctas * 2, cid * 2 + (s % 2), r_qk
-                                )
-                                T.copy(query[r_qk, :, :], query_l1[:heads, :])
-                                T.set_flag("MTE2", "MTE1", 1)
-                                if reuse_overlap:
-                                    T.copy(kv_workspace[r_qk, tile_k : 2 * tile_k, :], key_l1_0)
+                with T.Scope("C"):
+                    query_l1 = T.alloc_L1((padded_heads, dimension), "bfloat16")
+                    key_l1_0 = T.alloc_L1((tile_k, dimension), "bfloat16")
+                    key_l1_1 = T.alloc_L1((tile_k, dimension), "bfloat16")
+                    prob_l1 = T.alloc_L1((padded_heads, selected), "bfloat16")
+                    out_acc_0 = T.alloc_L0C((padded_heads, pv_tile_d), "float32")
+                    out_acc_1 = T.alloc_L0C((padded_heads, pv_tile_d), "float32")
+                    sc0 = _contiguous_view(out_acc_0, (padded_heads, tile_k))
+                    sc1 = _contiguous_view(out_acc_1, (padded_heads, tile_k))
+
+                    T.copy(query[cid, :, :], query_l1[:heads, :])
+                    T.set_flag("MTE2", "MTE1", 1)
+                    if overlap_reuse:
+                        T.copy(kv_workspace[cid, tile_k : 2 * tile_k, :], key_l1_0)
+                        T.set_flag("MTE2", "MTE1", 2)
+                        T.wait_flag("MTE2", "MTE1", 1)
+                        for idx in T.serial(n_slots - 1):
+                            sl = idx + 1
+                            if idx + 1 < n_slots - 1:
+                                if (idx + 1) % 2 == 0:
+                                    T.wait_flag("MTE1", "MTE2", 2)
+                                    T.copy(
+                                        kv_workspace[cid, (sl + 1) * tile_k : (sl + 2) * tile_k, :],
+                                        key_l1_0,
+                                    )
                                     T.set_flag("MTE2", "MTE1", 2)
-                                    T.wait_flag("MTE2", "MTE1", 1)
-                                    for idx in T.serial(n_slots - 1):
-                                        sl = idx + 1
-                                        if idx + 1 < n_slots - 1:
-                                            if (idx + 1) % 2 == 0:
-                                                T.wait_flag("MTE1", "MTE2", 2)
-                                                T.copy(
-                                                    kv_workspace[
-                                                        r_qk,
-                                                        (sl + 1) * tile_k : (sl + 2) * tile_k,
-                                                        :,
-                                                    ],
-                                                    key_l1_0,
-                                                )
-                                                T.set_flag("MTE2", "MTE1", 2)
-                                            else:
-                                                if idx >= 1:
-                                                    T.wait_flag("MTE1", "MTE2", 3)
-                                                T.copy(
-                                                    kv_workspace[
-                                                        r_qk,
-                                                        (sl + 1) * tile_k : (sl + 2) * tile_k,
-                                                        :,
-                                                    ],
-                                                    key_l1_1,
-                                                )
-                                                T.set_flag("MTE2", "MTE1", 3)
-                                        if idx % 2 == 0:
-                                            if idx >= 2:
-                                                T.wait_flag("FIX", "M", 4)
-                                            T.wait_flag("MTE2", "MTE1", 2)
-                                            T.evaluate(_qk_mma(query_l1, key_l1_0, sc_acc_0))
-                                            if idx + 2 < n_slots - 1:
-                                                T.set_flag("MTE1", "MTE2", 2)
-                                            T.set_flag("M", "FIX", 4)
-                                            T.wait_flag("M", "FIX", 4)
-                                            T.copy(
-                                                sc_acc_0,
-                                                score_workspace[
-                                                    ws_qk, :, sl * tile_k : (sl + 1) * tile_k
-                                                ],
-                                            )
-                                            if idx + 2 < n_slots - 1:
-                                                T.set_flag("FIX", "M", 4)
-                                        else:
-                                            if idx >= 2:
-                                                T.wait_flag("FIX", "M", 5)
-                                            T.wait_flag("MTE2", "MTE1", 3)
-                                            T.evaluate(_qk_mma(query_l1, key_l1_1, sc_acc_1))
-                                            if idx + 2 < n_slots - 1:
-                                                T.set_flag("MTE1", "MTE2", 3)
-                                            T.set_flag("M", "FIX", 5)
-                                            T.wait_flag("M", "FIX", 5)
-                                            T.copy(
-                                                sc_acc_1,
-                                                score_workspace[
-                                                    ws_qk, :, sl * tile_k : (sl + 1) * tile_k
-                                                ],
-                                            )
-                                            if idx + 2 < n_slots - 1:
-                                                T.set_flag("FIX", "M", 5)
-                                    T.set_flag("MTE1", "MTE2", 6)
-                                    T.wait_flag("MTE1", "MTE2", 6)
-                                    T.set_flag("FIX", "M", 6)
-                                    T.wait_flag("FIX", "M", 6)
-                                    T.wait_cross_flag(0)
-                                    T.copy(kv_workspace[r_qk, 0:tile_k, :], key_l1_0)
-                                    T.set_flag("MTE2", "MTE1", 2)
-                                    T.wait_flag("MTE2", "MTE1", 2)
-                                    T.evaluate(_qk_mma(query_l1, key_l1_0, sc_acc_0))
-                                    T.set_flag("M", "FIX", 4)
-                                    T.wait_flag("M", "FIX", 4)
-                                    T.copy(sc_acc_0, score_workspace[ws_qk, :, 0:tile_k])
-                                    T.set_flag("FIX", "M", 6)
-                                    T.wait_flag("FIX", "M", 6)
-                                    T.set_flag("MTE1", "MTE2", 6)
-                                    T.wait_flag("MTE1", "MTE2", 6)
-                                elif chunk_overlap:
-                                    T.wait_flag("MTE2", "MTE1", 1)
-                                    for sl in T.serial(n_slots):
-                                        T.wait_cross_flag(0)
-                                        T.copy(
-                                            kv_workspace[r_qk, sl * tile_k : (sl + 1) * tile_k, :],
-                                            key_l1_0,
-                                        )
-                                        T.set_flag("MTE2", "MTE1", 2)
-                                        T.wait_flag("MTE2", "MTE1", 2)
-                                        T.evaluate(_qk_mma(query_l1, key_l1_0, sc_acc_0))
-                                        T.set_flag("M", "FIX", 4)
-                                        T.wait_flag("M", "FIX", 4)
-                                        T.copy(
-                                            sc_acc_0,
-                                            score_workspace[
-                                                ws_qk, :, sl * tile_k : (sl + 1) * tile_k
-                                            ],
-                                        )
-                                        T.set_flag("FIX", "M", 4)
-                                        T.wait_flag("FIX", "M", 4)
-                                        T.set_flag("MTE1", "MTE2", 2)
-                                        T.wait_flag("MTE1", "MTE2", 2)
                                 else:
-                                    T.wait_cross_flag(0)
-                                    T.copy(kv_workspace[r_qk, 0:tile_k, :], key_l1_0)
-                                    T.set_flag("MTE2", "MTE1", 2)
-                                    T.wait_flag("MTE2", "MTE1", 1)
-                                    for sl in T.serial(n_slots):
-                                        if sl + 1 < n_slots:
-                                            if (sl + 1) % 2 == 0:
-                                                T.wait_flag("MTE1", "MTE2", 2)
-                                                T.copy(
-                                                    kv_workspace[
-                                                        r_qk,
-                                                        (sl + 1) * tile_k : (sl + 2) * tile_k,
-                                                        :,
-                                                    ],
-                                                    key_l1_0,
-                                                )
-                                                T.set_flag("MTE2", "MTE1", 2)
-                                            else:
-                                                if sl >= 1:
-                                                    T.wait_flag("MTE1", "MTE2", 3)
-                                                T.copy(
-                                                    kv_workspace[
-                                                        r_qk,
-                                                        (sl + 1) * tile_k : (sl + 2) * tile_k,
-                                                        :,
-                                                    ],
-                                                    key_l1_1,
-                                                )
-                                                T.set_flag("MTE2", "MTE1", 3)
-                                        if sl % 2 == 0:
-                                            if sl >= 2:
-                                                T.wait_flag("FIX", "M", 4)
-                                            T.wait_flag("MTE2", "MTE1", 2)
-                                            T.evaluate(_qk_mma(query_l1, key_l1_0, sc_acc_0))
-                                            if sl + 2 < n_slots:
-                                                T.set_flag("MTE1", "MTE2", 2)
-                                            T.set_flag("M", "FIX", 4)
-                                            T.wait_flag("M", "FIX", 4)
-                                            T.copy(
-                                                sc_acc_0,
-                                                score_workspace[
-                                                    ws_qk, :, sl * tile_k : (sl + 1) * tile_k
-                                                ],
-                                            )
-                                            if sl + 2 < n_slots:
-                                                T.set_flag("FIX", "M", 4)
-                                        else:
-                                            if sl >= 2:
-                                                T.wait_flag("FIX", "M", 5)
-                                            T.wait_flag("MTE2", "MTE1", 3)
-                                            T.evaluate(_qk_mma(query_l1, key_l1_1, sc_acc_1))
-                                            if sl + 2 < n_slots:
-                                                T.set_flag("MTE1", "MTE2", 3)
-                                            T.set_flag("M", "FIX", 5)
-                                            T.wait_flag("M", "FIX", 5)
-                                            T.copy(
-                                                sc_acc_1,
-                                                score_workspace[
-                                                    ws_qk, :, sl * tile_k : (sl + 1) * tile_k
-                                                ],
-                                            )
-                                            if sl + 2 < n_slots:
-                                                T.set_flag("FIX", "M", 5)
-                                    T.set_flag("FIX", "M", 6)
-                                    T.wait_flag("FIX", "M", 6)
-                                    T.set_flag("MTE1", "MTE2", 6)
-                                    T.wait_flag("MTE1", "MTE2", 6)
-                                T.set_cross_flag("FIX", 1)
-                            if s > 0:
-                                r_pv = base_row + s - 1
-                                ws_pv = T.if_then_else(
-                                    rows >= balanced_ctas * 2, cid * 2 + ((s - 1) % 2), r_pv
-                                )
-                                T.wait_cross_flag(2)
-                                T.copy(probability_workspace[ws_pv, :heads, :], prob_l1[:heads, :])
-                                T.set_flag("MTE2", "MTE1", 1)
-                                for d in T.serial(dimension // pv_tile_d):
+                                    if idx >= 1:
+                                        T.wait_flag("MTE1", "MTE2", 3)
                                     T.copy(
-                                        kv_workspace[
-                                            r_pv,
-                                            0:pv_kl0,
-                                            d * pv_tile_d : (d + 1) * pv_tile_d,
-                                        ],
-                                        val_l1_0,
+                                        kv_workspace[cid, (sl + 1) * tile_k : (sl + 2) * tile_k, :],
+                                        key_l1_1,
                                     )
-                                    T.set_flag("MTE2", "MTE1", 2)
-                                    if d == 0:
-                                        T.wait_flag("MTE2", "MTE1", 1)
-                                    for k in T.serial(pv_ksteps):
-                                        if k + 1 < pv_ksteps:
-                                            if (k + 1) % 2 == 0:
-                                                T.wait_flag("MTE1", "MTE2", 2)
-                                                T.copy(
-                                                    kv_workspace[
-                                                        r_pv,
-                                                        (k + 1) * pv_kl0 : (k + 2) * pv_kl0,
-                                                        d * pv_tile_d : (d + 1) * pv_tile_d,
-                                                    ],
-                                                    val_l1_0,
-                                                )
-                                                T.set_flag("MTE2", "MTE1", 2)
-                                            else:
-                                                if k >= 1:
-                                                    T.wait_flag("MTE1", "MTE2", 3)
-                                                T.copy(
-                                                    kv_workspace[
-                                                        r_pv,
-                                                        (k + 1) * pv_kl0 : (k + 2) * pv_kl0,
-                                                        d * pv_tile_d : (d + 1) * pv_tile_d,
-                                                    ],
-                                                    val_l1_1,
-                                                )
-                                                T.set_flag("MTE2", "MTE1", 3)
-                                        if k % 2 == 0:
-                                            T.wait_flag("MTE2", "MTE1", 2)
-                                            T.evaluate(_pv_mma(prob_l1, val_l1_0, out_acc, k))
-                                            if k + 2 < pv_ksteps:
-                                                T.set_flag("MTE1", "MTE2", 2)
-                                        else:
-                                            T.wait_flag("MTE2", "MTE1", 3)
-                                            T.evaluate(_pv_mma(prob_l1, val_l1_1, out_acc, k))
-                                            if k + 2 < pv_ksteps:
-                                                T.set_flag("MTE1", "MTE2", 3)
-                                    T.set_flag("MTE1", "MTE2", 6)
-                                    T.wait_flag("MTE1", "MTE2", 6)
-                                    T.set_flag("M", "FIX", 4)
-                                    T.wait_flag("M", "FIX", 4)
-                                    T.copy(
-                                        out_acc,
-                                        output[
-                                            r_pv,
-                                            :heads,
-                                            d * pv_tile_d : (d + 1) * pv_tile_d,
-                                        ],
-                                    )
-                                    T.set_flag("FIX", "M", 4)
+                                    T.set_flag("MTE2", "MTE1", 3)
+                            if idx % 2 == 0:
+                                if idx >= 2:
                                     T.wait_flag("FIX", "M", 4)
-                        T.pipe_barrier("ALL")
-                    with T.Scope("V"):
-                        q = T.alloc_ub((decode_groups, 64), "int8")
-                        zeros_i32 = T.alloc_ub((decode_groups, 16), "int32")
-                        half_values = T.alloc_ub((128, 64), "float16")
-                        values = T.alloc_ub((128, 64), "float32")
-                        half_scales = T.alloc_ub((decode_groups, 1), "float16")
-                        scale = T.alloc_ub((128, 1), "float32")
-                        broadcast = T.alloc_ub((128, 64), "float32")
-                        decoded = T.alloc_ub((tile_slots, dimension), "bfloat16")
-                        flag = T.alloc_ub((max(8, tile_slots),), "int32")
-                        contiguous = T.alloc_ub((8,), "int32")
-                        slot_indices = T.alloc_ub((tile_slots,), "int32")
-                        scale_packets = T.alloc_ub((tile_slots * 16,), "float16")
-                        scale_lanes = T.alloc_ub((decode_groups,), "float32")
-                        scale_blocks = T.alloc_ub((decode_groups,), "float32")
-                        scale_indices = T.alloc_ub((decode_groups,), "int32")
-                        scale_addresses = T.alloc_ub((decode_groups,), "uint32")
-                        x = T.alloc_ub((softmax_heads, selected), "float32")
-                        ids = T.alloc_ub((1, selected), "int32")
-                        valid = T.alloc_ub((1, selected), "float32")
-                        mask = T.alloc_ub((softmax_heads * selected // 8,), "uint8")
-                        maximum = T.alloc_ub((softmax_heads, 1), "float32")
-                        denominator = T.alloc_ub((softmax_heads, 1), "float32")
-                        sink_value = T.alloc_ub((softmax_heads, 1), "float32")
-                        probability = T.alloc_ub((softmax_heads, selected), "bfloat16")
-                        expanded = T.alloc_ub((softmax_heads, selected), "float32")
-                        T.reinterpretcast(q, zeros_i32, "int8_t")
-                        for s in T.serial(steps):
-                            if s < cnt:
-                                r_g = base_row + s
-                                if chunk_overlap:
-                                    parts_per_slot = tile_k // (2 * tile_slots)
-                                    for sl in T.serial(n_slots):
-                                        for part in T.serial(parts_per_slot):
-                                            first = (
-                                                sl * tile_k
-                                                + vid * (tile_k // 2)
-                                                + part * tile_slots
-                                            )
-                                            _gather_tile_sync(
-                                                swa,
-                                                swa_scales,
-                                                long_kv,
-                                                long_scales,
-                                                swa_indices,
-                                                long_indices,
-                                                kv_workspace,
-                                                mask_workspace,
-                                                q,
-                                                zeros_i32,
-                                                half_values,
-                                                values,
-                                                half_scales,
-                                                scale,
-                                                broadcast,
-                                                decoded,
-                                                flag,
-                                                contiguous,
-                                                slot_indices,
-                                                scale_packets,
-                                                scale_lanes,
-                                                scale_blocks,
-                                                scale_indices,
-                                                scale_addresses,
-                                                r_g,
-                                                first,
-                                            )
-                                        T.set_cross_flag("MTE3", 0)
-                                else:
-                                    for part in T.serial(produced // (2 * tile_slots)):
-                                        first = vid * (produced // 2) + part * tile_slots
-                                        _gather_tile_sync(
-                                            swa,
-                                            swa_scales,
-                                            long_kv,
-                                            long_scales,
-                                            swa_indices,
-                                            long_indices,
-                                            kv_workspace,
-                                            mask_workspace,
-                                            q,
-                                            zeros_i32,
-                                            half_values,
-                                            values,
-                                            half_scales,
-                                            scale,
-                                            broadcast,
-                                            decoded,
-                                            flag,
-                                            contiguous,
-                                            slot_indices,
-                                            scale_packets,
-                                            scale_lanes,
-                                            scale_blocks,
-                                            scale_indices,
-                                            scale_addresses,
-                                            r_g,
-                                            first,
-                                        )
-                                    T.set_cross_flag("MTE3", 0)
-                            if s > 0:
-                                r_sm = base_row + s - 1
-                                ws_sm = T.if_then_else(
-                                    rows >= balanced_ctas * 2, cid * 2 + ((s - 1) % 2), r_sm
+                                T.wait_flag("MTE2", "MTE1", 2)
+                                T.evaluate(_qk_mma(query_l1, key_l1_0, sc0))
+                                if idx + 2 < n_slots - 1:
+                                    T.set_flag("MTE1", "MTE2", 2)
+                                T.set_flag("M", "FIX", 4)
+                                T.wait_flag("M", "FIX", 4)
+                                T.copy(
+                                    sc0,
+                                    score_workspace[cid, :, sl * tile_k : (sl + 1) * tile_k],
                                 )
-                                T.wait_cross_flag(1)
-                                T.copy(mask_workspace[r_sm, :], ids)
-                                T.set_flag("MTE2", "V", 6)
-                                T.wait_flag("MTE2", "V", 6)
-                                T.tile.cast(valid, ids, "CAST_NONE", selected)
-                                T.pipe_barrier("V")
-                                T.tile.broadcast(expanded, valid)
-                                T.pipe_barrier("V")
-                                T.tile.compare(mask, expanded, -1.0, "GT")
-                                T.pipe_barrier("V")
-                                for lane in T.serial(half_heads // softmax_heads):
-                                    head = vid * half_heads + lane * softmax_heads
-                                    _softmax_head_tile_sync(
-                                        score_workspace,
-                                        sink,
-                                        probability_workspace,
-                                        ws_sm,
-                                        head,
-                                        x,
-                                        mask,
-                                        maximum,
-                                        denominator,
-                                        sink_value,
-                                        probability,
-                                        expanded,
+                                if idx + 2 < n_slots - 1:
+                                    T.set_flag("FIX", "M", 4)
+                            else:
+                                if idx >= 2:
+                                    T.wait_flag("FIX", "M", 5)
+                                T.wait_flag("MTE2", "MTE1", 3)
+                                T.evaluate(_qk_mma(query_l1, key_l1_1, sc1))
+                                if idx + 2 < n_slots - 1:
+                                    T.set_flag("MTE1", "MTE2", 3)
+                                T.set_flag("M", "FIX", 5)
+                                T.wait_flag("M", "FIX", 5)
+                                T.copy(
+                                    sc1,
+                                    score_workspace[cid, :, sl * tile_k : (sl + 1) * tile_k],
+                                )
+                                if idx + 2 < n_slots - 1:
+                                    T.set_flag("FIX", "M", 5)
+                        T.set_flag("MTE1", "MTE2", 6)
+                        T.wait_flag("MTE1", "MTE2", 6)
+                        T.set_flag("FIX", "M", 6)
+                        T.wait_flag("FIX", "M", 6)
+                        T.wait_cross_flag(0)
+                        T.copy(kv_workspace[cid, 0:tile_k, :], key_l1_0)
+                        T.set_flag("MTE2", "MTE1", 2)
+                        T.wait_flag("MTE2", "MTE1", 2)
+                        T.evaluate(_qk_mma(query_l1, key_l1_0, sc0))
+                        T.set_flag("M", "FIX", 4)
+                        T.wait_flag("M", "FIX", 4)
+                        T.copy(sc0, score_workspace[cid, :, 0:tile_k])
+                        T.set_flag("FIX", "M", 6)
+                        T.wait_flag("FIX", "M", 6)
+                        T.set_flag("MTE1", "MTE2", 6)
+                        T.wait_flag("MTE1", "MTE2", 6)
+                    else:
+                        T.wait_cross_flag(0)
+                        T.copy(kv_workspace[cid, 0:tile_k, :], key_l1_0)
+                        T.set_flag("MTE2", "MTE1", 2)
+                        T.wait_flag("MTE2", "MTE1", 1)
+                        for sl in T.serial(n_slots):
+                            if sl + 1 < n_slots:
+                                if (sl + 1) % 2 == 0:
+                                    T.wait_flag("MTE1", "MTE2", 2)
+                                    T.copy(
+                                        kv_workspace[cid, (sl + 1) * tile_k : (sl + 2) * tile_k, :],
+                                        key_l1_0,
                                     )
-                                T.set_cross_flag("MTE3", 2)
+                                    T.set_flag("MTE2", "MTE1", 2)
+                                else:
+                                    if sl >= 1:
+                                        T.wait_flag("MTE1", "MTE2", 3)
+                                    T.copy(
+                                        kv_workspace[cid, (sl + 1) * tile_k : (sl + 2) * tile_k, :],
+                                        key_l1_1,
+                                    )
+                                    T.set_flag("MTE2", "MTE1", 3)
+                            if sl % 2 == 0:
+                                if sl >= 2:
+                                    T.wait_flag("FIX", "M", 4)
+                                T.wait_flag("MTE2", "MTE1", 2)
+                                T.evaluate(_qk_mma(query_l1, key_l1_0, sc0))
+                                if sl + 2 < n_slots:
+                                    T.set_flag("MTE1", "MTE2", 2)
+                                T.set_flag("M", "FIX", 4)
+                                T.wait_flag("M", "FIX", 4)
+                                T.copy(
+                                    sc0,
+                                    score_workspace[cid, :, sl * tile_k : (sl + 1) * tile_k],
+                                )
+                                if sl + 2 < n_slots:
+                                    T.set_flag("FIX", "M", 4)
+                            else:
+                                if sl >= 2:
+                                    T.wait_flag("FIX", "M", 5)
+                                T.wait_flag("MTE2", "MTE1", 3)
+                                T.evaluate(_qk_mma(query_l1, key_l1_1, sc1))
+                                if sl + 2 < n_slots:
+                                    T.set_flag("MTE1", "MTE2", 3)
+                                T.set_flag("M", "FIX", 5)
+                                T.wait_flag("M", "FIX", 5)
+                                T.copy(
+                                    sc1,
+                                    score_workspace[cid, :, sl * tile_k : (sl + 1) * tile_k],
+                                )
+                                if sl + 2 < n_slots:
+                                    T.set_flag("FIX", "M", 5)
+                        T.set_flag("FIX", "M", 6)
+                        T.wait_flag("FIX", "M", 6)
+                        T.set_flag("MTE1", "MTE2", 6)
+                        T.wait_flag("MTE1", "MTE2", 6)
+                    T.set_cross_flag("FIX", 1)
+                    if not (overlap_reuse or n_slots == 1):
+                        T.copy(kv_workspace[cid, 0:tile_k, :], key_l1_0)
+                    T.set_flag("MTE2", "MTE1", 2)
+                    T.wait_cross_flag(2)
+                    T.copy(probability_workspace[cid, :heads, :], prob_l1[:heads, :])
+                    T.set_flag("MTE2", "MTE1", 1)
+                    T.wait_flag("MTE2", "MTE1", 1)
+                    for k in T.serial(n_slots):
+                        if k + 1 < n_slots:
+                            if (k + 1) % 2 == 0:
+                                T.wait_flag("MTE1", "MTE2", 2)
+                                T.copy(
+                                    kv_workspace[cid, (k + 1) * tile_k : (k + 2) * tile_k, :],
+                                    key_l1_0,
+                                )
+                                T.set_flag("MTE2", "MTE1", 2)
+                            else:
+                                if k >= 1:
+                                    T.wait_flag("MTE1", "MTE2", 3)
+                                T.copy(
+                                    kv_workspace[cid, (k + 1) * tile_k : (k + 2) * tile_k, :],
+                                    key_l1_1,
+                                )
+                                T.set_flag("MTE2", "MTE1", 3)
+                        if k % 2 == 0:
+                            T.wait_flag("MTE2", "MTE1", 2)
+                            T.evaluate(_pv_mma_dual(prob_l1, key_l1_0, out_acc_0, k, 0))
+                            T.evaluate(_pv_mma_dual(prob_l1, key_l1_0, out_acc_1, k, 1))
+                            if k + 2 < n_slots:
+                                T.set_flag("MTE1", "MTE2", 2)
+                        else:
+                            T.wait_flag("MTE2", "MTE1", 3)
+                            T.evaluate(_pv_mma_dual(prob_l1, key_l1_1, out_acc_0, k, 0))
+                            T.evaluate(_pv_mma_dual(prob_l1, key_l1_1, out_acc_1, k, 1))
+                            if k + 2 < n_slots:
+                                T.set_flag("MTE1", "MTE2", 3)
+                    T.set_flag("MTE1", "MTE2", 6)
+                    T.wait_flag("MTE1", "MTE2", 6)
+                    T.set_flag("M", "FIX", 4)
+                    T.wait_flag("M", "FIX", 4)
+                    T.copy(out_acc_0, output[cid, :heads, 0:pv_tile_d])
+                    T.copy(out_acc_1, output[cid, :heads, pv_tile_d:dimension])
+                    T.pipe_barrier("ALL")
+                with T.Scope("V"):
+                    q_pp = T.alloc_ub((2, dec_groups, 64), "int8")
+                    zeros_pp = T.alloc_ub((2, dec_groups, 16), "int32")
+                    decoded_pp = T.alloc_ub((2, dec_tile_slots, dimension), "bfloat16")
+                    dec_grp_pp = _contiguous_view(decoded_pp, (2, dec_groups, 64))
+                    half_values = T.alloc_ub((128, 64), "float16")
+                    values = T.alloc_ub((128, 64), "float32")
+                    broadcast = T.alloc_ub((128, 64), "float32")
+                    hs_pp = T.alloc_ub((2, dec_groups, 1), "float16")
+                    hs_flat_pp = _contiguous_view(hs_pp, (2, dec_groups))
+                    scale = T.alloc_ub((128, 1), "float32")
+                    contig_pp = T.alloc_ub((2, 8), "int32")
+                    spkt_pp = T.alloc_ub((2, dec_tile_slots * 16), "float16")
+                    my_idx = T.alloc_ub((half_produced,), "int32")
+                    my_idx_f = T.alloc_ub((half_produced,), "float32")
+                    my_flags = T.alloc_ub((half_produced,), "int32")
+                    my_zeros = T.alloc_ub((half_produced,), "float32")
+                    my_caps = T.alloc_ub((half_produced,), "float32")
+                    my_mask0 = T.alloc_ub((half_produced // 8,), "uint8")
+                    my_mask1 = T.alloc_ub((half_produced // 8,), "uint8")
+                    scale_lanes = T.alloc_ub((dec_groups,), "float32")
+                    scale_blocks = T.alloc_ub((dec_groups,), "float32")
+                    scale_indices = T.alloc_ub((dec_groups,), "int32")
+                    scale_addresses = T.alloc_ub((dec_groups,), "uint32")
+                    sink_all = T.alloc_ub((heads,), "float32")
+                    ids = T.alloc_ub((1, selected), "int32")
+                    valid_f = T.alloc_ub((1, selected), "float32")
+                    mask_sm = T.alloc_ub((softmax_heads * selected // 8,), "uint8")
+                    maximum = T.alloc_ub((softmax_heads, 1), "float32")
+                    denominator = T.alloc_ub((softmax_heads, 1), "float32")
+                    sink_value = T.alloc_ub((softmax_heads, 1), "float32")
+                    x_sm = _contiguous_view(values, (softmax_heads, selected))
+                    expanded_sm = _contiguous_view(broadcast, (softmax_heads, selected))
+                    prob_pp = _contiguous_view(decoded_pp, (2, softmax_heads, selected))
+
+                    T.reinterpretcast(q_pp, zeros_pp, "int8_t")
+                    T.copy(sink[:], sink_all[:])
+                    if need_long_gather:
+                        if vid == 0:
+                            T.copy(swa_indices[cid, 0:128], my_idx[0:128])
+                            T.copy(long_indices[cid, 0:192], my_idx[128:320])
+                        else:
+                            T.copy(long_indices[cid, 192:512], my_idx[0:320])
+                    else:
+                        T.copy(swa_indices[cid, vid * 64 : (vid + 1) * 64], my_idx[0:64])
+                    T.set_flag("MTE2", "S", 5)
+                    T.set_flag("MTE2", "V", 5)
+
+                    T.tile.fill(my_zeros, 0.0)
+                    if need_long_gather:
+                        T.tile.fill(my_caps, T.float32(float(compressed_capacity)))
+                        if vid == 0:
+                            T.tile.fill(my_caps[0:128], T.float32(float(capacity)))
+                    else:
+                        T.tile.fill(my_caps, T.float32(float(capacity)))
+                    T.tile.createvecindex(scale_lanes, 0.0)
+                    T.pipe_barrier("V")
+                    T.tile.mul(scale_blocks, scale_lanes, 0.125)
+                    T.pipe_barrier("V")
+                    T.tile.cast(scale_indices, scale_blocks, "CAST_FLOOR", dec_groups)
+                    T.pipe_barrier("V")
+                    T.tile.cast(scale_blocks, scale_indices, "CAST_NONE", dec_groups)
+                    T.pipe_barrier("V")
+                    T.tile.mul(scale_blocks, scale_blocks, 8.0)
+                    T.pipe_barrier("V")
+                    T.tile.add(scale_lanes, scale_lanes, scale_blocks)
+                    T.pipe_barrier("V")
+                    T.tile.mul(scale_lanes, scale_lanes, 2.0)
+                    T.pipe_barrier("V")
+                    T.tile.cast(scale_indices, scale_lanes, "CAST_RINT", dec_groups)
+                    T.pipe_barrier("V")
+                    T.reinterpretcast(scale_addresses, scale_indices, "uint32_t")
+
+                    T.wait_flag("MTE2", "V", 5)
+                    T.tile.cast(my_idx_f, my_idx, "CAST_NONE", half_produced)
+                    T.pipe_barrier("V")
+                    T.tile.compare(my_mask0, my_idx_f, 0.0, "GE")
+                    T.pipe_barrier("V")
+                    T.tile.compare(my_mask1, my_idx_f, my_caps, "LT")
+                    T.pipe_barrier("V")
+                    T.tile.select(
+                        my_idx_f,
+                        my_mask0,
+                        my_zeros,
+                        -1.0,
+                        "VSEL_TENSOR_SCALAR_MODE",
+                    )
+                    T.pipe_barrier("V")
+                    T.tile.select(
+                        my_idx_f,
+                        my_mask1,
+                        my_idx_f,
+                        -1.0,
+                        "VSEL_TENSOR_SCALAR_MODE",
+                    )
+                    T.pipe_barrier("V")
+                    T.tile.cast(my_flags, my_idx_f, "CAST_RINT", half_produced)
+                    T.set_flag("V", "MTE3", 7)
+                    T.wait_flag("V", "MTE3", 7)
+                    T.copy(
+                        my_flags,
+                        mask_workspace[cid, vid * half_produced : (vid + 1) * half_produced],
+                    )
+                    T.wait_flag("MTE2", "S", 5)
+
+                    flat_swa = _contiguous_view(swa, (storage * 8, 64))
+                    flat_scales = _contiguous_view(swa_scales, (storage * 8,))
+                    flat_long = _contiguous_view(long_kv, (compressed_capacity * 8, 64))
+                    flat_long_scales = _contiguous_view(long_scales, (compressed_capacity * 8,))
+                    n_parts = half_produced // dec_tile_slots
+
+                    for p in T.serial(n_parts + 1):
+                        if p < n_parts:
+                            b = p % 2
+                            pf_first = vid * half_produced + p * dec_tile_slots
+                            idx_off = p * dec_tile_slots
+                            if p >= 2:
+                                if b == 0:
+                                    T.wait_flag("V", "MTE2", 0)
+                                else:
+                                    T.wait_flag("V", "MTE2", 1)
+                            if need_long_gather:
+                                if pf_first < 128:
+                                    _gather_swa_hoisted_pp(
+                                        swa,
+                                        flat_swa,
+                                        flat_scales,
+                                        my_idx,
+                                        q_pp,
+                                        zeros_pp,
+                                        hs_pp,
+                                        hs_flat_pp,
+                                        contig_pp,
+                                        spkt_pp,
+                                        idx_off,
+                                        b,
+                                    )
+                                else:
+                                    _gather_long_hoisted_pp(
+                                        long_kv,
+                                        flat_long,
+                                        flat_long_scales,
+                                        my_idx,
+                                        q_pp,
+                                        zeros_pp,
+                                        hs_pp,
+                                        hs_flat_pp,
+                                        contig_pp,
+                                        spkt_pp,
+                                        idx_off,
+                                        b,
+                                    )
+                            else:
+                                _gather_swa_hoisted_pp(
+                                    swa,
+                                    flat_swa,
+                                    flat_scales,
+                                    my_idx,
+                                    q_pp,
+                                    zeros_pp,
+                                    hs_pp,
+                                    hs_flat_pp,
+                                    contig_pp,
+                                    spkt_pp,
+                                    idx_off,
+                                    b,
+                                )
+                            if b == 0:
+                                T.set_flag("MTE2", "V", 0)
+                            else:
+                                T.set_flag("MTE2", "V", 1)
+                        if p >= 1:
+                            db = (p - 1) % 2
+                            dec_first = vid * half_produced + (p - 1) * dec_tile_slots
+                            if p >= 3:
+                                if db == 0:
+                                    T.wait_flag("MTE3", "V", 4)
+                                else:
+                                    T.wait_flag("MTE3", "V", 5)
+                            if db == 0:
+                                T.wait_flag("MTE2", "V", 0)
+                            else:
+                                T.wait_flag("MTE2", "V", 1)
+                            if contig_pp[db, 0] == 0:
+                                T.tile.gather(
+                                    hs_flat_pp[db, :],
+                                    spkt_pp[db, :],
+                                    scale_addresses,
+                                    0,
+                                )
+                                T.pipe_barrier("V")
+                            _decode_128_pp(
+                                q_pp,
+                                half_values,
+                                values,
+                                hs_pp,
+                                scale,
+                                broadcast,
+                                dec_grp_pp,
+                                db,
+                            )
+                            if p + 1 < n_parts:
+                                if db == 0:
+                                    T.set_flag("V", "MTE2", 0)
+                                else:
+                                    T.set_flag("V", "MTE2", 1)
+                            if db == 0:
+                                T.set_flag("V", "MTE3", 4)
+                                T.wait_flag("V", "MTE3", 4)
+                            else:
+                                T.set_flag("V", "MTE3", 5)
+                                T.wait_flag("V", "MTE3", 5)
+                            T.copy(
+                                decoded_pp[db, :, :],
+                                kv_workspace[cid, dec_first : dec_first + dec_tile_slots, :],
+                            )
+                            if p + 1 < n_parts:
+                                if db == 0:
+                                    T.set_flag("MTE3", "V", 4)
+                                else:
+                                    T.set_flag("MTE3", "V", 5)
+                    T.set_cross_flag("MTE3", 0)
+                    T.set_flag("V", "MTE2", 7)
+                    T.wait_flag("V", "MTE2", 7)
+                    T.set_flag("MTE3", "V", 7)
+                    T.wait_flag("MTE3", "V", 7)
+
+                    head = vid * half_heads
+                    for h_i in T.unroll(softmax_heads):
+                        sink_value[h_i, 0] = sink_all[head + h_i]
+                    T.set_flag("S", "V", 6)
+
+                    # Wait for Cube QK (which also synchronizes both AIVs' mask_workspace writes).
+                    T.wait_cross_flag(1)
+                    T.copy(mask_workspace[cid, :], ids)
+                    T.copy(score_workspace[cid, head : head + softmax_heads, :], x_sm)
+                    T.set_flag("MTE2", "V", 6)
+                    T.wait_flag("MTE2", "V", 6)
+                    T.tile.cast(valid_f, ids, "CAST_NONE", selected)
+                    T.tile.mul(x_sm, x_sm, dimension**-0.5)
+                    T.pipe_barrier("V")
+                    T.tile.broadcast(expanded_sm, valid_f)
+                    T.pipe_barrier("V")
+                    T.tile.compare(mask_sm, expanded_sm, -1.0, "GT")
+                    T.pipe_barrier("V")
+                    T.tile.select(
+                        x_sm,
+                        mask_sm,
+                        x_sm,
+                        -T.infinity("float32"),
+                        "VSEL_TENSOR_SCALAR_MODE",
+                    )
+                    T.pipe_barrier("V")
+                    T.reduce_max(x_sm, maximum, dim=1)
+                    T.wait_flag("S", "V", 6)
+                    T.pipe_barrier("V")
+                    T.tile.max(maximum, maximum, sink_value)
+                    T.pipe_barrier("V")
+                    T.tile.broadcast(expanded_sm, maximum)
+                    T.pipe_barrier("V")
+                    T.tile.sub(x_sm, x_sm, expanded_sm)
+                    T.pipe_barrier("V")
+                    T.tile.exp(x_sm, x_sm)
+                    T.pipe_barrier("V")
+                    T.reduce_sum(x_sm, denominator, dim=1)
+                    T.tile.sub(sink_value, sink_value, maximum)
+                    T.pipe_barrier("V")
+                    T.tile.exp(sink_value, sink_value)
+                    T.pipe_barrier("V")
+                    T.tile.add(denominator, denominator, sink_value)
+                    T.pipe_barrier("V")
+                    T.tile.broadcast(expanded_sm, denominator)
+                    T.pipe_barrier("V")
+                    T.tile.div(x_sm, x_sm, expanded_sm)
+                    T.pipe_barrier("V")
+                    T.tile.cast(prob_pp[0, :, :], x_sm, "CAST_RINT", softmax_heads * selected)
+                    T.set_flag("V", "MTE3", 2)
+                    T.wait_flag("V", "MTE3", 2)
+                    T.copy(
+                        prob_pp[0, :, :],
+                        probability_workspace[cid, head : head + softmax_heads, :],
+                    )
+                    T.set_cross_flag("MTE3", 2)
+                    T.pipe_barrier("ALL")
 
         return (
-            main_explicit_pipe.with_attr("orinfer.coupled_resources", True)
+            main_row_wave5.with_attr("orinfer.coupled_resources", True)
             .with_attr("orinfer.explicit_cross_sync", True)
             .with_attr("orinfer.explicit_sync", True)
+            .with_attr("orinfer.linear_allocation", True)
             .with_attr(
                 "orinfer.component_sources",
                 [

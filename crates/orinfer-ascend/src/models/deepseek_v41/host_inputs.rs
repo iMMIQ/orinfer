@@ -78,13 +78,17 @@ fn read(store: &SharedInt8Rows, ids: &[u64], valid: &[bool]) -> Result<Arc<Paylo
         mask: valid.iter().map(|&v| u8::from(v)).collect(),
     }))
 }
+struct WindowData {
+    layer_ids: BTreeMap<usize, Vec<u64>>,
+    valid: Vec<bool>,
+    payloads: BTreeMap<usize, Arc<Payload>>,
+}
 pub(super) struct Window {
     pub owner: usize,
     pub offset: usize,
     pub rows: usize,
-    layer_ids: BTreeMap<usize, Arc<Vec<u64>>>,
-    valid: Arc<Vec<bool>>,
-    prepared: Arc<Prepared<BTreeMap<usize, Arc<Payload>>>>,
+    prepared: Arc<Prepared<WindowData>>,
+    started: AtomicBool,
     active: Arc<AtomicBool>,
 }
 impl Window {
@@ -98,48 +102,48 @@ impl Window {
         active: Arc<AtomicBool>,
     ) -> Result<Arc<Self>> {
         let rows = tokens.len();
-        let (mut hashes, mut valid) = (vec![], vec![]);
-        hasher.hash_into(&history, &tokens, &mut hashes, &mut valid)?;
-        let mut layer_ids = BTreeMap::new();
-        for (layer_index, layer) in hasher.layout().layers.iter().enumerate() {
-            layer_ids.insert(
-                layer.layer,
-                Arc::new(layer_ids_for(&hasher, layer_index, &hashes, &valid)),
-            );
-        }
-        let valid = Arc::new(valid);
-        let input_layers = layer_ids.clone();
-        let input_valid = Arc::clone(&valid);
+        let history = if history.len() > 3 {
+            history[history.len() - 3..].to_vec()
+        } else {
+            history
+        };
         let prepared = Prepared::new(move || {
             let stores = tables
                 .get()
                 .ok_or("Host tables not ready")?
                 .as_ref()
                 .map_err(Clone::clone)?;
+            let (mut hashes, mut valid) = (vec![], vec![]);
+            hasher.hash_into(&history, &tokens, &mut hashes, &mut valid)?;
+            let mut layer_ids = BTreeMap::new();
             let mut payloads = BTreeMap::new();
-            for (layer, ids) in &input_layers {
-                payloads.insert(
-                    *layer,
-                    read(
-                        stores.get(layer).ok_or("Engram table missing")?,
-                        ids,
-                        &input_valid,
-                    )?,
-                );
+            for (layer_index, layer) in hasher.layout().layers.iter().enumerate() {
+                let ids = layer_ids_for(&hasher, layer_index, &hashes, &valid);
+                let payload = read(
+                    stores.get(&layer.layer).ok_or("Engram table missing")?,
+                    &ids,
+                    &valid,
+                )?;
+                layer_ids.insert(layer.layer, ids);
+                payloads.insert(layer.layer, payload);
             }
-            Ok(payloads)
+            Ok(WindowData {
+                layer_ids,
+                valid,
+                payloads,
+            })
         });
         Ok(Arc::new(Self {
             owner,
             offset,
             rows,
-            layer_ids,
-            valid,
             prepared: Arc::new(prepared),
+            started: AtomicBool::new(false),
             active,
         }))
     }
     pub fn start(&self) {
+        self.started.store(true, Ordering::Release);
         self.prepared.start(&self.active);
     }
     pub fn start_all(windows: &[Arc<Self>]) {
@@ -149,6 +153,9 @@ impl Window {
         if windows.len() == 1 {
             first.start();
             return;
+        }
+        for window in windows {
+            window.started.store(true, Ordering::Release);
         }
         if rayon::current_num_threads() < 2
             || first
@@ -189,19 +196,38 @@ pub(super) struct Hint {
     pub destination: Range<usize>,
     pub source: Range<usize>,
 }
-type PrimaryPrefetch = (Vec<u64>, Vec<bool>, Rows);
+struct PrefetchSpec {
+    hasher: Arc<Hasher>,
+    segments: Vec<(Vec<u32>, Vec<u32>)>,
+    total_rows: usize,
+}
+struct PrefetchedHashes {
+    hashes: Vec<i64>,
+    valid: Vec<bool>,
+}
 
 pub(super) struct First {
     pub layer: usize,
     hints: Arc<Vec<Hint>>,
     pub prepared: Arc<Prepared<Rows>>,
-    primary_prefetch: Arc<Prepared<PrimaryPrefetch>>,
-    primary_started: AtomicBool,
+    prefetch_spec: OnceLock<PrefetchSpec>,
+    prefetch_hashes: Arc<Prepared<PrefetchedHashes>>,
+    matched_layers: BTreeMap<usize, Arc<Prepared<Rows>>>,
+    matched_extra_started: BTreeMap<usize, AtomicBool>,
     extras: BTreeMap<usize, (Arc<Prepared<Rows>>, AtomicBool)>,
 }
 impl First {
     pub fn new(layers: &[usize], hints: Vec<Hint>) -> Arc<Self> {
         let primary = layers.first().copied().unwrap_or(0);
+        let matched_layers = layers
+            .iter()
+            .map(|&layer| (layer, Arc::new(Prepared::deferred())))
+            .collect();
+        let matched_extra_started = layers
+            .iter()
+            .skip(1)
+            .map(|&layer| (layer, AtomicBool::new(false)))
+            .collect();
         let extras = layers
             .iter()
             .skip(1)
@@ -216,33 +242,91 @@ impl First {
             layer: primary,
             hints: Arc::new(hints),
             prepared: Arc::new(Prepared::deferred()),
-            primary_prefetch: Arc::new(Prepared::deferred()),
-            primary_started: AtomicBool::new(false),
+            prefetch_spec: OnceLock::new(),
+            prefetch_hashes: Arc::new(Prepared::deferred()),
+            matched_layers,
+            matched_extra_started,
             extras,
         })
     }
     pub fn handles_layer(&self, layer: usize) -> bool {
         layer == self.layer || self.extras.contains_key(&layer)
     }
-    /// Launch background gather for the primary Engram layer (e.g. layer 1) so
-    /// decode verification RAM reads overlap with verification IPC and layer 0.
-    /// `get()` validates exact `(ids, valid)` identity before reusing it.
-    pub fn prefetch_primary(
+    pub fn matches_segments<'a>(
         &self,
+        segments: impl ExactSizeIterator<Item = (&'a [u32], &'a [u32])>,
+    ) -> bool {
+        let Some(spec) = self.prefetch_spec.get() else {
+            return false;
+        };
+        if spec.segments.len() != segments.len() {
+            return false;
+        }
+        spec.segments
+            .iter()
+            .zip(segments)
+            .all(|((kh, kt), (h, t))| {
+                let tail = &h[h.len().saturating_sub(3)..];
+                kh.as_slice() == tail && kt.as_slice() == t
+            })
+    }
+    fn ensure_prefetch_hashes(&self) -> Result<&PrefetchedHashes> {
+        self.prefetch_hashes.get_or(|| {
+            let spec = self
+                .prefetch_spec
+                .get()
+                .ok_or("Missing Engram prefetch specification")?;
+            let hasher = &spec.hasher;
+            let mut hashes = Vec::with_capacity(spec.total_rows * hasher.values_per_token());
+            let mut valid = Vec::with_capacity(spec.total_rows);
+            let mut h = Vec::new();
+            let mut v = Vec::new();
+            for (history, tokens) in &spec.segments {
+                hasher.hash_into(history, tokens, &mut h, &mut v)?;
+                hashes.extend_from_slice(&h);
+                valid.extend_from_slice(&v);
+            }
+            Ok(PrefetchedHashes { hashes, valid })
+        })
+    }
+    fn ensure_matched_layer(
+        &self,
+        layer: usize,
+        layer_index: usize,
+        hasher: &Hasher,
+        tables: &BTreeMap<usize, SharedInt8Rows>,
+        hashed: &PrefetchedHashes,
+    ) -> Result<&Rows> {
+        let slot = self
+            .matched_layers
+            .get(&layer)
+            .ok_or("Engram layer not prepared in host inputs")?;
+        slot.get_or(|| {
+            let store = tables.get(&layer).ok_or("Engram table missing")?;
+            let ids = layer_ids_for(hasher, layer_index, &hashed.hashes, &hashed.valid);
+            assemble(layer, store, &ids, &hashed.valid, &self.hints)
+        })
+    }
+    pub fn prefetch_extra_matched(
+        self: &Arc<Self>,
+        layer: usize,
         tables: Arc<BTreeMap<usize, SharedInt8Rows>>,
-        ids: Vec<u64>,
-        valid: Vec<bool>,
     ) {
-        if rayon::current_num_threads() < 2
-            || self.prepared.is_ready()
-            || self
-                .primary_started
-                .compare_exchange(
-                    false,
-                    true,
-                    std::sync::atomic::Ordering::AcqRel,
-                    std::sync::atomic::Ordering::Acquire,
-                )
+        if rayon::current_num_threads() < 2 {
+            return;
+        }
+        let Some(spec) = self.prefetch_spec.get() else {
+            return;
+        };
+        let Some(slot) = self.matched_layers.get(&layer) else {
+            return;
+        };
+        let Some(started) = self.matched_extra_started.get(&layer) else {
+            return;
+        };
+        if slot.is_ready()
+            || started
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
         {
             return;
@@ -250,16 +334,41 @@ impl First {
         let Some(lane) = extra_prefetch_lane() else {
             return;
         };
-        let layer = self.layer;
-        let slot = Arc::clone(&self.primary_prefetch);
-        let hints = Arc::clone(&self.hints);
+        let Some(layer_index) = spec
+            .hasher
+            .layout()
+            .layers
+            .iter()
+            .position(|l| l.layer == layer)
+        else {
+            return;
+        };
+        let hasher = Arc::clone(&spec.hasher);
+        let first = Arc::clone(self);
         let _ = lane.try_submit(move || {
-            let _ = slot.get_or(|| {
-                let store = tables.get(&layer).ok_or("Engram table missing")?;
-                let rows = assemble(layer, store, &ids, &valid, &hints)?;
-                Ok((ids, valid, rows))
-            });
+            if let Ok(hashed) = first.ensure_prefetch_hashes() {
+                let _ = first.ensure_matched_layer(layer, layer_index, &hasher, &tables, hashed);
+            }
         });
+    }
+    pub fn get_matched(
+        &self,
+        layer: usize,
+        tables: &BTreeMap<usize, SharedInt8Rows>,
+    ) -> Result<&Rows> {
+        let spec = self
+            .prefetch_spec
+            .get()
+            .ok_or("Missing Engram prefetch specification")?;
+        let layer_index = spec
+            .hasher
+            .layout()
+            .layers
+            .iter()
+            .position(|l| l.layer == layer)
+            .ok_or("Engram layer missing")?;
+        let hashed = self.ensure_prefetch_hashes()?;
+        self.ensure_matched_layer(layer, layer_index, &spec.hasher, tables, hashed)
     }
     /// Launch background gather for a later Engram layer (e.g. layer 14) once per
     /// forward so it overlaps with layers 0..13 running on the NPU.
@@ -312,17 +421,6 @@ impl First {
         valid: &[bool],
     ) -> Result<&Rows> {
         if layer == self.layer {
-            if self.primary_started.load(Ordering::Acquire)
-                && let Ok((cached_ids, cached_valid, cached_rows)) = self.primary_prefetch.get()
-            {
-                let live_ids = ids()?;
-                if *cached_ids == live_ids && cached_valid.as_slice() == valid {
-                    return Ok(cached_rows);
-                }
-                return self
-                    .prepared
-                    .get_or(|| assemble(layer, store, &live_ids, valid, &self.hints));
-            }
             return self
                 .prepared
                 .get_or(|| assemble(layer, store, &ids()?, valid, &self.hints));
@@ -367,20 +465,21 @@ fn assemble(
     for hint in candidates {
         let d = hint.destination.clone();
         let s = hint.source.clone();
-        // Reject overlapping, out-of-range, or changed row identities/media before waiting.
+        // Reject overlapping, out-of-range, unstarted, or changed row identities/media before waiting.
         if d.start >= cursor
             && d.len() == s.len()
             && !d.is_empty()
             && d.end <= valid.len()
             && s.end <= hint.window.rows
-            && hint.window.layer_ids.get(&layer).is_some_and(|w_ids| {
-                ids[d.start * LANES..d.end * LANES] == w_ids[s.start * LANES..s.end * LANES]
-            })
-            && valid[d.clone()] == hint.window.valid[s.clone()]
+            && (hint.window.started.load(Ordering::Acquire) || hint.window.prepared.is_ready())
         {
             let started = Instant::now();
             if let Ok(data) = hint.window.prepared.get()
-                && let Some(payload) = data.get(&layer)
+                && data.layer_ids.get(&layer).is_some_and(|w_ids| {
+                    ids[d.start * LANES..d.end * LANES] == w_ids[s.start * LANES..s.end * LANES]
+                })
+                && valid[d.clone()] == data.valid[s.clone()]
+                && let Some(payload) = data.payloads.get(&layer)
             {
                 cursor = d.end;
                 matched.push((d, s, Arc::clone(payload)));
@@ -450,10 +549,12 @@ impl Team {
             First::new(&layers, hints)
         })
     }
-    /// Pre-hash and start background Engram gather for the primary layer (layer 1)
-    /// on small decode/verification packets before NPU submission starts.
-    pub fn prefetch_first_primary(&self, first: &First, segments: &[(&[u32], &[u32])]) {
-        let Some(hasher) = self.host_hasher.as_ref() else {
+    /// Queue asynchronous Engram hashing and host-RAM gather for the primary layer
+    /// (plus all extra layers on small <128-row packets) off the main thread before
+    /// NPU submission starts. Worker ranks verify the exact `(history_tail, tokens)`
+    /// key in O(N) byte equality and reuse the single shared hash+gather result.
+    pub fn prefetch_first_primary(&self, first: &Arc<First>, segments: &[(&[u32], &[u32])]) {
+        let Some(hasher) = self.host_hasher.as_ref().map(Arc::clone) else {
             return;
         };
         let Some(tables) = self
@@ -465,29 +566,52 @@ impl Team {
         else {
             return;
         };
-        let mut hashes = Vec::new();
-        let mut valid = Vec::new();
-        for &(history, tokens) in segments {
-            let mut h = Vec::new();
-            let mut v = Vec::new();
-            if hasher.hash_into(history, tokens, &mut h, &mut v).is_err() {
-                return;
-            }
-            hashes.extend(h);
-            valid.extend(v);
-        }
-        if valid.is_empty() {
+        let total_rows: usize = segments.iter().map(|(_, tokens)| tokens.len()).sum();
+        if total_rows == 0 {
             return;
         }
-        if let Some(layer_index) = hasher
-            .layout()
-            .layers
+        let owned: Vec<(Vec<u32>, Vec<u32>)> = segments
             .iter()
-            .position(|l| l.layer == first.layer)
+            .map(|&(history, tokens)| {
+                let tail = &history[history.len().saturating_sub(3)..];
+                (tail.to_vec(), tokens.to_vec())
+            })
+            .collect();
+        if first
+            .prefetch_spec
+            .set(PrefetchSpec {
+                hasher: Arc::clone(&hasher),
+                segments: owned,
+                total_rows,
+            })
+            .is_err()
         {
-            let ids = layer_ids_for(hasher, layer_index, &hashes, &valid);
-            first.prefetch_primary(tables, ids, valid);
+            return;
         }
+        if rayon::current_num_threads() < 2 {
+            return;
+        }
+        let Some(lane) = extra_prefetch_lane() else {
+            return;
+        };
+        let first = Arc::clone(first);
+        let _ = lane.try_submit(move || {
+            let Ok(hashed) = first.ensure_prefetch_hashes() else {
+                return;
+            };
+            let prefetch_all = hashed.valid.len() < 128;
+            for (layer_index, layer_spec) in hasher.layout().layers.iter().enumerate() {
+                if layer_spec.layer == first.layer || prefetch_all {
+                    let _ = first.ensure_matched_layer(
+                        layer_spec.layer,
+                        layer_index,
+                        &hasher,
+                        &tables,
+                        hashed,
+                    );
+                }
+            }
+        });
     }
     pub fn forecast_input(
         &self,

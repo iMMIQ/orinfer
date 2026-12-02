@@ -72,119 +72,197 @@ def _scatter(
             errors: T.Tensor((rows,), "int32"),
         ):
             with T.Kernel(T.min(20, T.ceildiv(rows, tile_rows * 2)), is_npu=True) as (cid, vid):
-                xb = T.alloc_ub((groups, 64), "bfloat16")
-                x = T.alloc_ub((groups, 64), "float32")
-                absolute = T.alloc_ub((groups, 64), "float32")
-                maximum = T.alloc_ub((groups, 1), "float32")
-                scale = T.alloc_ub((groups, 1), "float32")
-                divisor = T.alloc_ub((groups, 1), "float32")
-                scale_high = T.alloc_ub((groups, 1), "float32")
-                scale_low = T.alloc_ub((groups, 1), "float32")
-                half_scales = T.alloc_ub((groups, 1), "float16")
-                row_hs = T.alloc_ub((16,), "float16")
-                floor_half = T.alloc_ub((groups, 1), "float16")
-                floor = T.alloc_ub((groups, 1), "float32")
-                broadcast = T.alloc_ub((groups, 64), "float32")
-                zero = T.alloc_ub((groups, 64), "float32")
-                residual = T.alloc_ub((groups, 64), "float32")
-                high = T.alloc_ub((groups, 64), "float32")
-                low = T.alloc_ub((groups, 64), "float32")
-                product = T.alloc_ub((groups, 64), "float32")
-                rounded = T.alloc_ub((groups, 64), "float16")
-                q = T.alloc_ub((groups, 64), "int8")
-                idx_ub = T.alloc_ub((tile_rows,), "int32")
-                err_ub = T.alloc_ub((tile_rows,), "int32")
-                zero_err = T.alloc_ub((tile_rows,), "int32")
-                contig = T.alloc_ub((8,), "int32")
-                flat_src = _contiguous_view(source, (rows * 8, 64))
-                flat_cache = _contiguous_view(cache, (table_rows * 8, 64))
-                flat_scales = _contiguous_view(scales, (table_rows * 8,))
-                hs_flat = _contiguous_view(half_scales, (groups,))
-                T.tile.fill(xb, 0.0)
-                T.tile.fill(divisor, 127.0)
-                T.tile.fill(floor_half, 2.0**-24)
-                T.tile.cast(floor, floor_half, "CAST_NONE", groups)
-                T.tile.fill(zero, 0.0)
-                T.tile.fill(zero_err, 0)
-                slots = T.min(20, T.ceildiv(rows, tile_rows * 2))
-                lanes = slots * 2
-                aiv = cid * 2 + vid
-                n_tiles = T.ceildiv(rows, tile_rows)
-                if aiv < n_tiles:
-                    for step in T.serial(T.ceildiv(n_tiles - aiv, lanes)):
-                        base = (aiv + step * lanes) * tile_rows
-                        valid = T.min(tile_rows, rows - base)
-                        T.copy(flat_src[base * 8 : (base + valid) * 8, :], xb[: valid * 8, :])
-                        T.copy(indices[base : base + valid], idx_ub[:valid])
-                        T.tile.cast(x, xb, "CAST_NONE", groups * 64)
-                        T.tile.min(x, x, 8319008.0)
-                        T.tile.max(x, x, -8319008.0)
-                        T.tile.abs(absolute, x)
-                        T.reduce_max(absolute, maximum, dim=1)
-                        div_127_fp32(maximum, divisor, scale, scale_high, scale_low)
-                        T.tile.max(scale, scale, floor)
-                        T.tile.min(scale, scale, 65504.0)
-                        T.tile.cast(half_scales, scale, "CAST_RINT", groups)
-                        T.tile.cast(scale, half_scales, "CAST_NONE", groups)
-                        T.tile.broadcast(broadcast, scale)
-                        div_fp32_rows(
-                            x, broadcast, broadcast, zero, x, residual, high, low, product
-                        )
-                        T.tile.min(x, x, 127.0)
-                        T.tile.max(x, x, -127.0)
-                        T.tile.round(x, x, groups * 64)
-                        T.tile.cast(rounded, x, "CAST_RINT", groups * 64)
-                        T.tile.cast(q, rounded, "CAST_RINT", groups * 64)
-                        T.set_flag("MTE2", "S", 5)
-                        T.wait_flag("MTE2", "S", 5)
-                        T.set_flag("V", "S", 4)
-                        T.wait_flag("V", "S", 4)
-                        src0 = idx_ub[0]
-                        contig[0] = 0
-                        if (
-                            src0 >= 0
-                            and src0 + valid <= cap
-                            and (src0 % table_rows) + valid <= table_rows
-                            and (not retain_tail or base >= rows - table_rows)
-                        ):
-                            contig[0] = 1
-                            for r in T.serial(1, valid):
-                                if idx_ub[r] != src0 + r:
-                                    contig[0] = 0
-                        if contig[0] != 0:
-                            dst0 = src0 % table_rows if logical_capacity else src0
-                            T.set_flag("V", "MTE3", 5)
-                            T.wait_flag("V", "MTE3", 5)
-                            T.copy(q[: valid * 8, :], flat_cache[dst0 * 8 : (dst0 + valid) * 8, :])
-                            T.copy(hs_flat[: valid * 8], flat_scales[dst0 * 8 : (dst0 + valid) * 8])
-                            T.copy(zero_err[:valid], errors[base : base + valid])
-                        else:
-                            for r in T.serial(valid):
-                                src_idx = idx_ub[r]
-                                if (
-                                    src_idx >= 0
-                                    and src_idx < cap
-                                    and (not retain_tail or base + r >= rows - table_rows)
-                                ):
-                                    dst_idx = src_idx % table_rows if logical_capacity else src_idx
-                                    for g in T.serial(8):
-                                        row_hs[g] = hs_flat[r * 8 + g]
-                                    T.set_flag("S", "MTE3", 4)
-                                    T.wait_flag("S", "MTE3", 4)
-                                    T.copy(q[r * 8 : (r + 1) * 8, :], cache[dst_idx, :, :])
-                                    T.copy(row_hs[:8], scales[dst_idx, :])
-                                    T.set_flag("MTE3", "S", 4)
-                                    T.wait_flag("MTE3", "S", 4)
-                                    err_ub[r] = 0
-                                else:
-                                    err_ub[r] = T.if_then_else(src_idx < -1 or src_idx >= cap, 1, 0)
-                            T.set_flag("S", "MTE3", 5)
-                            T.wait_flag("S", "MTE3", 5)
-                            T.copy(err_ub[:valid], errors[base : base + valid])
-                        T.set_flag("MTE3", "V", 7)
-                        T.wait_flag("MTE3", "V", 7)
+                with T.Scope("V"):
+                    xb = T.alloc_ub((groups, 64), "bfloat16")
+                    x = T.alloc_ub((groups, 64), "float32")
+                    absolute = T.alloc_ub((groups, 64), "float32")
+                    q_lo = T.alloc_ub((groups, 64), "float32")
+                    inv_hi_tile = T.alloc_ub((groups, 64), "float32")
+                    inv_lo_tile = T.alloc_ub((groups, 64), "float32")
+                    maximum = T.alloc_ub((groups, 1), "float32")
+                    scale = T.alloc_ub((groups, 1), "float32")
+                    divisor = T.alloc_ub((groups, 1), "float32")
+                    ones = T.alloc_ub((groups, 1), "float32")
+                    tmp_hi = T.alloc_ub((groups, 1), "float32")
+                    tmp_lo = T.alloc_ub((groups, 1), "float32")
+                    inv0 = T.alloc_ub((groups, 1), "float32")
+                    inv_hi = T.alloc_ub((groups, 1), "float32")
+                    inv_lo = T.alloc_ub((groups, 1), "float32")
+                    half_scales = T.alloc_ub((groups, 1), "float16")
+                    row_hs = T.alloc_ub((16,), "float16")
+                    floor_half = T.alloc_ub((groups, 1), "float16")
+                    floor = T.alloc_ub((groups, 1), "float32")
+                    rounded = T.alloc_ub((groups, 64), "float16")
+                    q = T.alloc_ub((groups, 64), "int8")
+                    idx_ub = T.alloc_ub((tile_rows,), "int32")
+                    err_ub = T.alloc_ub((tile_rows,), "int32")
+                    zero_err = T.alloc_ub((tile_rows,), "int32")
+                    contig = T.alloc_ub((8,), "int32")
+                    flat_src = _contiguous_view(source, (rows * 8, 64))
+                    flat_cache = _contiguous_view(cache, (table_rows * 8, 64))
+                    flat_scales = _contiguous_view(scales, (table_rows * 8,))
+                    hs_flat = _contiguous_view(half_scales, (groups,))
+                    T.tile.fill(xb, 0.0)
+                    T.tile.fill(divisor, 127.0)
+                    T.tile.fill(ones, 1.0)
+                    T.tile.fill(floor_half, 2.0**-24)
+                    T.pipe_barrier("V")
+                    T.tile.cast(floor, floor_half, "CAST_NONE", groups)
+                    T.tile.fill(zero_err, 0)
+                    T.set_flag("V", "MTE2", 0)
+                    T.wait_flag("V", "MTE2", 0)
+                    T.set_flag("V", "MTE3", 0)
+                    T.wait_flag("V", "MTE3", 0)
+                    slots = T.min(20, T.ceildiv(rows, tile_rows * 2))
+                    lanes = slots * 2
+                    aiv = cid * 2 + vid
+                    n_tiles = T.ceildiv(rows, tile_rows)
+                    if aiv < n_tiles:
+                        for step in T.serial(T.ceildiv(n_tiles - aiv, lanes)):
+                            base = (aiv + step * lanes) * tile_rows
+                            valid = T.min(tile_rows, rows - base)
+                            T.copy(flat_src[base * 8 : (base + valid) * 8, :], xb[: valid * 8, :])
+                            T.copy(indices[base : base + valid], idx_ub[:valid])
+                            T.set_flag("MTE2", "V", 1)
+                            T.set_flag("MTE2", "S", 1)
+                            T.wait_flag("MTE2", "V", 1)
+                            T.tile.cast(x, xb, "CAST_NONE", groups * 64)
+                            T.pipe_barrier("V")
+                            T.tile.min(x, x, 8319008.0)
+                            T.pipe_barrier("V")
+                            T.tile.max(x, x, -8319008.0)
+                            T.pipe_barrier("V")
+                            T.tile.abs(absolute, x)
+                            T.pipe_barrier("V")
+                            T.reduce_max(absolute, maximum, dim=1)
+                            T.pipe_barrier("V")
+                            # Pure-vector Veltkamp-Dekker m/127 on 64 groups (1 vector repeat).
+                            T.tile.div(scale, maximum, divisor)
+                            T.pipe_barrier("V")
+                            T.tile.mul(tmp_hi, scale, 4097.0)
+                            T.pipe_barrier("V")
+                            T.tile.sub(tmp_lo, tmp_hi, scale)
+                            T.pipe_barrier("V")
+                            T.tile.sub(tmp_hi, tmp_hi, tmp_lo)
+                            T.pipe_barrier("V")
+                            T.tile.sub(tmp_lo, scale, tmp_hi)
+                            T.pipe_barrier("V")
+                            T.tile.mul(tmp_hi, tmp_hi, 127.0)
+                            T.tile.mul(tmp_lo, tmp_lo, 127.0)
+                            T.pipe_barrier("V")
+                            T.tile.sub(tmp_hi, maximum, tmp_hi)
+                            T.pipe_barrier("V")
+                            T.tile.sub(tmp_lo, tmp_hi, tmp_lo)
+                            T.pipe_barrier("V")
+                            T.tile.div(tmp_lo, tmp_lo, divisor)
+                            T.pipe_barrier("V")
+                            T.tile.add(scale, scale, tmp_lo)
+                            T.pipe_barrier("V")
+                            T.tile.max(scale, scale, floor)
+                            T.pipe_barrier("V")
+                            T.tile.min(scale, scale, 65504.0)
+                            T.pipe_barrier("V")
+                            T.tile.cast(half_scales, scale, "CAST_RINT", groups)
+                            T.pipe_barrier("V")
+                            T.tile.cast(scale, half_scales, "CAST_NONE", groups)
+                            T.pipe_barrier("V")
+                            # Pure-vector Dekker 1/scale on 64 groups (FP16 scale has <=11 bits -> s_lo == 0).
+                            T.tile.div(inv0, ones, scale)
+                            T.pipe_barrier("V")
+                            T.tile.mul(inv_hi, inv0, 4097.0)
+                            T.pipe_barrier("V")
+                            T.tile.sub(inv_lo, inv_hi, inv0)
+                            T.pipe_barrier("V")
+                            T.tile.sub(inv_hi, inv_hi, inv_lo)
+                            T.pipe_barrier("V")
+                            T.tile.mul(tmp_hi, inv_hi, scale)
+                            T.pipe_barrier("V")
+                            T.tile.sub(tmp_hi, ones, tmp_hi)
+                            T.pipe_barrier("V")
+                            T.tile.div(inv_lo, tmp_hi, scale)
+                            T.pipe_barrier("V")
+                            T.tile.broadcast(inv_hi_tile, inv_hi)
+                            T.tile.broadcast(inv_lo_tile, inv_lo)
+                            T.pipe_barrier("V")
+                            T.tile.mul(q_lo, x, inv_lo_tile)
+                            T.tile.mul(x, x, inv_hi_tile)
+                            T.pipe_barrier("V")
+                            T.tile.add(x, x, q_lo)
+                            T.pipe_barrier("V")
+                            T.tile.min(x, x, 127.0)
+                            T.pipe_barrier("V")
+                            T.tile.max(x, x, -127.0)
+                            T.pipe_barrier("V")
+                            T.tile.round(x, x, groups * 64)
+                            T.pipe_barrier("V")
+                            T.tile.cast(rounded, x, "CAST_RINT", groups * 64)
+                            T.pipe_barrier("V")
+                            T.tile.cast(q, rounded, "CAST_RINT", groups * 64)
+                            T.wait_flag("MTE2", "S", 1)
+                            src0 = idx_ub[0]
+                            contig[0] = 0
+                            if (
+                                src0 >= 0
+                                and src0 + valid <= cap
+                                and (src0 % table_rows) + valid <= table_rows
+                                and (not retain_tail or base >= rows - table_rows)
+                            ):
+                                contig[0] = 1
+                                for r in T.serial(1, valid):
+                                    if idx_ub[r] != src0 + r:
+                                        contig[0] = 0
+                            if contig[0] != 0:
+                                dst0 = src0 % table_rows if logical_capacity else src0
+                                T.set_flag("V", "MTE3", 5)
+                                T.wait_flag("V", "MTE3", 5)
+                                T.copy(
+                                    q[: valid * 8, :], flat_cache[dst0 * 8 : (dst0 + valid) * 8, :]
+                                )
+                                T.copy(
+                                    hs_flat[: valid * 8], flat_scales[dst0 * 8 : (dst0 + valid) * 8]
+                                )
+                                T.copy(zero_err[:valid], errors[base : base + valid])
+                            else:
+                                T.set_flag("V", "S", 4)
+                                T.wait_flag("V", "S", 4)
+                                T.set_flag("V", "MTE3", 5)
+                                T.wait_flag("V", "MTE3", 5)
+                                for r in T.serial(valid):
+                                    src_idx = idx_ub[r]
+                                    if (
+                                        src_idx >= 0
+                                        and src_idx < cap
+                                        and (not retain_tail or base + r >= rows - table_rows)
+                                    ):
+                                        dst_idx = (
+                                            src_idx % table_rows if logical_capacity else src_idx
+                                        )
+                                        for g in T.serial(8):
+                                            row_hs[g] = hs_flat[r * 8 + g]
+                                        T.set_flag("S", "MTE3", 4)
+                                        T.wait_flag("S", "MTE3", 4)
+                                        T.copy(q[r * 8 : (r + 1) * 8, :], cache[dst_idx, :, :])
+                                        T.copy(row_hs[:8], scales[dst_idx, :])
+                                        T.set_flag("MTE3", "S", 4)
+                                        T.wait_flag("MTE3", "S", 4)
+                                        err_ub[r] = 0
+                                    else:
+                                        err_ub[r] = T.if_then_else(
+                                            src_idx < -1 or src_idx >= cap, 1, 0
+                                        )
+                                T.set_flag("S", "MTE3", 5)
+                                T.wait_flag("S", "MTE3", 5)
+                                T.copy(err_ub[:valid], errors[base : base + valid])
+                            T.set_flag("S", "MTE2", 7)
+                            T.set_flag("MTE3", "V", 7)
+                            T.set_flag("MTE3", "S", 7)
+                            T.set_flag("MTE3", "MTE2", 7)
+                            T.wait_flag("S", "MTE2", 7)
+                            T.wait_flag("MTE3", "V", 7)
+                            T.wait_flag("MTE3", "S", 7)
+                            T.wait_flag("MTE3", "MTE2", 7)
 
-        return main_fast
+        return main_fast.with_attr("orinfer.explicit_sync", True)
 
     @T.macro
     def run(source, indices, cache, scales, errors, staged):

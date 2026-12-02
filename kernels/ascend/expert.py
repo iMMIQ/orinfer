@@ -391,15 +391,16 @@ def finish(rows, width, experts, tile_n=256, slots=20):
 
 def finish_split(rows, width, experts, slots=20):
     """Fused up_proj W4A4 epilogue + SwiGLU + A8 quantization directly into paired INT4 planes."""
-    from kernels.ascend.vector_math import div_127_fp32, div_fp32_scalar
-
     if width % 64 or slots not in (20, 24, 32, 48, 64):
         raise ValueError("Invalid split grouped epilogue geometry")
     launch_slots = 20 if slots == 24 else slots
-    # Contiguous per-AIV row partitioning with double-buffered MTE2/MTE3 fits 171 KiB <= 192 KiB UB
-    # for width <= 2304 (1.12x faster bit-exact on SP8-6144, skewed Zipf, and Verify-60).
+    # Contiguous per-AIV 2-row batched SwiGLU/quant/split with double-buffered MTE2/MTE3 and
+    # exact S-pipe Dekker reciprocal multiplication fits <= 156 KiB UB for width <= 2304 (bit-exact).
     if width <= 2304:
+        from kernels.ascend.kv_int8 import _contiguous_view
+
         ts_block = 64
+        w2 = width * 2
 
         @T.prim_func
         def main_contig_2buf(
@@ -414,39 +415,31 @@ def finish_split(rows, width, experts, slots=20):
                 with T.Scope("V"):
                     prefix = T.alloc_ub((8,), "int32")
                     grp_ub = T.alloc_ub((experts,), "int64")
-                    ri0 = T.alloc_ub((2, width * 2), "float16")
-                    ri1 = T.alloc_ub((2, width * 2), "float16")
-                    bias = T.alloc_ub((1, width * 2), "float32")
-                    high = T.alloc_ub((1, width * 2), "float32")
-                    low = T.alloc_ub((1, width * 2), "float32")
-                    a = T.alloc_ub((1, width), "float32")
-                    absolute = T.alloc_ub((1, width), "float32")
-                    scale_tile = T.alloc_ub((1, width), "float32")
-                    residual = T.alloc_ub((1, width), "float32")
-                    quotient_low = T.alloc_ub((1, width), "float32")
-                    product = T.alloc_ub((1, width), "float32")
-                    gb = T.alloc_ub((1, width), "bfloat16")
-                    ub = T.alloc_ub((1, width), "bfloat16")
-                    rounded = T.alloc_ub((width,), "float16")
-                    hi_f = T.alloc_ub((width,), "float16")
-                    hi4_0 = T.alloc_ub((width,), "int4")
-                    lo4_0 = T.alloc_ub((width,), "int4")
-                    hi4_1 = T.alloc_ub((width,), "int4")
-                    lo4_1 = T.alloc_ub((width,), "int4")
-                    hi_b0 = T.alloc_ub((width // 2,), "int8")
-                    lo_b0 = T.alloc_ub((width // 2,), "int8")
-                    hi_b1 = T.alloc_ub((width // 2,), "int8")
-                    lo_b1 = T.alloc_ub((width // 2,), "int8")
-                    maximum = T.alloc_ub((1, 1), "float32")
-                    divisor = T.alloc_ub((1, 1), "float32")
-                    scale_residual = T.alloc_ub((1, 1), "float32")
-                    scale_negative = T.alloc_ub((1, 1), "float32")
-                    scale_high = T.alloc_ub((1, 1), "float32")
-                    scale_low = T.alloc_ub((1, 1), "float32")
-                    scale = T.alloc_ub((1, 1), "float32")
+                    ri0 = T.alloc_ub((2, w2), "float16")
+                    ri1 = T.alloc_ub((2, w2), "float16")
+                    bias = T.alloc_ub((1, w2), "float32")
+                    high = T.alloc_ub((1, w2), "float32")
+                    low = T.alloc_ub((1, w2), "float32")
+                    a2 = _contiguous_view(high, (2, width))
+                    res2 = _contiguous_view(low, (2, width))
+                    prod2 = T.alloc_ub((2, width), "float32")
+                    gb2 = T.alloc_ub((2, width), "bfloat16")
+                    ub2 = T.alloc_ub((2, width), "bfloat16")
+                    rnd2 = T.alloc_ub((2, width), "float16")
+                    hif2 = T.alloc_ub((2, width), "float16")
+                    hi4_0 = T.alloc_ub((2, width), "int4")
+                    lo4_0 = T.alloc_ub((2, width), "int4")
+                    hi4_1 = T.alloc_ub((2, width), "int4")
+                    lo4_1 = T.alloc_ub((2, width), "int4")
+                    hi_b0 = T.alloc_ub((2, width // 2), "int8")
+                    lo_b0 = T.alloc_ub((2, width // 2), "int8")
+                    hi_b1 = T.alloc_ub((2, width // 2), "int8")
+                    lo_b1 = T.alloc_ub((2, width // 2), "int8")
+                    max2 = T.alloc_ub((2, 1), "float32")
                     ts_buf = T.alloc_ub((ts_block,), "float32")
                     out_sc_buf = T.alloc_ub((ts_block,), "float32")
-                    T.tile.fill(divisor, 127.0)
+                    inv_hi_b = T.alloc_ub((8,), "float32")
+                    inv_lo_b = T.alloc_ub((8,), "float32")
                     T.copy(groups, grp_ub)
                     T.set_flag("MTE2", "S", 4)
                     T.wait_flag("MTE2", "S", 4)
@@ -480,36 +473,22 @@ def finish_split(rows, width, experts, slots=20):
                                 T.wait_flag("MTE2", "S", 5)
                                 T.copy(raw[ch_base * 2 : ch_base * 2 + 2, :], ri0)
                                 T.set_flag("MTE2", "V", 1)
-                                for j in T.serial(ch_len):
-                                    row = ch_base + j
-                                    if j + 1 < ch_len:
-                                        if (j + 1) % 2 == 0:
-                                            T.wait_flag("V", "MTE2", 1)
-                                            T.copy(
-                                                raw[(row + 1) * 2 : (row + 1) * 2 + 2, :],
-                                                ri0,
-                                            )
-                                            T.set_flag("MTE2", "V", 1)
-                                        else:
-                                            if j >= 1:
-                                                T.wait_flag("V", "MTE2", 2)
-                                            T.copy(
-                                                raw[(row + 1) * 2 : (row + 1) * 2 + 2, :],
-                                                ri1,
-                                            )
-                                            T.set_flag("MTE2", "V", 2)
-                                    if j % 2 == 0:
-                                        T.wait_flag("MTE2", "V", 1)
-                                        T.tile.cast(high, ri0[0:1, :], "CAST_NONE", width * 2)
-                                        T.tile.cast(low, ri0[1:2, :], "CAST_NONE", width * 2)
-                                        if j + 2 < ch_len:
-                                            T.set_flag("V", "MTE2", 1)
-                                    else:
-                                        T.wait_flag("MTE2", "V", 2)
-                                        T.tile.cast(high, ri1[0:1, :], "CAST_NONE", width * 2)
-                                        T.tile.cast(low, ri1[1:2, :], "CAST_NONE", width * 2)
-                                        if j + 2 < ch_len:
-                                            T.set_flag("V", "MTE2", 2)
+                                if ch_len > 1:
+                                    T.copy(
+                                        raw[(ch_base + 1) * 2 : (ch_base + 1) * 2 + 2, :],
+                                        ri1,
+                                    )
+                                    T.set_flag("MTE2", "V", 2)
+                                n_pairs = T.ceildiv(ch_len, 2)
+                                for p in T.serial(n_pairs):
+                                    j0 = p * 2
+                                    row0 = ch_base + j0
+                                    has1 = j0 + 1 < ch_len
+                                    T.wait_flag("MTE2", "V", 1)
+                                    T.tile.cast(high, ri0[0:1, :], "CAST_NONE", w2)
+                                    T.tile.cast(low, ri0[1:2, :], "CAST_NONE", w2)
+                                    if j0 + 2 < ch_len:
+                                        T.set_flag("V", "MTE2", 1)
                                     T.pipe_barrier("V")
                                     T.tile.mul(high, high, 16.0)
                                     T.pipe_barrier("V")
@@ -517,133 +496,180 @@ def finish_split(rows, width, experts, slots=20):
                                     T.pipe_barrier("V")
                                     T.tile.add(high, high, bias)
                                     T.pipe_barrier("V")
-                                    T.tile.mul(high, high, ts_buf[j])
+                                    T.tile.mul(high, high, ts_buf[j0])
                                     T.pipe_barrier("V")
-                                    T.tile.cast(gb, high[:, :width], "CAST_RINT", width)
-                                    T.tile.cast(ub, high[:, width:], "CAST_RINT", width)
+                                    T.tile.cast(gb2[0:1, :], high[:, :width], "CAST_RINT", width)
+                                    T.tile.cast(ub2[0:1, :], high[:, width:], "CAST_RINT", width)
+                                    if j0 + 2 < ch_len:
+                                        T.wait_flag("V", "MTE2", 1)
+                                        T.copy(
+                                            raw[(row0 + 2) * 2 : (row0 + 2) * 2 + 2, :],
+                                            ri0,
+                                        )
+                                        T.set_flag("MTE2", "V", 1)
+                                    if has1:
+                                        T.wait_flag("MTE2", "V", 2)
+                                        T.pipe_barrier("V")
+                                        T.tile.cast(high, ri1[0:1, :], "CAST_NONE", w2)
+                                        T.tile.cast(low, ri1[1:2, :], "CAST_NONE", w2)
+                                        if j0 + 3 < ch_len:
+                                            T.set_flag("V", "MTE2", 2)
+                                        T.pipe_barrier("V")
+                                        T.tile.mul(high, high, 16.0)
+                                        T.pipe_barrier("V")
+                                        T.tile.add(high, high, low)
+                                        T.pipe_barrier("V")
+                                        T.tile.add(high, high, bias)
+                                        T.pipe_barrier("V")
+                                        T.tile.mul(high, high, ts_buf[j0 + 1])
+                                        T.pipe_barrier("V")
+                                        T.tile.cast(
+                                            gb2[1:2, :], high[:, :width], "CAST_RINT", width
+                                        )
+                                        T.tile.cast(
+                                            ub2[1:2, :], high[:, width:], "CAST_RINT", width
+                                        )
+                                        if j0 + 3 < ch_len:
+                                            T.wait_flag("V", "MTE2", 2)
+                                            T.copy(
+                                                raw[(row0 + 3) * 2 : (row0 + 3) * 2 + 2, :],
+                                                ri1,
+                                            )
+                                            T.set_flag("MTE2", "V", 2)
                                     T.pipe_barrier("V")
-                                    T.tile.cast(a, gb, "CAST_NONE", width)
-                                    T.tile.cast(residual, ub, "CAST_NONE", width)
+                                    T.tile.cast(a2, gb2, "CAST_NONE", w2)
+                                    T.tile.cast(res2, ub2, "CAST_NONE", w2)
                                     T.pipe_barrier("V")
-                                    T.tile.min(a, a, 10.0)
-                                    T.tile.min(residual, residual, 10.0)
+                                    T.tile.min(a2, a2, 10.0)
+                                    T.tile.min(res2, res2, 10.0)
                                     T.pipe_barrier("V")
-                                    T.tile.max(residual, residual, -10.0)
-                                    T.tile.mul(product, a, -1.0)
+                                    T.tile.max(res2, res2, -10.0)
+                                    T.tile.mul(prod2, a2, -1.0)
                                     T.pipe_barrier("V")
-                                    T.tile.exp(product, product)
+                                    T.tile.exp(prod2, prod2)
                                     T.pipe_barrier("V")
-                                    T.tile.add(product, product, 1.0)
+                                    T.tile.add(prod2, prod2, 1.0)
                                     T.pipe_barrier("V")
-                                    T.tile.div(a, a, product)
+                                    T.tile.div(a2, a2, prod2)
                                     T.pipe_barrier("V")
-                                    T.tile.mul(residual, residual, a)
+                                    T.tile.mul(res2, res2, a2)
                                     T.pipe_barrier("V")
-                                    T.tile.cast(gb, residual, "CAST_RINT", width)
+                                    T.tile.cast(gb2, res2, "CAST_RINT", w2)
                                     T.pipe_barrier("V")
-                                    T.tile.cast(a, gb, "CAST_NONE", width)
+                                    T.tile.cast(a2, gb2, "CAST_NONE", w2)
                                     T.pipe_barrier("V")
-                                    T.tile.abs(absolute, a)
+                                    T.tile.abs(prod2, a2)
                                     T.pipe_barrier("V")
-                                    T.reduce_max(absolute, maximum, dim=1)
-                                    T.pipe_barrier("V")
-                                    T.tile.max(maximum, maximum, 1e-12)
-                                    T.pipe_barrier("V")
-                                    div_127_fp32(
-                                        maximum, divisor, scale, scale_negative, scale_residual
-                                    )
+                                    T.reduce_max(prod2, max2, dim=1)
                                     T.set_flag("V", "S", 2)
                                     T.wait_flag("V", "S", 2)
-                                    out_sc_buf[j] = scale[0, 0]
-                                    scale_high[0, 0] = T.reinterpret(
-                                        "float32",
-                                        T.bitwise_and(
-                                            T.reinterpret("uint32", scale[0, 0]),
-                                            T.uint32(4294963200),
-                                        ),
-                                    )
+                                    for bi in T.serial(2):
+                                        m_val = T.max(max2[bi, 0], T.float32(1e-12))
+                                        s0 = m_val / T.float32(127.0)
+                                        s0_hi = T.reinterpret(
+                                            "float32",
+                                            T.bitwise_and(
+                                                T.reinterpret("uint32", s0), T.uint32(4294963200)
+                                            ),
+                                        )
+                                        s0_lo = s0 - s0_hi
+                                        s_rem = (
+                                            m_val - s0_hi * T.float32(127.0)
+                                        ) - s0_lo * T.float32(127.0)
+                                        s_val = s0 + s_rem / T.float32(127.0)
+                                        if j0 + bi < ch_len:
+                                            out_sc_buf[j0 + bi] = s_val
+                                        s_hi = T.reinterpret(
+                                            "float32",
+                                            T.bitwise_and(
+                                                T.reinterpret("uint32", s_val),
+                                                T.uint32(4294963200),
+                                            ),
+                                        )
+                                        s_lo = s_val - s_hi
+                                        inv0 = T.float32(1.0) / s_val
+                                        inv_hi = T.reinterpret(
+                                            "float32",
+                                            T.bitwise_and(
+                                                T.reinterpret("uint32", inv0),
+                                                T.uint32(4294963200),
+                                            ),
+                                        )
+                                        rem = (T.float32(1.0) - s_hi * inv_hi) - s_lo * inv_hi
+                                        inv_hi_b[bi] = inv_hi
+                                        inv_lo_b[bi] = rem * inv0
                                     T.set_flag("S", "V", 2)
                                     T.wait_flag("S", "V", 2)
-                                    T.tile.sub(scale_low, scale, scale_high)
-                                    T.tile.broadcast(scale_tile, scale)
+                                    T.tile.mul(prod2[0:1, :], a2[0:1, :], inv_lo_b[0])
+                                    T.tile.mul(a2[0:1, :], a2[0:1, :], inv_hi_b[0])
+                                    T.tile.mul(prod2[1:2, :], a2[1:2, :], inv_lo_b[1])
+                                    T.tile.mul(a2[1:2, :], a2[1:2, :], inv_hi_b[1])
                                     T.pipe_barrier("V")
-                                    div_fp32_scalar(
-                                        a,
-                                        scale_tile,
-                                        scale_high,
-                                        scale_low,
-                                        a,
-                                        residual,
-                                        absolute,
-                                        quotient_low,
-                                        product,
-                                    )
+                                    T.tile.add(a2, a2, prod2)
                                     T.pipe_barrier("V")
-                                    T.tile.min(a, a, 127.0)
+                                    T.tile.min(a2, a2, 127.0)
                                     T.pipe_barrier("V")
-                                    T.tile.max(a, a, -127.0)
+                                    T.tile.max(a2, a2, -127.0)
                                     T.pipe_barrier("V")
-                                    T.tile.round(a, a, width)
+                                    T.tile.round(a2, a2, w2)
                                     T.pipe_barrier("V")
-                                    T.tile.cast(rounded, a[0, :], "CAST_RINT", width)
+                                    T.tile.cast(rnd2, a2, "CAST_RINT", w2)
                                     T.pipe_barrier("V")
-                                    T.tile.mul(hi_f, rounded, 0.0625)
+                                    T.tile.mul(hif2, rnd2, 0.0625)
                                     T.pipe_barrier("V")
-                                    if j % 2 == 1:
-                                        if j >= 2:
-                                            T.wait_flag("MTE3", "V", 4)
-                                        T.tile.cast(hi4_1, hi_f, "CAST_FLOOR", width)
-                                        T.pipe_barrier("V")
-                                        T.tile.cast(hi_f, hi4_1, "CAST_NONE", width)
-                                        T.pipe_barrier("V")
-                                        T.tile.mul(hi_f, hi_f, 16.0)
-                                        T.pipe_barrier("V")
-                                        T.tile.sub(rounded, rounded, hi_f)
-                                        T.pipe_barrier("V")
-                                        T.tile.add(rounded, rounded, -8.0)
-                                        T.pipe_barrier("V")
-                                        T.tile.cast(lo4_1, rounded, "CAST_NONE", width)
-                                        T.set_flag("V", "MTE3", 4)
-                                        T.wait_flag("V", "MTE3", 4)
-                                        T.reinterpretcast(hi_b1, hi4_1, "int8_t")
-                                        T.reinterpretcast(lo_b1, lo4_1, "int8_t")
-                                        T.copy(hi_b1, packed[row * 2, :])
-                                        T.copy(lo_b1, packed[row * 2 + 1, :])
-                                        if j + 2 < ch_len:
-                                            T.set_flag("MTE3", "V", 4)
-                                    else:
-                                        if j >= 2:
+                                    if p % 2 == 0:
+                                        if p >= 2:
                                             T.wait_flag("MTE3", "V", 3)
-                                        T.tile.cast(hi4_0, hi_f, "CAST_FLOOR", width)
+                                        T.tile.cast(hi4_0, hif2, "CAST_FLOOR", w2)
                                         T.pipe_barrier("V")
-                                        T.tile.cast(hi_f, hi4_0, "CAST_NONE", width)
+                                        T.tile.cast(hif2, hi4_0, "CAST_NONE", w2)
                                         T.pipe_barrier("V")
-                                        T.tile.mul(hi_f, hi_f, 16.0)
+                                        T.tile.mul(hif2, hif2, 16.0)
                                         T.pipe_barrier("V")
-                                        T.tile.sub(rounded, rounded, hi_f)
+                                        T.tile.sub(rnd2, rnd2, hif2)
                                         T.pipe_barrier("V")
-                                        T.tile.add(rounded, rounded, -8.0)
+                                        T.tile.add(rnd2, rnd2, -8.0)
                                         T.pipe_barrier("V")
-                                        T.tile.cast(lo4_0, rounded, "CAST_NONE", width)
+                                        T.tile.cast(lo4_0, rnd2, "CAST_NONE", w2)
                                         T.set_flag("V", "MTE3", 3)
                                         T.wait_flag("V", "MTE3", 3)
                                         T.reinterpretcast(hi_b0, hi4_0, "int8_t")
                                         T.reinterpretcast(lo_b0, lo4_0, "int8_t")
-                                        T.copy(hi_b0, packed[row * 2, :])
-                                        T.copy(lo_b0, packed[row * 2 + 1, :])
-                                        if j + 2 < ch_len:
+                                        T.copy(hi_b0[0, :], packed[row0 * 2, :])
+                                        T.copy(lo_b0[0, :], packed[row0 * 2 + 1, :])
+                                        if has1:
+                                            T.copy(hi_b0[1, :], packed[(row0 + 1) * 2, :])
+                                            T.copy(lo_b0[1, :], packed[(row0 + 1) * 2 + 1, :])
+                                        if p + 2 < n_pairs:
                                             T.set_flag("MTE3", "V", 3)
-                                T.set_flag("S", "MTE3", 6)
-                                T.wait_flag("S", "MTE3", 6)
+                                    else:
+                                        if p >= 2:
+                                            T.wait_flag("MTE3", "V", 4)
+                                        T.tile.cast(hi4_1, hif2, "CAST_FLOOR", w2)
+                                        T.pipe_barrier("V")
+                                        T.tile.cast(hif2, hi4_1, "CAST_NONE", w2)
+                                        T.pipe_barrier("V")
+                                        T.tile.mul(hif2, hif2, 16.0)
+                                        T.pipe_barrier("V")
+                                        T.tile.sub(rnd2, rnd2, hif2)
+                                        T.pipe_barrier("V")
+                                        T.tile.add(rnd2, rnd2, -8.0)
+                                        T.pipe_barrier("V")
+                                        T.tile.cast(lo4_1, rnd2, "CAST_NONE", w2)
+                                        T.set_flag("V", "MTE3", 4)
+                                        T.wait_flag("V", "MTE3", 4)
+                                        T.reinterpretcast(hi_b1, hi4_1, "int8_t")
+                                        T.reinterpretcast(lo_b1, lo4_1, "int8_t")
+                                        T.copy(hi_b1[0, :], packed[row0 * 2, :])
+                                        T.copy(lo_b1[0, :], packed[row0 * 2 + 1, :])
+                                        if has1:
+                                            T.copy(hi_b1[1, :], packed[(row0 + 1) * 2, :])
+                                            T.copy(lo_b1[1, :], packed[(row0 + 1) * 2 + 1, :])
+                                        if p + 2 < n_pairs:
+                                            T.set_flag("MTE3", "V", 4)
+                                T.pipe_barrier("ALL")
                                 T.copy(out_sc_buf[:ch_len], scales[ch_base : ch_base + ch_len])
-                                T.set_flag("MTE3", "V", 6)
-                                T.wait_flag("MTE3", "V", 6)
-                                T.set_flag("MTE3", "S", 6)
-                                T.wait_flag("MTE3", "S", 6)
-                                T.set_flag("V", "MTE2", 7)
-                                T.wait_flag("V", "MTE2", 7)
-                            T.set_flag("V", "MTE2", 0)
-                            T.wait_flag("V", "MTE2", 0)
+                                T.pipe_barrier("ALL")
                         prefix[0] = e_end
 
         return (
@@ -677,18 +703,9 @@ def finish_split(rows, width, experts, slots=20):
                 exponential = T.alloc_ub((1, width), "float32")
                 gated = T.alloc_ub((1, width), "bfloat16")
                 a = T.alloc_ub((1, width), "float32")
-                absolute = T.alloc_ub((1, width), "float32")
-                maximum = T.alloc_ub((1, 1), "float32")
-                divisor = T.alloc_ub((1, 1), "float32")
-                scale_residual = T.alloc_ub((1, 1), "float32")
-                scale_negative = T.alloc_ub((1, 1), "float32")
-                scale_high = T.alloc_ub((1, 1), "float32")
-                scale_low = T.alloc_ub((1, 1), "float32")
-                scale = T.alloc_ub((1, 1), "float32")
-                scale_tile = T.alloc_ub((1, width), "float32")
-                residual = T.alloc_ub((1, width), "float32")
-                quotient_low = T.alloc_ub((1, width), "float32")
                 product = T.alloc_ub((1, width), "float32")
+                maximum = T.alloc_ub((1, 1), "float32")
+                scale = T.alloc_ub((8,), "float32")
                 rounded = T.alloc_ub((width,), "float16")
                 hi_f = T.alloc_ub((width,), "float16")
                 hi4 = T.alloc_ub((width,), "int4")
@@ -696,7 +713,6 @@ def finish_split(rows, width, experts, slots=20):
                 hi_b = T.alloc_ub((width // 2,), "int8")
                 lo_b = T.alloc_ub((width // 2,), "int8")
                 ts_ub = T.alloc_ub((8,), "float32")
-                T.tile.fill(divisor, 127.0)
                 T.copy(groups, grp_ub)
                 T.set_flag("MTE2", "S", 4)
                 T.wait_flag("MTE2", "S", 4)
@@ -763,40 +779,40 @@ def finish_split(rows, width, experts, slots=20):
                         T.pipe_barrier("V")
                         T.tile.cast(a, gated, "CAST_NONE", width)
                         T.pipe_barrier("V")
-                        T.tile.abs(absolute, a)
+                        T.tile.abs(product, a)
                         T.pipe_barrier("V")
-                        T.reduce_max(absolute, maximum, dim=1)
-                        T.pipe_barrier("V")
-                        T.tile.max(maximum, maximum, 1e-12)
-                        T.pipe_barrier("V")
-                        div_127_fp32(maximum, divisor, scale, scale_negative, scale_residual)
+                        T.reduce_max(product, maximum, dim=1)
                         T.set_flag("V", "S", 2)
                         T.wait_flag("V", "S", 2)
-                        scale_high[0, 0] = T.reinterpret(
+                        m_val = T.max(maximum[0, 0], T.float32(1e-12))
+                        s0 = m_val / T.float32(127.0)
+                        s0_hi = T.reinterpret(
                             "float32",
-                            T.bitwise_and(
-                                T.reinterpret("uint32", scale[0, 0]), T.uint32(4294963200)
-                            ),
+                            T.bitwise_and(T.reinterpret("uint32", s0), T.uint32(4294963200)),
                         )
-                        T.set_flag("S", "V", 2)
-                        T.wait_flag("S", "V", 2)
-                        T.tile.sub(scale_low, scale, scale_high)
-                        T.tile.broadcast(scale_tile, scale)
-                        T.set_flag("V", "MTE3", 2)
+                        s0_lo = s0 - s0_hi
+                        s_rem = (m_val - s0_hi * T.float32(127.0)) - s0_lo * T.float32(127.0)
+                        s_val = s0 + s_rem / T.float32(127.0)
+                        scale[0] = s_val
+                        s_hi = T.reinterpret(
+                            "float32",
+                            T.bitwise_and(T.reinterpret("uint32", s_val), T.uint32(4294963200)),
+                        )
+                        s_lo = s_val - s_hi
+                        inv0 = T.float32(1.0) / s_val
+                        inv_hi = T.reinterpret(
+                            "float32",
+                            T.bitwise_and(T.reinterpret("uint32", inv0), T.uint32(4294963200)),
+                        )
+                        rem = (T.float32(1.0) - s_hi * inv_hi) - s_lo * inv_hi
+                        inv_lo = rem * inv0
+                        T.set_flag("S", "MTE3", 2)
+                        T.tile.mul(product, a, inv_lo)
+                        T.tile.mul(a, a, inv_hi)
+                        T.wait_flag("S", "MTE3", 2)
+                        T.copy(scale[:1], scales[row : row + 1])
                         T.pipe_barrier("V")
-                        div_fp32_scalar(
-                            a,
-                            scale_tile,
-                            scale_high,
-                            scale_low,
-                            a,
-                            residual,
-                            absolute,
-                            quotient_low,
-                            product,
-                        )
-                        T.wait_flag("V", "MTE3", 2)
-                        T.copy(scale, scales[row : row + 1])
+                        T.tile.add(a, a, product)
                         T.pipe_barrier("V")
                         T.tile.min(a, a, 127.0)
                         T.pipe_barrier("V")
@@ -826,7 +842,9 @@ def finish_split(rows, width, experts, slots=20):
                         T.copy(hi_b, packed[row * 2, :])
                         T.copy(lo_b, packed[row * 2 + 1, :])
                         T.set_flag("MTE3", "V", 3)
+                        T.set_flag("MTE3", "S", 2)
                         T.wait_flag("MTE3", "V", 3)
+                        T.wait_flag("MTE3", "S", 2)
                     if items > 0:
                         T.set_flag("V", "MTE2", 0)
                         T.wait_flag("V", "MTE2", 0)

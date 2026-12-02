@@ -237,6 +237,56 @@ impl Reservation {
         result
     }
 
+    pub fn has_private_pages(&self) -> bool {
+        self.mappings.iter().any(|page| page.shared.is_none())
+    }
+
+    pub fn has_orphaned_shared_pages(&self) -> bool {
+        self.mappings.iter().any(|page| {
+            page.shared
+                .as_ref()
+                .is_some_and(|allocation| Rc::strong_count(allocation) == 1)
+        })
+    }
+
+    /// Release all mappings starting at `keep`, preserving the contiguous prefix `0..keep`.
+    pub fn release_from(
+        &mut self,
+        keep: usize,
+        unmap: impl FnMut(&Mapping) -> Result<()>,
+        release: impl FnMut(&Mapping) -> Result<()>,
+    ) -> Result<bool> {
+        if keep >= self.mappings.len() {
+            return Ok(false);
+        }
+        let mut tail = self.mappings.split_off(keep);
+        let result = release_mappings(&mut tail, &mut self.retained, unmap, release);
+        if result.is_err() {
+            self.mappings.extend(tail);
+            self.poisoned = true;
+            return result.map(|()| true);
+        }
+        self.mapped = self
+            .mappings
+            .last()
+            .map_or(0, |page| page.offset + page.bytes);
+        Ok(true)
+    }
+
+    /// Keep the leading contiguous shared prefix mapped while releasing any private suffix.
+    pub fn release_private_suffix(
+        &mut self,
+        unmap: impl FnMut(&Mapping) -> Result<()>,
+        release: impl FnMut(&Mapping) -> Result<()>,
+    ) -> Result<bool> {
+        let keep = self
+            .mappings
+            .iter()
+            .position(|page| page.shared.is_none())
+            .unwrap_or(self.mappings.len());
+        self.release_from(keep, unmap, release)
+    }
+
     fn check_mapping(&self, offset: usize, bytes: usize) -> Result<()> {
         if bytes == 0
             || !offset.is_multiple_of(self.granularity)

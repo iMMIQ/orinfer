@@ -537,8 +537,8 @@ pub(super) fn preflight(model: &Model, base: &Path) -> Result<()> {
                 {
                     let split_int4 = matches!(instruction, Instruction::W4A4 { .. });
                     let weight_int8 = matches!(instruction, Instruction::W8 { .. });
-                    if weight_int8 && *weight_layout != W4Layout::Nd {
-                        return Err("INT8 grouped weights require ND storage".into());
+                    if !weight_int8 && *weight_layout == W4Layout::Nz {
+                        return Err("W4 grouped weights require ND or transposed NZ storage".into());
                     }
                     if split_int4 && (*weight_layout != W4Layout::TransposedNz || groups.is_none())
                     {
@@ -566,25 +566,68 @@ pub(super) fn preflight(model: &Model, base: &Path) -> Result<()> {
                             matches!(step, Instruction::Route { groups, .. } if groups.contains(name))
                         }),
                     )?;
-                    if expected_expert_rows.is_some()
-                        && bindings
-                            .iter()
-                            .chain(groups.iter())
-                            .chain([workspace])
-                            .any(|name| {
-                                rank.buffers
-                                    .iter()
-                                    .any(|b| b.name == *name && b.view.is_some())
-                            })
-                    {
-                        return Err("Capacity W4 operands require dedicated allocations".into());
-                    }
-                    let packed_shape = match weight_layout {
-                        W4Layout::Nd => {
-                            vec![*experts, *input, output / if weight_int8 { 1 } else { 2 }]
+                    if expected_expert_rows.is_some() {
+                        // Capacity-keyed W4/W4A4/W8 operands bind fixed pointers once at capacity:
+                        // reject dynamic row-dependent views and any pairwise overlap within the op,
+                        // while allowing static disjoint workspace aliases (e.g. up.partial -> down.partial).
+                        let mut ranges: Vec<(&str, usize, usize)> = Vec::new();
+                        for name in bindings.iter().chain(groups.iter()).chain([workspace]) {
+                            let mut cur = name.as_str();
+                            let mut off = 0usize;
+                            let bytes = buffers
+                                .get(cur)
+                                .copied()
+                                .ok_or("Missing capacity W4 operand buffer")?;
+                            let mut depth = 0usize;
+                            while let Some(view) = rank
+                                .buffers
+                                .iter()
+                                .find(|b| b.name == cur)
+                                .and_then(|b| b.view.as_ref())
+                            {
+                                if view.offset_expression.is_some() || view.row_capacity.is_some() {
+                                    return Err(
+                                        "Capacity W4 operands require static allocations".into()
+                                    );
+                                }
+                                off = off
+                                    .checked_add(view.offset)
+                                    .ok_or("Capacity W4 view offset overflow")?;
+                                cur = view.parent.as_str();
+                                depth += 1;
+                                if depth > rank.buffers.len() {
+                                    return Err("Cyclic capacity W4 view".into());
+                                }
+                            }
+                            let end = off
+                                .checked_add(bytes)
+                                .ok_or("Capacity W4 operand range overflow")?;
+                            if ranges
+                                .iter()
+                                .any(|&(root, s, e)| root == cur && off < e && s < end)
+                            {
+                                return Err(
+                                    "Capacity W4 operands must not overlap within an instruction"
+                                        .into(),
+                                );
+                            }
+                            ranges.push((cur, off, end));
                         }
-                        W4Layout::TransposedNz => {
+                    }
+                    let packed_shape = match (weight_int8, weight_layout) {
+                        (true, W4Layout::Nd) => vec![*experts, *input, *output],
+                        (true, W4Layout::Nz) => vec![*experts, output / 32, input / 16, 16, 32],
+                        (true, W4Layout::TransposedNz) => {
+                            vec![*experts, input / 32, output / 16, 16, 32]
+                        }
+                        (false, W4Layout::Nd) => vec![*experts, *input, output / 2],
+                        (false, W4Layout::TransposedNz) => {
                             vec![*experts, input / 64, output / 16, 16, 32]
+                        }
+                        (false, W4Layout::Nz) => {
+                            return Err(
+                                "W4 grouped weights require ND or transposed NZ storage".into()
+                            );
                         }
                     };
                     let packed = rank.buffers.iter().find(|b| b.name == bindings[1]);

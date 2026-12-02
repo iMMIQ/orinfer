@@ -33,6 +33,12 @@ pub(super) fn growth_layouts(
         {
             return Err("Invalid demand-mapped owner state".into());
         }
+        // Buffers whose full capacity fits within a single 2 MiB VMM page never
+        // yield shared prefix pages below max_context and waste physical HBM
+        // plus VMM map/unmap syscalls; keep them inside the owner's fixed bank.
+        if definition.bytes <= PAGE {
+            continue;
+        }
         growth.insert(
             state.buffer.clone(),
             crate::backend::growth::TokenLayout {

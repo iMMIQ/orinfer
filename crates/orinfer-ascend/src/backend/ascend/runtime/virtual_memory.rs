@@ -25,15 +25,20 @@ pub(super) struct Api {
     free: unsafe extern "C" fn(Handle) -> i32,
     map: unsafe extern "C" fn(Handle, usize, usize, Handle, u64) -> i32,
     unmap: unsafe extern "C" fn(Handle) -> i32,
+    cached_grain: usize,
 }
 impl Api {
+    pub(super) fn free_physical(&self, handle: u64) -> i32 {
+        // SAFETY: Caller owns the unmapped physical handle and entered this context.
+        unsafe { (self.free)(handle as usize as Handle) }
+    }
     fn load(context: &Context) -> Result<Self> {
         if let Some(api) = context.vmm.get() {
             return Ok(api);
         }
         let library = &context.driver._library;
         // SAFETY: Signatures and repr(C) properties follow the installed acl_rt.h.
-        let api = unsafe {
+        let mut api = unsafe {
             Self {
                 reserve: *library
                     .get(b"aclrtReserveMemAddress\0")
@@ -52,8 +57,17 @@ impl Api {
                     .map_err(|e| e.to_string())?,
                 map: *library.get(b"aclrtMapMem\0").map_err(|e| e.to_string())?,
                 unmap: *library.get(b"aclrtUnmapMem\0").map_err(|e| e.to_string())?,
+                cached_grain: 0,
             }
         };
+        let _current = context.enter()?;
+        let mut grain = 0;
+        check(
+            // SAFETY: Properties describe this owned device and grain is a live output.
+            unsafe { (api.granularity)(&properties(context), 0, &mut grain) },
+            "ACL physical allocation granularity",
+        )?;
+        api.cached_grain = grain;
         context.vmm.set(Some(api));
         Ok(api)
     }
@@ -75,6 +89,7 @@ pub(super) struct Reservation {
     api: Api,
     address: Handle,
     region: kv::Reservation,
+    owns_physical: bool,
 }
 impl Reservation {
     fn ops<'a>(&self, session: &'a Session) -> Ops<'a> {
@@ -103,7 +118,43 @@ impl Reservation {
 
     fn clear(&mut self) -> Result<()> {
         let _current = self.context.enter()?;
+        let owns_physical = self.owns_physical;
         self.region.clear(
+            |page| {
+                check(
+                    // SAFETY: Prior accesses completed and this is an owned mapped extent.
+                    unsafe { (self.api.unmap)(self.address.cast::<u8>().add(page.offset).cast()) },
+                    "unmap ACL KV alias",
+                )
+            },
+            |page| {
+                if owns_physical {
+                    release_physical(&self.context, self.api, page.handle, page.bytes)
+                } else {
+                    Ok(())
+                }
+            },
+        )
+    }
+
+    fn release_from(&mut self, keep: usize) -> Result<bool> {
+        let _current = self.context.enter()?;
+        self.region.release_from(
+            keep,
+            |page| {
+                check(
+                    // SAFETY: Prior accesses completed and this is an owned mapped extent.
+                    unsafe { (self.api.unmap)(self.address.cast::<u8>().add(page.offset).cast()) },
+                    "unmap ACL KV alias",
+                )
+            },
+            |page| release_physical(&self.context, self.api, page.handle, page.bytes),
+        )
+    }
+
+    fn release_private_suffix(&mut self) -> Result<bool> {
+        let _current = self.context.enter()?;
+        self.region.release_private_suffix(
             |page| {
                 check(
                     // SAFETY: Prior accesses completed and this is an owned mapped extent.
@@ -116,7 +167,91 @@ impl Reservation {
     }
 }
 
+/// Owned shared VMM physical allocation whose canonical VA alias is created
+/// lazily only if COW partial-page copy or Host D2H offload ever requires a VA.
+pub(crate) struct PagedPhysical {
+    context: Rc<Context>,
+    api: Api,
+    id: u64,
+    handle: u64,
+    bytes: usize,
+    mapped: RefCell<Option<Buffer>>,
+}
+impl PagedPhysical {
+    pub(crate) fn ensure_buffer(&self, session: &Session) -> Result<Buffer> {
+        session.same_context(&self.context)?;
+        if let Some(buf) = self.mapped.borrow().as_ref() {
+            return Ok(buf.clone());
+        }
+        let canonical = session.reserve_alias(self.bytes)?;
+        {
+            let _current = self.context.enter()?;
+            let mut memory = canonical
+                .allocation
+                .virtual_memory
+                .as_ref()
+                .unwrap()
+                .borrow_mut();
+            check(
+                // SAFETY: Fresh reserved VA, borrowed complete physical handle; PagedPhysical owns freeing handle.
+                unsafe {
+                    (memory.api.map)(
+                        memory.address,
+                        self.bytes,
+                        0,
+                        self.handle as usize as Handle,
+                        0,
+                    )
+                },
+                "lazily map canonical ACL KV alias",
+            )?;
+            memory.region.mappings.push(Page {
+                id: self.id,
+                offset: 0,
+                bytes: self.bytes,
+                handle: self.handle,
+                mapped: true,
+                shared: None,
+            });
+            memory.region.mapped = self.bytes;
+        }
+        *self.mapped.borrow_mut() = Some(canonical.clone());
+        Ok(canonical)
+    }
+}
+impl Drop for PagedPhysical {
+    fn drop(&mut self) {
+        if self.context.poisoned.get() {
+            std::mem::forget(self.mapped.get_mut().take());
+            std::mem::forget(Rc::clone(&self.context));
+            return;
+        }
+        // Unmap any lazy canonical VA BEFORE returning the physical handle.
+        drop(self.mapped.get_mut().take());
+        if self.context.pool_enabled.get() {
+            let _ = self.context.sync(self.context.compute);
+        }
+        if let Err(error) = self
+            .context
+            .enter()
+            .and_then(|_| release_physical(&self.context, self.api, self.handle, self.bytes))
+        {
+            self.context.retire();
+            std::mem::forget(Rc::clone(&self.context));
+            eprintln!("Quarantined ACL paged physical allocation: {error}");
+        }
+    }
+}
+
 fn release_physical(context: &Context, api: Api, handle: u64, bytes: usize) -> Result<()> {
+    const MAX_POOLED_PAGES: usize = 384;
+    if !context.poisoned.get() && context.pool_enabled.get() && bytes == api.cached_grain {
+        let mut pool = context.physical_page_pool.borrow_mut();
+        if pool.len() < MAX_POOLED_PAGES {
+            pool.push((handle, bytes));
+            return Ok(());
+        }
+    }
     check(
         // SAFETY: The physical handle is owned and its final owned mapping detached.
         unsafe { (api.free)(handle as usize as Handle) },
@@ -132,6 +267,9 @@ impl Drop for Reservation {
             // A failed initialization fence may still have device writes in flight.
             std::mem::forget(Rc::clone(&self.context));
             return;
+        }
+        if self.region.mapped > 0 && self.context.pool_enabled.get() {
+            let _ = self.context.sync(self.context.compute);
         }
         let result = self.clear().and_then(|()| {
             let _current = self.context.enter()?;
@@ -152,18 +290,19 @@ impl Drop for Reservation {
 impl Session {
     /// Reserve address space only. Call grow before kernels or Graph capture touch it.
     pub(crate) fn reserve(&self, bytes: usize) -> Result<Buffer> {
+        self.reserve_with_ownership(bytes, true)
+    }
+    fn reserve_alias(&self, bytes: usize) -> Result<Buffer> {
+        self.reserve_with_ownership(bytes, false)
+    }
+    fn reserve_with_ownership(&self, bytes: usize, owns_physical: bool) -> Result<Buffer> {
         self.context.ready()?;
         if bytes == 0 {
             return Err("Empty ACL virtual reservation".into());
         }
         let api = Api::load(&self.context)?;
         let _current = self.context.enter()?;
-        let mut grain = 0;
-        check(
-            // SAFETY: Properties describe this owned device and grain is a live output.
-            unsafe { (api.granularity)(&properties(&self.context), 0, &mut grain) },
-            "ACL physical allocation granularity",
-        )?;
+        let grain = api.cached_grain;
         let physical_capacity = kv::align(bytes, grain)?;
         let mut address = ptr::null_mut();
         check(
@@ -176,6 +315,7 @@ impl Session {
             api,
             address,
             region: kv::Reservation::new(physical_capacity, grain),
+            owns_physical,
         };
         Ok(Buffer {
             offset: 0,
@@ -196,7 +336,17 @@ impl Session {
     }
     /// Map a validated growth set between two fences. All mappings precede
     /// initialization, and every new byte is zero before returning to a caller.
+    #[cfg(test)]
     pub(crate) fn grow_many(&self, buffers: &[(Buffer, usize)]) -> Result<()> {
+        self.grow_many_impl(buffers, true)
+    }
+    /// Map a validated growth set and enqueue compute-stream zero initialization
+    /// without a trailing host drain (safe when all subsequent readers/writers
+    /// execute on the same compute stream).
+    pub(crate) fn grow_many_async(&self, buffers: &[(Buffer, usize)]) -> Result<()> {
+        self.grow_many_impl(buffers, false)
+    }
+    fn grow_many_impl(&self, buffers: &[(Buffer, usize)], sync_after: bool) -> Result<()> {
         // Deduplicate aliases by native identity, but assign logical pages in
         // caller order. CPU allocation addresses differ across TP workers.
         let mut indices = BTreeMap::<usize, usize>::new();
@@ -228,10 +378,42 @@ impl Session {
         if additional == 0 {
             return Ok(());
         }
-        // The prior fence can release completion-owned temporary buffers.
-        // Check available capacity after those resources have been retired.
-        self.synchronize()?;
-        if additional > self.remaining_device_bytes() {
+        let mut reusable_pages: usize = self
+            .context
+            .physical_page_pool
+            .borrow()
+            .iter()
+            .map(|&(_, b)| b)
+            .sum();
+        // When `sync_after` is false (async compute-stream growth) and the
+        // already-synced physical page pool covers `additional`, skip the
+        // host stream drain because newly mapped offsets are previously unmapped
+        // and trailing zeroing executes in compute-stream order.
+        if sync_after || reusable_pages < additional {
+            // The prior fence can release completion-owned temporary buffers.
+            // Check available capacity after those resources have been retired.
+            self.synchronize()?;
+            reusable_pages = self
+                .context
+                .physical_page_pool
+                .borrow()
+                .iter()
+                .map(|&(_, b)| b)
+                .sum();
+        }
+        if additional > self.remaining_device_bytes().saturating_add(reusable_pages)
+            && self.pooled_device_bytes() > 0
+        {
+            self.trim_device_caches();
+        }
+        reusable_pages = self
+            .context
+            .physical_page_pool
+            .borrow()
+            .iter()
+            .map(|&(_, b)| b)
+            .sum();
+        if additional > self.remaining_device_bytes().saturating_add(reusable_pages) {
             return Err("ACL demand growth exceeds remaining session budget".into());
         }
         let mut spans = Vec::with_capacity(growth.len());
@@ -258,6 +440,9 @@ impl Session {
         }
         let result = (|| {
             let _current = self.context.enter()?;
+            if !spans.is_empty() {
+                self.context.mark_dirty(self.context.compute);
+            }
             for &(pointer, bytes) in &spans {
                 check(
                     // SAFETY: Growth retains every mapped reservation through
@@ -268,7 +453,11 @@ impl Session {
                     "initialize ACL physical pages",
                 )?;
             }
-            self.context.sync(self.context.compute)
+            if sync_after {
+                self.context.sync(self.context.compute)
+            } else {
+                Ok(())
+            }
         })();
         if result.is_err() {
             // A failed fence cannot prove initialization completed. The normal
@@ -305,8 +494,88 @@ impl Session {
         }
         Ok(())
     }
+    /// Release only private (non-shared) suffix pages while keeping zero-copy shared
+    /// prefix aliases intact for fast reuse by subsequent turns.
+    pub(crate) fn release_private_pages_many(&self, buffers: &[Buffer]) -> Result<()> {
+        let mut any_private = false;
+        for buffer in buffers {
+            self.require(buffer)?;
+            if buffer.has_private_pages() {
+                any_private = true;
+            }
+        }
+        if !any_private {
+            return Ok(());
+        }
+        self.synchronize()?;
+        for buffer in buffers {
+            if let Some(memory) = &buffer.allocation.virtual_memory
+                && memory.borrow().region.has_private_pages()
+                && let Err(error) = memory.borrow_mut().release_private_suffix()
+            {
+                self.context.retire();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
 }
 impl Buffer {
+    pub(crate) fn has_private_pages(&self) -> bool {
+        self.allocation
+            .virtual_memory
+            .as_ref()
+            .is_some_and(|memory| memory.borrow().region.has_private_pages())
+    }
+    pub(crate) fn has_orphaned_shared_pages(&self) -> bool {
+        self.allocation
+            .virtual_memory
+            .as_ref()
+            .is_some_and(|memory| memory.borrow().region.has_orphaned_shared_pages())
+    }
+    pub(crate) fn mapped_page_count(&self) -> usize {
+        self.allocation
+            .virtual_memory
+            .as_ref()
+            .map_or(0, |memory| memory.borrow().region.mappings.len())
+    }
+    /// Returns `(unmaps, maps)` required to transition this buffer to `pieces`.
+    pub(crate) fn kv_restore_cost(
+        &self,
+        pieces: &[crate::backend::snapshot::Piece],
+    ) -> (usize, usize) {
+        let Some(memory) = &self.allocation.virtual_memory else {
+            return (0, pieces.len());
+        };
+        let memory = memory.borrow();
+        let mappings = &memory.region.mappings;
+        let mut keep = 0usize;
+        let mut offset = 0usize;
+        while keep < mappings.len() && keep < pieces.len() {
+            let page = &mappings[keep];
+            let piece = &pieces[keep];
+            if page.mapped
+                && page.offset == offset
+                && page.bytes == piece.allocation.bytes
+                && page
+                    .shared
+                    .as_ref()
+                    .is_some_and(|shared| shared.id == piece.allocation.id)
+            {
+                offset += page.bytes;
+                keep += 1;
+            } else {
+                break;
+            }
+        }
+        (mappings.len() - keep, pieces.len() - keep)
+    }
+    pub(crate) fn kv_restore_needs_unmap(
+        &self,
+        pieces: &[crate::backend::snapshot::Piece],
+    ) -> bool {
+        self.kv_restore_cost(pieces).0 > 0
+    }
     pub(crate) fn physical_extent(&self, bytes: usize) -> Result<usize> {
         MemoryRange { offset: 0, bytes }.within(self.bytes())?;
         self.allocation
@@ -346,17 +615,32 @@ struct Ops<'a> {
 impl MappingOps for Ops<'_> {
     fn allocate(&self, bytes: usize) -> Result<u64> {
         self.session.context.ready()?;
+        if self.session.context.pool_enabled.get() {
+            let mut pool = self.session.context.physical_page_pool.borrow_mut();
+            if let Some(pos) = pool.iter().position(|&(_, b)| b == bytes) {
+                let (handle, _) = pool.swap_remove(pos);
+                return Ok(handle);
+            }
+        }
+        if bytes > self.session.remaining_device_bytes() && self.session.pooled_device_bytes() > 0 {
+            self.session.trim_device_caches();
+        }
         if bytes > self.session.remaining_device_bytes() {
             return Err("KV COW exceeds remaining A2 budget".into());
         }
         let mut handle = ptr::null_mut();
-        check(
-            // SAFETY: Live context, physical extent and writable handle output.
-            unsafe {
+        // SAFETY: Live context, physical extent and writable handle output.
+        let mut status = unsafe {
+            (self.api.allocate)(&mut handle, bytes, &properties(&self.session.context), 0)
+        };
+        if status != 0 && self.session.pooled_device_bytes() > 0 {
+            self.session.trim_device_caches();
+            // SAFETY: Retry physical allocation after reclaiming pooled device buffers/pages.
+            status = unsafe {
                 (self.api.allocate)(&mut handle, bytes, &properties(&self.session.context), 0)
-            },
-            "allocate ACL KV COW",
-        )?;
+            };
+        }
+        check(status, "allocate ACL KV COW")?;
         self.session
             .context
             .device_bytes
@@ -390,6 +674,9 @@ impl MappingOps for Ops<'_> {
         )
     }
     fn zero(&self, offset: usize, bytes: usize) -> Result<()> {
+        self.session
+            .context
+            .mark_dirty(self.session.context.compute);
         check(
             // SAFETY: New writable backing and live compute stream, retained through the batch fence.
             unsafe {
@@ -406,13 +693,26 @@ impl MappingOps for Ops<'_> {
     }
     fn copy(&self, offset: usize, source: &SharedAllocation, bytes: usize) -> Result<()> {
         source.owner.require(self.session.context.owner)?;
+        let src_ptr = if source.address != 0 {
+            source.address as usize as Handle
+        } else {
+            let paged = source
+                .native
+                .as_ref()
+                .and_then(|n| n.downcast_ref::<PagedPhysical>())
+                .ok_or("Missing A2 paged KV backing for COW copy")?;
+            paged.ensure_buffer(self.session)?.pointer()
+        };
+        self.session
+            .context
+            .mark_dirty(self.session.context.compute);
         check(
             // SAFETY: Valid immutable source prefix and new destination; common state retains source backing.
             unsafe {
                 (self.session.context.api.memcpy)(
                     self.address.cast::<u8>().add(offset).cast(),
                     bytes,
-                    source.address as usize as Handle,
+                    src_ptr,
                     bytes,
                     3,
                     self.session.context.compute,
@@ -425,45 +725,24 @@ impl MappingOps for Ops<'_> {
         Ok(false)
     }
     fn publish(&self, page: &Page, used: usize) -> Result<Rc<SharedAllocation>> {
-        let canonical = self.session.reserve(page.bytes)?;
-        {
-            let mut memory = canonical
-                .allocation
-                .virtual_memory
-                .as_ref()
-                .unwrap()
-                .borrow_mut();
-            check(
-                // SAFETY: New reserved VA, borrowed complete physical allocation. No extra HBM is allocated.
-                unsafe {
-                    (memory.api.map)(
-                        memory.address,
-                        page.bytes,
-                        0,
-                        page.handle as usize as Handle,
-                        0,
-                    )
-                },
-                "publish ACL KV alias",
-            )?;
-            memory.region.mappings.push(Page {
-                id: page.id,
-                offset: 0,
-                bytes: page.bytes,
-                handle: page.handle,
-                mapped: true,
-                shared: None,
-            });
-            memory.region.mapped = page.bytes;
-        }
+        // Zero-syscall publish: transfer physical handle ownership to PagedPhysical
+        // without reserving or mapping a canonical VA unless COW or Host D2H needs it.
+        let paged = Rc::new(PagedPhysical {
+            context: Rc::clone(&self.session.context),
+            api: self.api,
+            id: page.id,
+            handle: page.handle,
+            bytes: page.bytes,
+            mapped: RefCell::new(None),
+        });
         Ok(Rc::new(SharedAllocation {
             owner: self.session.context.owner,
             id: page.id,
-            address: canonical.pointer() as usize as u64,
+            address: 0,
             bytes: page.bytes,
             used,
             handle: Some(page.handle),
-            native: Some(Rc::new(canonical)),
+            native: Some(paged),
         }))
     }
 }
@@ -534,6 +813,17 @@ impl Session {
     }
     /// One producer fence and one completion fence cover every private tail copy.
     pub(crate) fn make_kv_writable(&self, writes: &[(Buffer, MemoryRange)]) -> Result<()> {
+        self.make_kv_writable_impl(writes, true)
+    }
+    /// Stream-ordered compute-only COW transition without a trailing host drain.
+    pub(crate) fn make_kv_writable_async(&self, writes: &[(Buffer, MemoryRange)]) -> Result<()> {
+        self.make_kv_writable_impl(writes, false)
+    }
+    fn make_kv_writable_impl(
+        &self,
+        writes: &[(Buffer, MemoryRange)],
+        sync_after: bool,
+    ) -> Result<()> {
         let mut needed = false;
         for (buffer, range) in writes {
             self.require(buffer)?;
@@ -545,6 +835,8 @@ impl Session {
         self.synchronize()?;
         let _current = self.context.enter()?;
         let result = (|| {
+            let mut retained_all = Vec::new();
+            let mut touched_buffers = Vec::new();
             for (buffer, range) in writes {
                 let Some(memory) = &buffer.allocation.virtual_memory else {
                     continue;
@@ -563,11 +855,20 @@ impl Session {
                     },
                     &ops,
                 )?;
+                if !retained.is_empty() {
+                    retained_all.append(retained);
+                    touched_buffers.push(buffer.clone());
+                }
             }
-            self.context.sync(self.context.compute)?;
-            for (buffer, _) in writes {
-                if let Some(memory) = &buffer.allocation.virtual_memory {
-                    memory.borrow_mut().region.retained.clear();
+            if sync_after {
+                self.context.sync(self.context.compute)?;
+                drop(retained_all);
+            } else if !retained_all.is_empty() {
+                // Keep copied source allocations alive until compute stream finishes D2D copies,
+                // avoiding a synchronous host stream drain on the hot compute-only path.
+                // SAFETY: All destination/source buffers are retained through the recorded compute event.
+                unsafe {
+                    self.submit_compute(touched_buffers, Box::new(retained_all), |_| Ok(()))?;
                 }
             }
             Ok(())
@@ -609,9 +910,36 @@ impl Session {
             }
             end += piece.allocation.bytes;
         }
-        memory.clear()?;
+        let mut keep = 0usize;
+        let mut prefix_offset = 0usize;
+        while keep < memory.region.mappings.len() && keep < pieces.len() {
+            let page = &memory.region.mappings[keep];
+            let piece = &pieces[keep];
+            if page.mapped
+                && page.offset == prefix_offset
+                && page.bytes == piece.allocation.bytes
+                && page
+                    .shared
+                    .as_ref()
+                    .is_some_and(|shared| shared.id == piece.allocation.id)
+            {
+                prefix_offset += page.bytes;
+                keep += 1;
+            } else {
+                break;
+            }
+        }
+        if keep < memory.region.mappings.len()
+            && let Err(error) = memory.release_from(keep)
+        {
+            self.context.retire();
+            return Err(error);
+        }
+        if keep == pieces.len() {
+            return Ok(());
+        }
         let ops = memory.ops(self);
-        for piece in pieces {
+        for piece in &pieces[keep..] {
             let offset = memory.region.mapped;
             let result = memory.region.map_shared(
                 offset,

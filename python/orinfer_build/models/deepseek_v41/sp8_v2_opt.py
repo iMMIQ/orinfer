@@ -1311,6 +1311,33 @@ def _pack_disjoint_workspaces(model: dict, base: Path) -> tuple[int, float]:
             name = defs[name]["view"]["parent"]
         return name
 
+    # Keep only the two primary large pools fixed; track each child inside a pool
+    # separately so packing into a pool only checks direct pool live ranges against
+    # the pool itself and per-child live ranges against each child's byte interval.
+    pool_names = [
+        p
+        for p in (
+            "batch.prefill.w4.workspace",
+            "expert.split.m2048.down.partial",
+        )
+        if p in defs and "view" not in defs[p]
+    ]
+    pool_set = set(pool_names)
+
+    def owner_key(name: str) -> str:
+        while name in defs and "view" in defs[name]:
+            parent = defs[name]["view"]["parent"]
+            if parent in pool_set:
+                return name
+            name = parent
+        return name
+
+    columns = contract.get("columns", ())
+    ptr_columns: dict[str, list[str]] = {
+        pname: [columns[ci]["buffer"] for ci in cidxs]
+        for pname, cidxs in (contract.get("pointers") or {}).items()
+    }
+
     view_parents = {b["view"]["parent"] for b in defs.values() if "view" in b}
     protected = (
         set(priv)
@@ -1370,27 +1397,34 @@ def _pack_disjoint_workspaces(model: dict, base: Path) -> tuple[int, float]:
             is_partial = kop in partial_write_ops or kop.startswith(
                 ("routing_parallel.", "private_rows.")
             )
+            owner_access = sp.get("parameters", {}).get("_owner_access") or []
+            write_cols = {a["column"] for a in owner_access if a.get("write")}
             for bname, port in zip(st["buffers"], sp["operands"], strict=True):
                 acc = port.get("access", "read")
-                if acc in ("write", "read_write", "scratch"):
+                if acc == "scratch":
+                    kind = "s"
+                elif acc in ("write", "read_write"):
                     kind = "rw" if (acc == "read_write" or is_partial) else "w"
                 else:
                     kind = "r"
-                out.append((root(bname), kind))
+                out.append((owner_key(bname), kind))
+                if bname in ptr_columns:
+                    for ci, cbuf in enumerate(ptr_columns[bname]):
+                        out.append((owner_key(cbuf), "w" if ci in write_cols else "r"))
         elif op in ("w4", "w4_a4", "w8"):
             for idx, bname in enumerate(st["buffers"]):
-                out.append((root(bname), "w" if idx == 5 else "r"))
-            out.append((root(st["workspace"]), "w"))
+                out.append((owner_key(bname), "w" if idx == 5 else "r"))
+            out.append((owner_key(st["workspace"]), "w"))
             if st.get("groups"):
-                out.append((root(st["groups"]), "r"))
+                out.append((owner_key(st["groups"]), "r"))
         elif op in ("gather", "reduce", "exchange"):
-            out.append((root(st["source"]), "r"))
-            out.append((root(st["destination"]), "w"))
+            out.append((owner_key(st["source"]), "r"))
+            out.append((owner_key(st["destination"]), "w"))
         elif op == "lookup":
             for key in ("values", "scales", "mask"):
-                out.append((root(st[key]), "w"))
+                out.append((owner_key(st[key]), "w"))
         elif op == "embed":
-            out.append((root(st["destination"]), "w"))
+            out.append((owner_key(st["destination"]), "w"))
         return out
 
     cross_packet_read: set[str] = set()
@@ -1422,7 +1456,14 @@ def _pack_disjoint_workspaces(model: dict, base: Path) -> tuple[int, float]:
             ce: int | None = None
             saw_read = False
             for idx, kind in evs:
-                if kind == "w":
+                if kind == "s":
+                    # Single-kernel scratch: live only during this step (expanded to fj_span below).
+                    if cs is not None:
+                        segs.append((cs, ce))
+                        cs = ce = None
+                        saw_read = False
+                    segs.append((idx, idx))
+                elif kind == "w":
                     # Only start a new independent live range after a prior read;
                     # consecutive writes stay one continuous span (protects multi-slice writes).
                     if cs is not None and saw_read:
@@ -1470,17 +1511,6 @@ def _pack_disjoint_workspaces(model: dict, base: Path) -> tuple[int, float]:
                         return True
         return False
 
-    pool_names = [
-        p
-        for p in (
-            "batch.prefill.w4.workspace",
-            "expert.split.m2048.down.partial",
-            "expert.split.m2048.k5120.n2304.e48.partial",
-            "batch.prefill.m2048.expert.output",
-            "batch.prefill.m2048.expert.up.output",
-        )
-        if p in defs and "view" not in defs[p]
-    ]
     placed: dict[str, list[tuple[str, int, int]]] = {
         p: [(p, 0, defs[p]["bytes"])] for p in pool_names
     }

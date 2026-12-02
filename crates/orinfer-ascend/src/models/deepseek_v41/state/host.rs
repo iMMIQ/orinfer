@@ -30,7 +30,14 @@ impl HostSnapshot {
                 .pieces
                 .iter()
                 .filter(|p| p.bank_id == id)
-                .map(|p| Ok((p.buffer.native()?, 0, p.buffer.source, p.buffer.bytes())))
+                .map(|p| {
+                    Ok((
+                        p.buffer.native(session)?,
+                        0,
+                        p.buffer.source,
+                        p.buffer.bytes(),
+                    ))
+                })
                 .collect::<Result<Vec<_>>>()?;
             bank.download(regions, |regions, bytes| {
                 session.download_regions(regions, bytes)
@@ -277,6 +284,8 @@ impl Worker {
             )?;
         }
         self.grow_owner_readonly(id, snapshot.history.len())?;
+        // Ensure compute-stream zero initialization completes before host H2D copies.
+        self.session.synchronize()?;
         let runtime = self.batch.as_mut().ok_or("Missing A2 batch runtime")?;
         let owner = runtime.owners.get_mut(&id).ok_or("Unknown A2 owner")?;
         snapshot.restore_mutable_host_into(&self.session, &owner.buffers)?;
