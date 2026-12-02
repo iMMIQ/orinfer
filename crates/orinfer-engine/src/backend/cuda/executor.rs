@@ -959,7 +959,16 @@ impl Executor {
     /// Diagnostic read after the caller has synchronized the producing step.
     /// Uses the same synchronous copy as the original benchmark path.
     pub(crate) fn read_ready_bytes(&self, name: &str, bytes: usize) -> Result<Vec<u8>> {
-        if bytes > *self.sizes.get(name).ok_or("Unknown download buffer")? {
+        self.read_ready_bytes_at(name, 0, bytes)
+    }
+    pub(crate) fn read_ready_bytes_at(
+        &self,
+        name: &str,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let end = offset.checked_add(bytes).ok_or("Download range overflow")?;
+        if end > *self.sizes.get(name).ok_or("Unknown download buffer")? {
             return Err("Download exceeds buffer".into());
         }
         if self
@@ -967,16 +976,20 @@ impl Executor {
             .virtual_buffers
             .borrow()
             .get(name)
-            .is_some_and(|b| bytes > b.mapped)
+            .is_some_and(|b| end > b.mapped)
         {
             return Err("Download exceeds resident KV extent".into());
         }
         let mut raw = vec![0; bytes];
-        // SAFETY: The validated device and host spans cover bytes; this
-        // synchronous copy preserves the diagnostic caller's completed-step order.
+        // SAFETY: The validated device and host spans cover [offset..offset+bytes); this
+        // synchronous copy preserves the caller's completed-step order.
         unsafe {
             check(
-                sys::cuMemcpyDtoH_v2(raw.as_mut_ptr().cast(), self.pointers[name], bytes),
+                sys::cuMemcpyDtoH_v2(
+                    raw.as_mut_ptr().cast(),
+                    self.pointers[name] + offset as u64,
+                    bytes,
+                ),
                 "download completed tensor",
             )?;
         }
@@ -1491,6 +1504,10 @@ impl Executor {
         stats.workspace_mapping_s += at.elapsed().as_secs_f64();
         self.batch_statistics.set(stats);
         Ok(())
+    }
+
+    pub(crate) fn reset_batch_statistics(&self) {
+        self.batch_statistics.set(Default::default());
     }
 
     pub(crate) fn pending_workspace_bytes(&self, programs: &[&str]) -> Result<usize> {

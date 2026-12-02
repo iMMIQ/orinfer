@@ -589,6 +589,19 @@ impl Model {
             inner.set_prefix_cache_hints(positions)
         )
     }
+    pub fn warmup_serving(&mut self, max_active: usize) -> Result<()> {
+        let greedy = crate::sampling::Options {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        dispatch!(
+            mut self,
+            |inner| inner.warmup_serving(max_active),
+            inner
+                .generate(&[0], 1, &greedy, || false, |_| true)
+                .map(|_| ())
+        )
+    }
     pub fn generate(
         &mut self,
         input: &[u32],

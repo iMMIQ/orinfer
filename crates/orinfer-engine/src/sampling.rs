@@ -11,7 +11,7 @@ mod constrained;
 mod prepared;
 mod reporting;
 pub use constrained::{Constraint, Decoder, TokenLogprob, verify};
-pub(crate) use constrained::{RowParameters, verify_validated};
+pub(crate) use constrained::{RowParameters, verify_distributions, verify_validated};
 pub(crate) use prepared::{BackgroundLane, Prepared, prepare_lane};
 
 fn splitmix64(mut x: u64) -> u64 {
@@ -481,6 +481,10 @@ impl Distribution {
             }
         }
         Self::from_ordered(vocab, scores.full_order(options))
+    }
+
+    pub(crate) fn from_shortlist(vocab: usize, ordered: Vec<(u32, f64)>) -> Self {
+        Self::from_ordered(vocab, ordered)
     }
 
     fn from_ordered(vocab: usize, ordered: Vec<Score>) -> Self {

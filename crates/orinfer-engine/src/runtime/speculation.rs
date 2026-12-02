@@ -103,14 +103,30 @@ impl ModelRuntime {
             let ids = &shifted_ids[offset..offset + tokens];
             self.upload_ids(&spec.input, ids)?;
             self.prepare_program_inputs(&plan.program, ids, &[])?;
+            let is_final_with_head = produce_head && offset + tokens == shifted_ids.len();
             if let Some(slot) = packet_owner {
                 // Preparation publishes the logical length before KV mapping.
                 // Prefill, prefix bridges and decode refresh share the same
                 // private kernels and stable-address packet implementation.
                 self.execution
                     .ensure_sequence_program(slot, &plan.program)?;
+                let segment = [orinfer_model_sdk::architecture::BatchSegment { slot, tokens }];
+                if is_final_with_head
+                    && self.batch_plans.supports_batch(
+                        &segment,
+                        orinfer_model_sdk::packet::BatchOperation::WarmHead,
+                    )
+                {
+                    self.execute_spec_packet_phase(
+                        &segment,
+                        orinfer_model_sdk::packet::BatchOperation::WarmHead,
+                        phase,
+                    )?;
+                    offset += tokens;
+                    continue;
+                }
                 self.execute_spec_packet_phase(
-                    &[orinfer_model_sdk::architecture::BatchSegment { slot, tokens }],
+                    &segment,
                     orinfer_model_sdk::packet::BatchOperation::Warm,
                     phase,
                 )?;

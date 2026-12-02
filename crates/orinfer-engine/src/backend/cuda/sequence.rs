@@ -7,7 +7,8 @@ use std::time::Instant;
 
 // Count nodes as well as entries: a large batch graph has thousands of nodes.
 // Oversized plans retain direct execution rather than exceeding this budget.
-const BATCH_GRAPH_NODES: usize = 49_152;
+const BATCH_GRAPH_NODES: usize = 163_840;
+const BATCH_GRAPH_ENTRIES: usize = 160;
 
 #[derive(Clone, Copy)]
 struct BatchOperations<'a> {
@@ -79,17 +80,71 @@ fn parallel_regions(
         if region.iter().any(|name| ambiguous.contains(name.as_str())) {
             continue;
         }
-        let [Some(fork), Some(start), Some(last), Some(join)] =
+        let [Some(fork), Some(start), last, Some(join)] =
             region.each_ref().map(|name| positions.get(name.as_str()))
         else {
             continue;
         };
-        let indices = [fork.0, start.0, last.1, join.0];
+        let last_idx = match last {
+            Some(l) => l.1,
+            None if start.1 < join.0 => join.0 - 1,
+            None => continue,
+        };
+        let indices = [fork.0, start.0, last_idx, join.0];
         let [fork, start, last, join] = indices;
         if !(fork < start && start <= last && last + 1 == join) {
             return Err("Invalid fork/join region".into());
         }
         regions.push(indices);
+    }
+    // Overlap batched ordinary-decoder state (`flash_decode_state/layer{L}/*`)
+    // on the main stream with disjoint verifying-owner private state ops
+    // (`causal_rows/verify/layer{L}/private/*`) on the side stream, joining
+    // before `flash_decode/layer{L}/post/*`.
+    let mut idx = 0;
+    while idx < operations.len() {
+        let Some(layer) = (match &operations[idx].operation {
+            Operation::Kernel { name } => name
+                .strip_prefix("flash_decode_state/layer")
+                .and_then(|rest| rest.split('/').next())
+                .and_then(|n| n.parse::<usize>().ok()),
+            _ => None,
+        }) else {
+            idx += 1;
+            continue;
+        };
+        let state_prefix = format!("flash_decode_state/layer{layer}/");
+        let post_prefix = format!("flash_decode/layer{layer}/post/");
+        let fork = idx;
+        while idx < operations.len()
+            && matches!(
+                &operations[idx].operation,
+                Operation::Kernel { name } if name.starts_with(&state_prefix)
+            )
+        {
+            idx += 1;
+        }
+        let start = idx;
+        while idx < operations.len() {
+            let is_post = match &operations[idx].operation {
+                Operation::Kernel { name } => {
+                    let slot = slots.get(name).unwrap_or(name).as_str();
+                    slot.starts_with(&post_prefix)
+                }
+                _ => false,
+            };
+            if is_post {
+                break;
+            }
+            idx += 1;
+        }
+        if start < idx && idx < operations.len() {
+            let join = idx;
+            let last = join - 1;
+            if !regions.iter().any(|r| r[3] >= fork && r[0] <= join) {
+                regions.push([fork, start, last, join]);
+            }
+        }
     }
     regions.sort();
     if regions.windows(2).any(|p| p[0][3] >= p[1][0]) {
@@ -102,7 +157,7 @@ fn batch_graph_victim(
     cache: &super::executor::BatchGraphCache,
     incoming: usize,
 ) -> Option<super::executor::BatchGraphKey> {
-    if cache.len() < 48
+    if cache.len() < BATCH_GRAPH_ENTRIES
         && cache.values().map(|(_, _, nodes)| nodes).sum::<usize>() + incoming <= BATCH_GRAPH_NODES
     {
         return None;
@@ -121,6 +176,7 @@ pub(super) struct Sequence {
     pub graphs: BTreeMap<String, Handle>,
     pub leased: bool,
     pub quarantined: bool,
+    pub(super) clean_resets: bool,
     fixed_allocation: Option<u64>,
     fixed_slices: std::collections::BTreeSet<String>,
 }
@@ -217,6 +273,19 @@ impl Executor {
         rows: usize,
         phase: crate::execution::ExecutionPhase,
     ) -> Result<()> {
+        self.submit_program_rows_skipping(name, rows, &[], phase)
+    }
+
+    /// Bind actual rows to an AOT template, optionally skipping leading kernel
+    /// operations whose exact names match `skip_prefix` when the caller has
+    /// proven those operations are mathematical no-ops for the current inputs.
+    pub(crate) fn submit_program_rows_skipping(
+        &self,
+        name: &str,
+        rows: usize,
+        skip_prefix: &[&str],
+        phase: crate::execution::ExecutionPhase,
+    ) -> Result<()> {
         let direct = self.direct.as_ref().ok_or("Missing row program bindings")?;
         let Some(template) = direct
             .row_execution
@@ -255,8 +324,20 @@ impl Executor {
                 operations
             }
         };
-        self.ensure_invocation_kernels(&operations)?;
-        for invocation in operations.iter() {
+        let mut start = 0usize;
+        for &expected in skip_prefix {
+            let Some(invocation) = operations.get(start) else {
+                break;
+            };
+            if matches!(&invocation.operation, Operation::Kernel { name } if name == expected) {
+                start += 1;
+            } else {
+                break;
+            }
+        }
+        let slice = &operations[start..];
+        self.ensure_invocation_kernels(slice)?;
+        for invocation in slice.iter() {
             match &invocation.operation {
                 Operation::Copy {
                     destination, bytes, ..
@@ -268,9 +349,9 @@ impl Executor {
             }
         }
         if self.cuda_graph.uses_graph(phase) {
-            self.invoke_shared_pieces(&operations, true)
+            self.invoke_shared_pieces(slice, true)
         } else {
-            for invocation in operations.iter() {
+            for invocation in slice.iter() {
                 self.invoke(invocation)?;
             }
             Ok(())
@@ -307,6 +388,78 @@ impl Executor {
             self.upload_bytes(name, &bytes[range.start * 8..range.end * 8])?;
         }
         Ok(())
+    }
+    /// Read a shared output vector and per-owner controls in one stream-ordered
+    /// pinned readback + synchronization instead of separate round-trips.
+    pub(crate) fn read_controls_and_sequence_controls<const N: usize>(
+        &self,
+        output_name: &str,
+        output_words: usize,
+        slots: &[usize],
+        names: [&str; N],
+    ) -> Result<(Vec<u32>, Vec<[i32; N]>)> {
+        let out_bytes = output_words
+            .checked_mul(4)
+            .ok_or("Control vector size overflow")?;
+        if out_bytes > self.sizes[output_name] {
+            return Err("Control vector exceeds allocation".into());
+        }
+        self.ensure_workspace(output_name, out_bytes)?;
+        let ctrl_words = slots
+            .len()
+            .checked_mul(N)
+            .ok_or("Control vector overflow")?;
+        let total_words = output_words
+            .checked_add(ctrl_words)
+            .ok_or("Combined readback size overflow")?;
+        let total_bytes = total_words
+            .checked_mul(4)
+            .ok_or("Combined readback byte overflow")?;
+        if total_bytes == 0 || total_bytes > super::transfers::READBACK_BYTES {
+            let out = self.read_controls(output_name, output_words)?;
+            let ctrls = self.read_sequence_controls(slots, names)?;
+            return Ok((out, ctrls));
+        }
+        let mut regions = Vec::with_capacity(1 + slots.len() * N);
+        if out_bytes > 0 {
+            regions.push((self.pointers[output_name], out_bytes));
+        }
+        for &slot in slots {
+            let arena = self
+                .sequences
+                .get(slot)
+                .filter(|s| s.leased && !s.quarantined)
+                .ok_or("Controls require a live leased arena")?;
+            for &name in &names {
+                if arena.sizes.get(name).is_none_or(|&n| n < 4) {
+                    return Err("Sequence control exceeds allocation".into());
+                }
+                regions.push((
+                    *arena
+                        .addresses
+                        .get(name)
+                        .ok_or("Missing sequence control")?,
+                    4,
+                ));
+            }
+        }
+        let mut values = vec![0u32; total_words];
+        // SAFETY: Initialized u32 storage matches sum of checked region sizes;
+        // readback synchronizes the stream before returning.
+        let raw =
+            unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast(), total_bytes) };
+        self.session
+            .transfers
+            .borrow_mut()
+            .readback(self.session.stream, &regions, raw)?;
+        let ctrls: Vec<[i32; N]> = values[output_words..]
+            .as_chunks::<N>()
+            .0
+            .iter()
+            .map(|chunk| std::array::from_fn(|j| chunk[j] as i32))
+            .collect();
+        values.truncate(output_words);
+        Ok((values, ctrls))
     }
     /// Read controls from leased arenas without rebinding the active sequence.
     /// All producers and copies share the worker stream; a cohort needs only
@@ -517,6 +670,7 @@ impl Executor {
                 })
                 .collect();
             if !needed.is_empty() {
+                self.sequences[slot].clean_resets = false;
                 self.sync()?;
                 let replace = needed.iter().any(|(name, bytes)| {
                     !self.sequence_strides.contains_key(name)
@@ -1017,6 +1171,7 @@ impl Executor {
             self.sync()?;
             self.invalidate_current_graphs()?;
             self.sequences[slot].quarantined = true;
+            self.sequences[slot].clean_resets = false;
             for name in names {
                 let address = self.sequences[slot].addresses[&name];
                 if !self.sequences[slot].fixed_slices.contains(&name) {
@@ -1048,6 +1203,7 @@ impl Executor {
     }
     pub(crate) fn release_sequence(&mut self, slot: usize, resets: &[String]) -> Result<()> {
         self.idle_selection.get_mut().take();
+        self.sequences[slot].clean_resets = false;
         let result = self
             .activate_sequence(slot)
             .and_then(|()| self.reset_sequence_reusing_pages(resets));
@@ -1057,7 +1213,15 @@ impl Executor {
         }
         self.sequences[slot].quarantined = false;
         self.sequences[slot].leased = false;
+        self.sequences[slot].clean_resets = true;
         Ok(())
+    }
+    pub(crate) fn reset_sequence_if_dirty(&mut self, names: &[String]) -> Result<()> {
+        if self.sequences[self.active_sequence].clean_resets {
+            self.sequences[self.active_sequence].clean_resets = false;
+            return Ok(());
+        }
+        self.reset_sequence_reusing_pages(names)
     }
     #[cfg(test)]
     pub(crate) fn prepare_reference_sequence(&mut self) -> Result<()> {
@@ -1066,6 +1230,7 @@ impl Executor {
         }
         let slot = self.lease_sequence(&BTreeMap::new())?;
         self.sequences[slot].leased = false;
+        self.sequences[slot].clean_resets = false;
         Ok(())
     }
     pub(crate) fn ensure_sequence_program(&mut self, slot: usize, program: &str) -> Result<()> {
@@ -1806,7 +1971,8 @@ impl Executor {
             }
             let piece = &operations[start..cursor];
             // Tiny pieces do not amortize instantiation or an extra graph launch.
-            if !(8..=BATCH_GRAPH_NODES).contains(&piece.len()) {
+            // Keep 4-kernel batched sampling programs eligible for shared capture.
+            if !(4..=BATCH_GRAPH_NODES).contains(&piece.len()) {
                 for op in piece {
                     self.invoke(op)?;
                 }
@@ -1885,6 +2051,7 @@ impl Executor {
         segments: &[(usize, usize)],
         operations: BatchOperations<'_>,
         decode: bool,
+        sync_after: bool,
         overlap: &mut dyn FnMut(),
     ) -> Result<bool> {
         if !(self.cuda_graph == crate::execution::CudaGraphMode::Full
@@ -1922,7 +2089,9 @@ impl Executor {
             )?;
         }
         overlap();
-        self.sync()?;
+        if sync_after && operation != orinfer_model_sdk::packet::BatchOperation::Commit {
+            self.sync()?;
+        }
         let mut stats = self.batch_statistics.get();
         stats.graph_hits += 1;
         stats.replay_s += at.elapsed().as_secs_f64();
@@ -1964,6 +2133,29 @@ impl Executor {
             },
             decode,
             allow_capture,
+            true,
+            overlap,
+        )
+    }
+    pub(crate) fn execute_batch_operation_async_with(
+        &mut self,
+        operation: orinfer_model_sdk::packet::BatchOperation,
+        segments: Vec<(usize, usize)>,
+        operations: &[Invocation],
+        decode: bool,
+        allow_capture: bool,
+        overlap: &mut dyn FnMut(),
+    ) -> Result<()> {
+        self.execute_batch_operations(
+            operation,
+            segments,
+            BatchOperations {
+                calls: operations,
+                retained: None,
+            },
+            decode,
+            allow_capture,
+            false,
             overlap,
         )
     }
@@ -2002,9 +2194,33 @@ impl Executor {
             },
             decode,
             allow_capture,
+            true,
             overlap,
         )
     }
+    pub(crate) fn execute_cached_batch_operation_async_with(
+        &mut self,
+        operation: orinfer_model_sdk::packet::BatchOperation,
+        segments: Vec<(usize, usize)>,
+        operations: &std::rc::Rc<Vec<Invocation>>,
+        decode: bool,
+        allow_capture: bool,
+        overlap: &mut dyn FnMut(),
+    ) -> Result<()> {
+        self.execute_batch_operations(
+            operation,
+            segments,
+            BatchOperations {
+                calls: operations,
+                retained: Some(operations),
+            },
+            decode,
+            allow_capture,
+            false,
+            overlap,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
     fn execute_batch_operations(
         &mut self,
         operation: orinfer_model_sdk::packet::BatchOperation,
@@ -2012,6 +2228,7 @@ impl Executor {
         prepared: BatchOperations<'_>,
         decode: bool,
         allow_capture: bool,
+        sync_after: bool,
         overlap: &mut dyn FnMut(),
     ) -> Result<()> {
         let operations = prepared.calls;
@@ -2044,7 +2261,9 @@ impl Executor {
                     )?;
                 }
                 overlap();
-                self.sync()?;
+                if sync_after {
+                    self.sync()?;
+                }
                 let mut stats = self.batch_statistics.get();
                 stats.graph_hits += 1;
                 stats.replay_s += at.elapsed().as_secs_f64();
@@ -2087,7 +2306,7 @@ impl Executor {
                 self.ensure_writable_range(name, offset, bytes)?;
             }
         }
-        if self.replay_cached_batch(operation, &segments, prepared, decode, overlap)? {
+        if self.replay_cached_batch(operation, &segments, prepared, decode, sync_after, overlap)? {
             return Ok(());
         }
         // A fully indirect plan captures only session-owned table/workspace
@@ -2134,6 +2353,21 @@ impl Executor {
         // A one-off membership executes directly. Capture only after a repeat,
         // and only when the remaining output budget can amortize the capture.
         // Existing graphs remain reusable even on the final token.
+        let immediate_indirect = key.shared.is_some()
+            && (matches!(
+                operation,
+                orinfer_model_sdk::packet::BatchOperation::Ordinary
+                    | orinfer_model_sdk::packet::BatchOperation::Verification
+                    | orinfer_model_sdk::packet::BatchOperation::WarmHead
+                    | orinfer_model_sdk::packet::BatchOperation::Warm
+                    | orinfer_model_sdk::packet::BatchOperation::DraftHead
+                    | orinfer_model_sdk::packet::BatchOperation::Draft
+                    | orinfer_model_sdk::packet::BatchOperation::Commit
+            ) || (decode
+                && matches!(
+                    operation,
+                    orinfer_model_sdk::packet::BatchOperation::MixedRows { .. }
+                )));
         let graph_enabled = configured
             && (self.batch_graphs.borrow().contains_key(&key) || {
                 let mut trials = self.batch_graph_trials.borrow_mut();
@@ -2142,7 +2376,7 @@ impl Executor {
                 }
                 let count = trials.entry(key.clone()).or_default();
                 *count += 1;
-                allow_capture && *count >= 2
+                allow_capture && (*count >= 2 || immediate_indirect)
             });
         if configured && !graph_enabled {
             let mut statistics = self.batch_statistics.get();
@@ -2193,7 +2427,9 @@ impl Executor {
                 )?;
             }
             overlap();
-            self.sync()?;
+            if sync_after {
+                self.sync()?;
+            }
             let mut statistics = self.batch_statistics.get();
             statistics.replay_s += at.elapsed().as_secs_f64();
             self.batch_statistics.set(statistics);
@@ -2207,7 +2443,9 @@ impl Executor {
                 }
             }
             overlap();
-            self.sync()?;
+            if sync_after {
+                self.sync()?;
+            }
             let mut statistics = self.batch_statistics.get();
             statistics.direct_s += at.elapsed().as_secs_f64();
             statistics.direct_iterations += 1;

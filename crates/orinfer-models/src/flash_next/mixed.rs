@@ -19,8 +19,8 @@ pub(super) fn register(m: &mut Manifest) -> Result<()> {
         }
         return Ok(());
     }
-    let shapes_valid = layout.segment_tokens == 512
-        && layout.profiles.keys().copied().collect::<Vec<_>>() == [512]
+    let shapes_valid = matches!(layout.segment_tokens, 512 | 1024)
+        && layout.profiles.keys().copied().collect::<Vec<_>>() == [layout.segment_tokens]
         && m.prefill_batch_profiles
             .iter()
             .map(|p| p.tokens)
@@ -217,8 +217,8 @@ fn plan_kind(
         return Ok(vec![]);
     }
     let decoders = segments.iter().take_while(|s| s.tokens == 1).count();
-    let parallel = (kind == Kind::Ordinary || decode_only)
-        && decoders >= 2
+    let parallel = (((kind == Kind::Ordinary || decode_only) && decoders >= 2)
+        || (kind == Kind::Verification && decoders >= 1))
         && !layout.state_columns.is_empty();
 
     let prefix = "flash_decode";
@@ -369,17 +369,41 @@ fn plan_kind(
                 if verified(s) { "verify" } else { "target" }
             );
             let private = &m.programs[&section];
+            let variants = m.row_execution.as_ref().map(|r| &r.variants);
             for (i, op) in private.iter().enumerate() {
-                let mut invocation = invoke(op.clone(), Some(s.slot), views);
-                if let Operation::Kernel { name } = op {
-                    invocation.launch = Some(
-                        m.dynamic_batch_kernels
-                            .get(name)
-                            .ok_or("Missing causal row launch")?
-                            .launch(s.tokens)?,
-                    );
+                if let Operation::Kernel { name } = op
+                    && let Some(variant) = variants
+                        .and_then(|v| v.get(name))
+                        .and_then(|list| list.iter().find(|v| v.accepts(s.tokens)))
+                {
+                    for replacement in &variant.kernels {
+                        let mut invocation = invoke(
+                            Operation::Kernel {
+                                name: replacement.clone(),
+                            },
+                            Some(s.slot),
+                            views,
+                        );
+                        invocation.launch = Some(
+                            m.dynamic_batch_kernels
+                                .get(replacement)
+                                .ok_or("Missing causal row variant launch")?
+                                .launch(s.tokens)?,
+                        );
+                        out.push(invocation);
+                    }
+                } else {
+                    let mut invocation = invoke(op.clone(), Some(s.slot), views);
+                    if let Operation::Kernel { name } = op {
+                        invocation.launch = Some(
+                            m.dynamic_batch_kernels
+                                .get(name)
+                                .ok_or("Missing causal row launch")?
+                                .launch(s.tokens)?,
+                        );
+                    }
+                    out.push(invocation);
                 }
-                out.push(invocation);
                 if layer % 4 != 3 && i == usize::from(verified(s)) {
                     out.push(invoke(
                         Operation::Copy {

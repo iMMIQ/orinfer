@@ -20,6 +20,7 @@ from kernels.cuda.model.e8p_core import (
     low_plane,
     high_plane,
 )
+from kernels.cuda.model.integer_core import rescale
 from kernels.shared.rows import row_count
 
 SOURCE = (
@@ -561,6 +562,453 @@ def e8p_prefill_grouped(
     return exact_e8p_int4
 
 
+def _folded_q2_pair(bm):
+    @T.macro
+    def product(acc, v, a, nt, stripe):
+        partial = T.alloc_local((4,), T.int32)
+        T.evaluate(
+            T.call_extern(
+                "void",
+                "nib_mma_low",
+                T.access_ptr(acc[nt * (bm // 2) + stripe * 4], "rw", 4),
+                v[0],
+                v[1],
+                v[2],
+                v[3],
+                a[stripe * 2],
+                a[stripe * 2 + 1],
+            )
+        )
+        T.evaluate(
+            T.call_extern(
+                "void",
+                "e8p_fold_high",
+                T.access_ptr(partial[0], "w", 4),
+                v[0],
+                v[1],
+                v[2],
+                v[3],
+                a[bm // 4 + stripe * 2],
+                a[bm // 4 + 1 + stripe * 2],
+            )
+        )
+        for j in T.unroll(4):
+            acc[nt * (bm // 2) + stripe * 4 + j] += 16 * partial[j]
+
+    return product
+
+
+def _store_folded_q2_rows(bm, bn, n):
+    @T.macro
+    def store(acc, Sum, WS, AS, Out, bx, warp, lane, count, expert, offset):
+        for nt in T.unroll(2):
+            for stripe in T.unroll(bm // 8):
+                for r in T.unroll(2):
+                    col = bx * bn + warp * 32 + nt * 16 + lane // 4 + r * 8
+                    for t in T.unroll(2):
+                        row = stripe * 8 + (lane % 4) * 2 + t
+                        if row < count and col < n:
+                            j = nt * (bm // 2) + stripe * 4 + r * 2 + t
+                            value = 2 * acc[j] + Sum[offset + row]
+                            Out[offset + row, col] = rescale(
+                                value, WS[expert, col], AS[offset + row]
+                            )
+
+    return store
+
+
+@orin_jit(
+    pass_configs={
+        "tl.disable_thread_storage_sync": True,
+        "tl.disable_shared_memory_reuse": True,
+        "tl.if_stmt_binding_inline_replayable_binds": False,
+    }
+)
+def e8p_prefill_fold64(
+    rows,
+    E,
+    tiles,
+    N,
+    K,
+    dynamic_rows=False,
+    merge_routed_tiles=False,
+    minimum_blocks=1,
+    block_n=64,
+):
+    """Exact Q2 E8P grouped prefill with BM=64 folded accumulators (BN=64 or 128).
+
+    Merges adjacent 32-row routed tiles when merge_routed_tiles=True so large-M
+    gate/up projections read each expert's compressed weights once for up to 64
+    routed tokens while preserving bit-exact unfolded paths for count <= 32.
+    """
+    if (
+        any(type(x) is not int or x <= 0 for x in (rows, E, tiles, N, K))
+        or type(merge_routed_tiles) is not bool
+        or type(minimum_blocks) is not int
+        or not 1 <= minimum_blocks <= 16
+        or block_n not in (64, 128)
+        or K % 128
+        or K * 128 * 128 > 2**31 - 1
+    ):
+        raise ValueError("Invalid folded BM=64 E8P geometry")
+    BM, BN, BK = 64, block_n, 64
+    input_stride, input_mask = 32, 16
+    rows = row_count(rows, dynamic_rows)
+    group_stride, row_stride = rows * 32, 32
+    routing_rows = 32 if merge_routed_tiles else 64
+    launch_tiles = (
+        T.min(tiles, T.ceildiv(rows, routing_rows) + T.min(E, rows)) if dynamic_rows else tiles
+    )
+    mul_8 = mma_pair(8)
+    st_8 = store_rows(8, BN, N)
+    mul_32 = mma_pair(32)
+    st_32 = store_rows(32, BN, N)
+    mul_64 = _folded_q2_pair(64)
+    st_64 = _store_folded_q2_rows(64, BN, N)
+
+    @T.macro
+    def load_inputs(Low, High, inputs, slot, step, offset, stripes, tid):
+        if BN == 128 or stripes <= 4:
+            if tid < stripes * 16:
+                r = tid // 2
+                T.ptx_cp_async(
+                    T.access_ptr(
+                        inputs[slot, 0, r, ((tid % 2) * 16) ^ (((tid // 8) % 2) * input_mask)],
+                        "w",
+                        16,
+                    ),
+                    T.access_ptr(
+                        Low[
+                            step * group_stride
+                            + T.min(offset + r, rows - 1) * row_stride
+                            + (tid % 2) * 16
+                        ],
+                        "r",
+                        16,
+                    ),
+                    16,
+                    predicate=offset + r < rows,
+                )
+                T.ptx_cp_async(
+                    T.access_ptr(
+                        inputs[slot, 1, r, ((tid % 2) * 16) ^ (((tid // 8) % 2) * input_mask)],
+                        "w",
+                        16,
+                    ),
+                    T.access_ptr(
+                        High[
+                            step * group_stride
+                            + T.min(offset + r, rows - 1) * row_stride
+                            + (tid % 2) * 16
+                        ],
+                        "r",
+                        16,
+                    ),
+                    16,
+                    predicate=offset + r < rows,
+                )
+        else:
+            for half in T.unroll(2):
+                r = half * 32 + tid // 2
+                T.ptx_cp_async(
+                    T.access_ptr(
+                        inputs[slot, 0, r, ((tid % 2) * 16) ^ (((tid // 8) % 2) * input_mask)],
+                        "w",
+                        16,
+                    ),
+                    T.access_ptr(
+                        Low[
+                            step * group_stride
+                            + T.min(offset + r, rows - 1) * row_stride
+                            + (tid % 2) * 16
+                        ],
+                        "r",
+                        16,
+                    ),
+                    16,
+                    predicate=offset + r < rows,
+                )
+                T.ptx_cp_async(
+                    T.access_ptr(
+                        inputs[slot, 1, r, ((tid % 2) * 16) ^ (((tid // 8) % 2) * input_mask)],
+                        "w",
+                        16,
+                    ),
+                    T.access_ptr(
+                        High[
+                            step * group_stride
+                            + T.min(offset + r, rows - 1) * row_stride
+                            + (tid % 2) * 16
+                        ],
+                        "r",
+                        16,
+                    ),
+                    16,
+                    predicate=offset + r < rows,
+                )
+
+    @T.macro
+    def project_unfolded(
+        Low,
+        High,
+        Sum,
+        P,
+        WS,
+        AS,
+        Out,
+        packed,
+        inputs,
+        book,
+        bx,
+        expert,
+        offset,
+        count,
+        tile_rows,
+        stripes,
+    ):
+        tid = T.get_thread_binding()
+        lane, warp = tid % 32, tid // 32
+        lo = T.alloc_local((tile_rows,), T.int32)
+        hi = T.alloc_local((tile_rows,), T.int32)
+        v = T.alloc_local((4,), T.uint32)
+        a = T.alloc_local((tile_rows // 2,), T.uint32)
+        for i in T.unroll(tile_rows):
+            lo[i] = 0
+            hi[i] = 0
+        T.sync_threads()
+        for initial in T.unroll(min(3, K // BK)):
+            T.ptx_cp_async(
+                T.access_ptr(packed[initial, tid, 0], "w", 8),
+                T.access_ptr(P[expert, initial, T.min(bx * BN + tid, N - 1), 0], "r", 8),
+                8,
+                predicate=bx * BN + tid < N,
+            )
+            load_inputs(Low, High, inputs, initial, initial, offset, stripes, tid)
+            T.ptx_commit_group()
+        for step in T.serial(K // BK):
+            slot = step % 4
+            if step + 2 < K // BK:
+                T.ptx_wait_group(2)
+            elif step + 1 < K // BK:
+                T.ptx_wait_group(1)
+            else:
+                T.ptx_wait_group(0)
+            T.sync_threads()
+            if step + 3 < K // BK:
+                nxt = (step + 3) % 4
+                T.ptx_cp_async(
+                    T.access_ptr(packed[nxt, tid, 0], "w", 8),
+                    T.access_ptr(P[expert, step + 3, T.min(bx * BN + tid, N - 1), 0], "r", 8),
+                    8,
+                    predicate=bx * BN + tid < N,
+                )
+                load_inputs(Low, High, inputs, nxt, step + 3, offset, stripes, tid)
+                T.ptx_commit_group()
+            for stripe in T.unroll(stripes):
+                r_index = lane % 8 + stripe * 8
+                col = (lane // 8 % 2) * 16
+                address = col ^ (((r_index // 4) % 2) * input_mask)
+                planes = T.alloc_local((4,), T.uint32)
+                T.evaluate(
+                    T.call_extern(
+                        "void",
+                        "nib_ldm4",
+                        T.access_ptr(inputs[slot, lane // 16, r_index, address], "r", 16),
+                        T.access_ptr(planes[0], "w", 4),
+                    )
+                )
+                for word in T.unroll(2):
+                    a[stripe * 2 + word] = planes[word]
+                    a[tile_rows // 4 + stripe * 2 + word] = planes[word + 2]
+            for nt in T.unroll(2):
+                for rr in T.unroll(4):
+                    n = warp * 32 + nt * 16 + lane // 4 + (rr % 2) * 8
+                    col = lane % 4 + (rr // 2) * 4
+                    code = T.cast(packed[slot, n, col], T.uint32)
+                    v[rr] = T.call_pure_extern("uint32", "nib_prefill", code, book[code >> 8])
+                for stripe in T.unroll(stripes):
+                    if tile_rows == 8:
+                        mul_8(lo, hi, v, a, nt, stripe)
+                    else:
+                        mul_32(lo, hi, v, a, nt, stripe)
+        if tile_rows == 8:
+            st_8(lo, hi, Sum, WS, AS, Out, bx, warp, lane, count, expert, offset, offset)
+        else:
+            st_32(lo, hi, Sum, WS, AS, Out, bx, warp, lane, count, expert, offset, offset)
+
+    @T.macro
+    def project_folded64(
+        Low, High, Sum, P, WS, AS, Out, packed, inputs, book, bx, expert, offset, count
+    ):
+        tid = T.get_thread_binding()
+        lane, warp = tid % 32, tid // 32
+        acc = T.alloc_local((64,), T.int32)
+        v = T.alloc_local((4,), T.uint32)
+        a = T.alloc_local((32,), T.uint32)
+        for i in T.unroll(64):
+            acc[i] = 0
+        T.sync_threads()
+        for initial in T.unroll(min(3, K // BK)):
+            T.ptx_cp_async(
+                T.access_ptr(packed[initial, tid, 0], "w", 8),
+                T.access_ptr(P[expert, initial, T.min(bx * BN + tid, N - 1), 0], "r", 8),
+                8,
+                predicate=bx * BN + tid < N,
+            )
+            load_inputs(Low, High, inputs, initial, initial, offset, 8, tid)
+            T.ptx_commit_group()
+        for step in T.serial(K // BK):
+            slot = step % 4
+            if step + 2 < K // BK:
+                T.ptx_wait_group(2)
+            elif step + 1 < K // BK:
+                T.ptx_wait_group(1)
+            else:
+                T.ptx_wait_group(0)
+            T.sync_threads()
+            if step + 3 < K // BK:
+                nxt = (step + 3) % 4
+                T.ptx_cp_async(
+                    T.access_ptr(packed[nxt, tid, 0], "w", 8),
+                    T.access_ptr(P[expert, step + 3, T.min(bx * BN + tid, N - 1), 0], "r", 8),
+                    8,
+                    predicate=bx * BN + tid < N,
+                )
+                load_inputs(Low, High, inputs, nxt, step + 3, offset, 8, tid)
+                T.ptx_commit_group()
+            for stripe in T.unroll(8):
+                r_index = lane % 8 + stripe * 8
+                col = (lane // 8 % 2) * 16
+                address = col ^ (((r_index // 4) % 2) * input_mask)
+                planes = T.alloc_local((4,), T.uint32)
+                T.evaluate(
+                    T.call_extern(
+                        "void",
+                        "nib_ldm4",
+                        T.access_ptr(inputs[slot, lane // 16, r_index, address], "r", 16),
+                        T.access_ptr(planes[0], "w", 4),
+                    )
+                )
+                for word in T.unroll(2):
+                    a[stripe * 2 + word] = planes[word]
+                    a[16 + stripe * 2 + word] = planes[word + 2]
+            for nt in T.unroll(2):
+                for rr in T.unroll(4):
+                    n = warp * 32 + nt * 16 + lane // 4 + (rr % 2) * 8
+                    col = lane % 4 + (rr // 2) * 4
+                    code = T.cast(packed[slot, n, col], T.uint32)
+                    v[rr] = T.call_pure_extern("uint32", "nib_prefill", code, book[code >> 8])
+                for stripe in T.unroll(8):
+                    mul_64(acc, v, a, nt, stripe)
+        st_64(acc, Sum, WS, AS, Out, bx, warp, lane, count, expert, offset)
+
+    @T.prim_func
+    def exact_e8p_int4(
+        Low: T.Tensor((rows * K // 2,), T.int8),
+        High: T.Tensor((rows * K // 2,), T.int8),
+        Sum: T.Tensor((rows,), T.int32),
+        P: T.Tensor((E, K // 64, N, 8), T.uint16),
+        Book: T.Tensor((1, 256, 1), T.uint32),
+        WS: T.Tensor((E, N), T.float16),
+        AS: T.Tensor((rows,), T.float16),
+        Counts: T.Tensor((E,), T.int32),
+        Offsets: T.Tensor((E,), T.int32),
+        TE: T.Tensor((tiles,), T.int32),
+        TR: T.Tensor((tiles,), T.int32),
+        TC: T.Tensor((1,), T.int32),
+        Out: T.Tensor((rows, N), T.float16),
+    ):
+        with T.Kernel(T.ceildiv(N, BN), launch_tiles, threads=BN) as (bx, tile):
+            T.import_source(SOURCE)
+            T.annotate_min_blocks_per_sm(minimum_blocks)
+            tid = T.get_thread_binding()
+            packed = T.alloc_shared((4, BN, 8), T.uint16)
+            inputs = T.alloc_shared((4, 2, BM, input_stride), T.int8)
+            book = T.alloc_shared((256,), T.uint32)
+            if tile < TC[0] and (not merge_routed_tiles or TR[tile] % BM == 0):
+                expert, first = TE[tile], TR[tile]
+                offset = Offsets[expert] + first
+                count = T.min(BM, Counts[expert] - first)
+                for i in T.unroll(256 // BN):
+                    book[tid + i * BN] = Book[0, tid + i * BN, 0]
+                if count <= 8:
+                    project_unfolded(
+                        Low,
+                        High,
+                        Sum,
+                        P,
+                        WS,
+                        AS,
+                        Out,
+                        packed,
+                        inputs,
+                        book,
+                        bx,
+                        expert,
+                        offset,
+                        count,
+                        8,
+                        1,
+                    )
+                elif count <= 16:
+                    project_unfolded(
+                        Low,
+                        High,
+                        Sum,
+                        P,
+                        WS,
+                        AS,
+                        Out,
+                        packed,
+                        inputs,
+                        book,
+                        bx,
+                        expert,
+                        offset,
+                        count,
+                        32,
+                        2,
+                    )
+                elif count <= 32:
+                    project_unfolded(
+                        Low,
+                        High,
+                        Sum,
+                        P,
+                        WS,
+                        AS,
+                        Out,
+                        packed,
+                        inputs,
+                        book,
+                        bx,
+                        expert,
+                        offset,
+                        count,
+                        32,
+                        4,
+                    )
+                else:
+                    project_folded64(
+                        Low,
+                        High,
+                        Sum,
+                        P,
+                        WS,
+                        AS,
+                        Out,
+                        packed,
+                        inputs,
+                        book,
+                        bx,
+                        expert,
+                        offset,
+                        count,
+                    )
+
+    return exact_e8p_int4
+
+
 @orin_jit
 def dispatch_prefill_a8(M, K=2560, E=512, top_k=10, dynamic_rows=False):
     if any(type(x) is not int or x <= 0 for x in (M, K, E, top_k)) or K % 128 or top_k > E:
@@ -686,3 +1134,274 @@ def expand_expert_slots(M, K, top_k):
                         DS[slot, 0] = Scale[token, 0]
 
     return expand_slots
+
+
+@orin_jit(
+    pass_configs={
+        "tl.disable_thread_storage_sync": True,
+        "tl.disable_shared_memory_reuse": True,
+        "tl.if_stmt_binding_inline_replayable_binds": False,
+    }
+)
+def e8p_down_kcached(
+    rows,
+    E,
+    tiles,
+    N=2560,
+    K=640,
+    *,
+    n_mult=5,
+    minimum_blocks=2,
+    dynamic_rows=True,
+    row_major=False,
+    merge_routed_tiles=False,
+):
+    """Exact grouped E8P Q2 down projection caching all K64 activation planes in SMEM.
+
+    Loads all K//64 input planes once into 20 KB SMEM and sweeps `n_mult` contiguous
+    BN=128 output tiles in a single pipelined weight loop (reducing input traffic and
+    CTA count by `n_mult`x while remaining bit-exact with `e8p_prefill_grouped`).
+    """
+    if (
+        any(type(x) is not int or x <= 0 for x in (rows, E, tiles, N, K, n_mult))
+        or K != 640
+        or N % (128 * n_mult)
+        or type(row_major) is not bool
+        or type(merge_routed_tiles) is not bool
+        or not 1 <= minimum_blocks <= 16
+    ):
+        raise ValueError("Invalid K-cached E8P down geometry")
+    BM, BN, BK = 32, 128, 64
+    k_steps = K // BK
+    input_stride, input_mask = 32, 16
+    rows_sym = row_count(rows, dynamic_rows)
+    group_stride, row_stride = (32, K // 2) if row_major else (rows_sym * 32, 32)
+    routing_rows = BM // 2 if merge_routed_tiles else BM
+    launch_tiles = (
+        T.min(tiles, T.ceildiv(rows_sym, routing_rows) + T.min(E, rows_sym))
+        if dynamic_rows
+        else tiles
+    )
+    multiply = mma_pair(BM)
+    store = store_rows(BM, BN, N)
+    multiply_short = mma_pair(8)
+    store_short = store_rows(8, BN, N)
+
+    @T.macro
+    def run_kcached(
+        Low,
+        High,
+        Sum,
+        P,
+        WS,
+        AS,
+        Out,
+        packed,
+        inputs,
+        book,
+        bx_group,
+        expert,
+        offset,
+        count,
+        tile_rows,
+        stripes,
+    ):
+        tid = T.get_thread_binding()
+        lane, warp = tid % 32, tid // 32
+        lo = T.alloc_local((tile_rows,), T.int32)
+        hi = T.alloc_local((tile_rows,), T.int32)
+        v = T.alloc_local((4,), T.uint32)
+        a = T.alloc_local((tile_rows // 2,), T.uint32)
+
+        T.sync_threads()
+        if tid < stripes * 16:
+            r = tid // 2
+            c = (tid % 2) * 16
+            c_swiz = c ^ (((tid // 8) % 2) * input_mask)
+            for ks in T.unroll(k_steps):
+                T.ptx_cp_async(
+                    T.access_ptr(inputs[ks, 0, r, c_swiz], "w", 16),
+                    T.access_ptr(
+                        Low[ks * group_stride + T.min(offset + r, rows_sym - 1) * row_stride + c],
+                        "r",
+                        16,
+                    ),
+                    16,
+                    predicate=offset + r < rows_sym,
+                )
+                T.ptx_cp_async(
+                    T.access_ptr(inputs[ks, 1, r, c_swiz], "w", 16),
+                    T.access_ptr(
+                        High[ks * group_stride + T.min(offset + r, rows_sym - 1) * row_stride + c],
+                        "r",
+                        16,
+                    ),
+                    16,
+                    predicate=offset + r < rows_sym,
+                )
+        T.ptx_commit_group()
+        bx0 = bx_group * n_mult
+        for initial in T.unroll(3):
+            T.ptx_cp_async(
+                T.access_ptr(packed[initial, tid, 0], "w", 8),
+                T.access_ptr(P[expert, initial, T.min(bx0 * BN + tid, N - 1), 0], "r", 8),
+                8,
+                predicate=bx0 * BN + tid < N,
+            )
+            T.ptx_commit_group()
+
+        total_steps = n_mult * k_steps
+        for gstep in T.serial(total_steps):
+            nt_sub = gstep // k_steps
+            ks = gstep % k_steps
+            bx = bx_group * n_mult + nt_sub
+            slot = gstep % 4
+            if ks == 0:
+                for i in T.unroll(tile_rows):
+                    lo[i] = 0
+                    hi[i] = 0
+            if gstep + 2 < total_steps:
+                T.ptx_wait_group(2)
+            elif gstep + 1 < total_steps:
+                T.ptx_wait_group(1)
+            else:
+                T.ptx_wait_group(0)
+            T.sync_threads()
+            if gstep + 3 < total_steps:
+                nxt_g = gstep + 3
+                nxt_bx = bx_group * n_mult + (nxt_g // k_steps)
+                nxt_ks = nxt_g % k_steps
+                nxt_slot = nxt_g % 4
+                T.ptx_cp_async(
+                    T.access_ptr(packed[nxt_slot, tid, 0], "w", 8),
+                    T.access_ptr(P[expert, nxt_ks, T.min(nxt_bx * BN + tid, N - 1), 0], "r", 8),
+                    8,
+                    predicate=nxt_bx * BN + tid < N,
+                )
+                T.ptx_commit_group()
+
+            for stripe in T.unroll(stripes):
+                r_index = lane % 8 + stripe * 8
+                col = (lane // 8 % 2) * 16
+                address = col ^ (((r_index // 4) % 2) * input_mask)
+                planes = T.alloc_local((4,), T.uint32)
+                T.evaluate(
+                    T.call_extern(
+                        "void",
+                        "nib_ldm4",
+                        T.access_ptr(inputs[ks, lane // 16, r_index, address], "r", 16),
+                        T.access_ptr(planes[0], "w", 4),
+                    )
+                )
+                for word in T.unroll(2):
+                    a[stripe * 2 + word] = planes[word]
+                    a[tile_rows // 4 + stripe * 2 + word] = planes[word + 2]
+
+            for nt in T.unroll(2):
+                for rr in T.unroll(4):
+                    n = warp * 32 + nt * 16 + lane // 4 + (rr % 2) * 8
+                    col = lane % 4 + (rr // 2) * 4
+                    code = T.cast(packed[slot, n, col], T.uint32)
+                    v[rr] = T.call_pure_extern("uint32", "nib_prefill", code, book[code >> 8])
+                for stripe in T.unroll(stripes):
+                    if tile_rows == 8:
+                        multiply_short(lo, hi, v, a, nt, stripe)
+                    else:
+                        multiply(lo, hi, v, a, nt, stripe)
+
+            if ks == k_steps - 1:
+                if tile_rows == 8:
+                    store_short(
+                        lo, hi, Sum, WS, AS, Out, bx, warp, lane, count, expert, offset, offset
+                    )
+                else:
+                    store(lo, hi, Sum, WS, AS, Out, bx, warp, lane, count, expert, offset, offset)
+
+    @T.prim_func
+    def exact_e8p_down_kcached(
+        Low: T.Tensor((rows_sym * K // 2,), T.int8),
+        High: T.Tensor((rows_sym * K // 2,), T.int8),
+        Sum: T.Tensor((rows_sym,), T.int32),
+        P: T.Tensor((E, K // 64, N, 8), T.uint16),
+        Book: T.Tensor((1, 256, 1), T.uint32),
+        WS: T.Tensor((E, N), T.float16),
+        AS: T.Tensor((rows_sym,), T.float16),
+        Counts: T.Tensor((E,), T.int32),
+        Offsets: T.Tensor((E,), T.int32),
+        TE: T.Tensor((tiles,), T.int32),
+        TR: T.Tensor((tiles,), T.int32),
+        TC: T.Tensor((1,), T.int32),
+        Out: T.Tensor((rows_sym, N), T.float16),
+    ):
+        with T.Kernel(N // (BN * n_mult), launch_tiles, threads=BN) as (bx_group, tile):
+            T.import_source(SOURCE)
+            T.annotate_min_blocks_per_sm(minimum_blocks)
+            tid = T.get_thread_binding()
+            packed = T.alloc_shared((4, BN, 8), T.uint16)
+            inputs = T.alloc_shared((k_steps, 2, BM, input_stride), T.int8)
+            book = T.alloc_shared((256,), T.uint32)
+            if tile < TC[0] and (not merge_routed_tiles or TR[tile] % BM == 0):
+                expert, first = TE[tile], TR[tile]
+                offset = Offsets[expert] + first
+                count = T.min(BM, Counts[expert] - first)
+                for i in T.unroll(256 // BN):
+                    book[tid + i * BN] = Book[0, tid + i * BN, 0]
+                if count <= 8:
+                    run_kcached(
+                        Low,
+                        High,
+                        Sum,
+                        P,
+                        WS,
+                        AS,
+                        Out,
+                        packed,
+                        inputs,
+                        book,
+                        bx_group,
+                        expert,
+                        offset,
+                        count,
+                        8,
+                        1,
+                    )
+                elif count <= 16:
+                    run_kcached(
+                        Low,
+                        High,
+                        Sum,
+                        P,
+                        WS,
+                        AS,
+                        Out,
+                        packed,
+                        inputs,
+                        book,
+                        bx_group,
+                        expert,
+                        offset,
+                        count,
+                        BM,
+                        2,
+                    )
+                else:
+                    run_kcached(
+                        Low,
+                        High,
+                        Sum,
+                        P,
+                        WS,
+                        AS,
+                        Out,
+                        packed,
+                        inputs,
+                        book,
+                        bx_group,
+                        expert,
+                        offset,
+                        count,
+                        BM,
+                        4,
+                    )
+
+    return exact_e8p_down_kcached

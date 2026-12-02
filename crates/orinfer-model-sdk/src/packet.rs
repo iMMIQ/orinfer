@@ -21,6 +21,7 @@ pub enum BatchOperation {
     Commit,
     Warm,
     DraftHead,
+    WarmHead,
     MixedVerification,
     /// Prefill segments precede verification segments; lengths do not encode roles.
     MixedRows {

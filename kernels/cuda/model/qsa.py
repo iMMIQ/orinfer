@@ -655,6 +655,7 @@ def sparse_merge(
     dynamic_rows: bool = False,
     split_size: int | None = None,
     dense_limit: int = 0,
+    skip_below_limit: int = 0,
 ):
 
     m = count = row_count(m, dynamic_rows)
@@ -673,42 +674,45 @@ def sparse_merge(
         Output: T.Tensor((m, 24, 256), T.float16),
     ):
         with T.Kernel(m, 24, threads=128) as (row, head):
-            if row < count:
-                active = (
-                    T.if_then_else(
-                        position[0] + row < dense_limit,
-                        1,
-                        T.min(splits, T.ceildiv(T.min(position[0] + row + 1, 2051), split_size)),
+            if skip_below_limit == 0 or position[0] + count > skip_below_limit:
+                if row < count:
+                    active = (
+                        T.if_then_else(
+                            position[0] + row < dense_limit,
+                            1,
+                            T.min(
+                                splits, T.ceildiv(T.min(position[0] + row + 1, 2051), split_size)
+                            ),
+                        )
+                        if split_size is not None and dense_limit > 0
+                        else (
+                            T.min(splits, T.ceildiv(T.min(position[0] + row + 1, 2051), split_size))
+                            if split_size is not None
+                            else splits
+                        )
                     )
-                    if split_size is not None and dense_limit > 0
-                    else (
-                        T.min(splits, T.ceildiv(T.min(position[0] + row + 1, 2051), split_size))
-                        if split_size is not None
-                        else splits
-                    )
-                )
-                maximum = T.alloc_local((1,), T.float32)
-                den = T.alloc_local((1,), T.float32)
-                acc = T.alloc_fragment((256,), T.float32)
-                maximum[0] = -3.402823466e38
-                den[0] = 0
-                T.clear(acc)
-                for s in T.serial(active):
-                    maximum[0] = T.max(maximum[0], Max[row, head, s])
-                for s in T.serial(active):
-                    scale = T.exp(Max[row, head, s] - maximum[0])
-                    den[0] += Den[row, head, s] * scale
+                    maximum = T.alloc_local((1,), T.float32)
+                    den = T.alloc_local((1,), T.float32)
+                    acc = T.alloc_fragment((256,), T.float32)
+                    maximum[0] = -3.402823466e38
+                    den[0] = 0
+                    T.clear(acc)
+                    for s in T.serial(active):
+                        maximum[0] = T.max(maximum[0], Max[row, head, s])
+                    for s in T.serial(active):
+                        scale = T.exp(Max[row, head, s] - maximum[0])
+                        den[0] += Den[row, head, s] * scale
+                        for d in T.Parallel(256):
+                            acc[d] += Out[row, head, s, d] * scale
                     for d in T.Parallel(256):
-                        acc[d] += Out[row, head, s, d] * scale
-                for d in T.Parallel(256):
-                    Output[row, head, d] = (
-                        acc[d]
-                        / T.max(den[0], 1e-30)
-                        / (1 + T.exp(-T.cast(Gate[row, head, d], T.float32)))
-                    )
-            else:
-                for d in T.Parallel(256):
-                    Output[row, head, d] = 0
+                        Output[row, head, d] = (
+                            acc[d]
+                            / T.max(den[0], 1e-30)
+                            / (1 + T.exp(-T.cast(Gate[row, head, d], T.float32)))
+                        )
+                else:
+                    for d in T.Parallel(256):
+                        Output[row, head, d] = 0
 
     if split_size is not None:
         parameter = tir.Var("Position_handle", "handle")
@@ -779,3 +783,146 @@ def kv_store(m: int, capacity: int, dynamic_rows: bool = False):
                     )
 
     return main
+
+
+_ATTN_QK_INV_FREQS = ", ".join(f"{1e7 ** (-2.0 * p / 64.0):.9e}f" for p in range(32))
+_ATTN_QK_WARP_SOURCE = (
+    r"""
+#include <cuda_fp16.h>
+__device__ __forceinline__ void orinfer_attn_qk_norm_warp(
+    const int* __restrict__ Coords,
+    void* __restrict__ Gate_v,
+    void* __restrict__ KCache_v,
+    const float* __restrict__ KWeight,
+    const void* __restrict__ Key_v,
+    const int* __restrict__ Position,
+    const void* __restrict__ QGate_v,
+    const float* __restrict__ QWeight,
+    void* __restrict__ Query_v,
+    void* __restrict__ VCache_v,
+    const void* __restrict__ Value_v,
+    int row, int head_pair, int capacity
+) {
+    static constexpr float kInvFreq[32] = { """
+    + _ATTN_QK_INV_FREQS
+    + r""" };
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int head = head_pair * 2 + warp;
+    const int d0 = lane * 8;
+    const int pos0 = Position[0];
+    const int pos = pos0 + row;
+
+    uint4 xv;
+    const float* wp;
+    if (head < 24) {
+        const __half* qgp = static_cast<const __half*>(QGate_v) + static_cast<size_t>(row) * 12288 + head * 512;
+        xv = *reinterpret_cast<const uint4*>(qgp + d0);
+        uint4 gv = *reinterpret_cast<const uint4*>(qgp + 256 + d0);
+        *reinterpret_cast<uint4*>(static_cast<__half*>(Gate_v) + static_cast<size_t>(row) * 6144 + head * 256 + d0) = gv;
+        wp = QWeight + d0;
+    } else {
+        const int kh = head - 24;
+        xv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(Key_v) + static_cast<size_t>(row) * 512 + kh * 256 + d0);
+        if (pos0 >= 0 && pos < capacity) {
+            uint4 vv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(Value_v) + static_cast<size_t>(row) * 512 + kh * 256 + d0);
+            *reinterpret_cast<uint4*>(static_cast<__half*>(VCache_v) + static_cast<size_t>(row) * 512 + kh * 256 + d0) = vv;
+        }
+        wp = KWeight + d0;
+    }
+
+    const __half* xh = reinterpret_cast<const __half*>(&xv);
+    float x[8];
+    float sq = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        x[i] = __half2float(xh[i]);
+        sq = fmaf(x[i], x[i], sq);
+    }
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, mask);
+    float inv = rsqrtf(sq * (1.0f / 256.0f) + 1e-6f);
+
+    float4 w0 = *reinterpret_cast<const float4*>(wp);
+    float4 w1 = *reinterpret_cast<const float4*>(wp + 4);
+    float n[8] = {
+        x[0] * inv * w0.x, x[1] * inv * w0.y, x[2] * inv * w0.z, x[3] * inv * w0.w,
+        x[4] * inv * w1.x, x[5] * inv * w1.y, x[6] * inv * w1.z, x[7] * inv * w1.w
+    };
+
+    if (lane < 8) {
+        bool in_bounds = (pos >= 0 && pos < capacity);
+        int c0 = in_bounds ? Coords[static_cast<size_t>(pos) * 3 + 0] : 0;
+        int c1 = in_bounds ? Coords[static_cast<size_t>(pos) * 3 + 1] : 0;
+        int c2 = in_bounds ? Coords[static_cast<size_t>(pos) * 3 + 2] : 0;
+        const int base_pair = (lane & 3) * 8;
+        const bool hi_half = (lane >= 4);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float partner = __shfl_xor_sync(0xffu, n[i], 4);
+            int p = base_pair + i;
+            int coord = ((p % 3) == 1 && p < 33) ? c1 : (((p % 3) == 2 && p < 30) ? c2 : c0);
+            float s, c;
+            sincosf(static_cast<float>(coord) * kInvFreq[p], &s, &c);
+            n[i] = hi_half ? (partner * s + n[i] * c) : (n[i] * c - partner * s);
+        }
+    }
+
+    uint4 ov;
+    __half* oh = reinterpret_cast<__half*>(&ov);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) oh[i] = __float2half_rn(n[i]);
+
+    if (head < 24) {
+        *reinterpret_cast<uint4*>(static_cast<__half*>(Query_v) + static_cast<size_t>(row) * 6144 + head * 256 + d0) = ov;
+    } else if (pos0 >= 0 && pos < capacity) {
+        *reinterpret_cast<uint4*>(static_cast<__half*>(KCache_v) + static_cast<size_t>(row) * 512 + (head - 24) * 256 + d0) = ov;
+    }
+}
+"""
+)
+
+
+@orin_jit(pass_configs={"tl.disable_thread_storage_sync": True})
+def attn_qk_norm_warp_fast(M: int, capacity: int = 262144, dynamic_rows: bool = True):
+    """1-warp/head uint4 warp-shuffle QK RMSNorm + MRoPE + Gate/Value copy (zero SMEM/sync)."""
+    if type(M) is not int or M <= 0 or type(capacity) is not int or capacity <= 0:
+        raise ValueError("Invalid QK norm warp geometry")
+    m = row_count(M, dynamic_rows)
+
+    @T.prim_func
+    def attn_qk_norm_warp(
+        Coordinates: T.Tensor((capacity, 3), T.int32),
+        Gate: T.Tensor((m, 6144), T.float16),
+        KCache: T.Tensor((m, 512), T.float16),
+        KWeight: T.Tensor((256,), T.float32),
+        Key: T.Tensor((m, 512), T.float16),
+        Position: T.Tensor((1,), T.int32),
+        QGate: T.Tensor((m, 12288), T.float16),
+        QWeight: T.Tensor((256,), T.float32),
+        Query: T.Tensor((m, 6144), T.float16),
+        VCache: T.Tensor((m, 512), T.float16),
+        Value: T.Tensor((m, 512), T.float16),
+    ):
+        with T.Kernel(m, 13, threads=64) as (row, hp):
+            T.import_source(_ATTN_QK_WARP_SOURCE)
+            T.call_extern(
+                "void",
+                "orinfer_attn_qk_norm_warp",
+                T.access_ptr(Coordinates[0, 0], "r", capacity * 3),
+                T.access_ptr(Gate[0, 0], "w", m * 6144),
+                T.access_ptr(KCache[0, 0], "w", m * 512),
+                T.access_ptr(KWeight[0], "r", 256),
+                T.access_ptr(Key[0, 0], "r", m * 512),
+                T.access_ptr(Position[0], "r", 1),
+                T.access_ptr(QGate[0, 0], "r", m * 12288),
+                T.access_ptr(QWeight[0], "r", 256),
+                T.access_ptr(Query[0, 0], "w", m * 6144),
+                T.access_ptr(VCache[0, 0], "w", m * 512),
+                T.access_ptr(Value[0, 0], "r", m * 512),
+                row,
+                hp,
+                capacity,
+            )
+
+    return attn_qk_norm_warp

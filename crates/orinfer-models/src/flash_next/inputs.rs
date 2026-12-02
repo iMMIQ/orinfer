@@ -8,7 +8,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     fs::File,
     io::Read,
     os::unix::fs::FileExt,
@@ -94,21 +94,64 @@ struct Source {
     width: usize,
 }
 type Row = Arc<Vec<u16>>;
-#[derive(Default)]
+const NONE_IDX: usize = usize::MAX;
+struct CacheNode {
+    key: (usize, usize),
+    value: Option<Row>,
+    size: usize,
+    prev: usize,
+    next: usize,
+}
 struct Cache {
-    clock: u64,
     bytes: usize,
-    values: HashMap<(usize, usize), (u64, Row)>,
-    order: BTreeMap<u64, (usize, usize)>,
+    values: HashMap<(usize, usize), usize>,
+    nodes: Vec<CacheNode>,
+    free: Vec<usize>,
+    head: usize, // least recently used
+    tail: usize, // most recently used
+}
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            bytes: 0,
+            values: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: NONE_IDX,
+            tail: NONE_IDX,
+        }
+    }
 }
 impl Cache {
+    #[inline]
+    fn move_to_tail(&mut self, idx: usize) {
+        if self.tail == idx {
+            return;
+        }
+        let prev = self.nodes[idx].prev;
+        let next = self.nodes[idx].next;
+        if prev != NONE_IDX {
+            self.nodes[prev].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != NONE_IDX {
+            self.nodes[next].prev = prev;
+        }
+        self.nodes[idx].prev = self.tail;
+        self.nodes[idx].next = NONE_IDX;
+        if self.tail != NONE_IDX {
+            self.nodes[self.tail].next = idx;
+        } else {
+            self.head = idx;
+        }
+        self.tail = idx;
+    }
+    #[inline]
     fn get(&mut self, key: (usize, usize)) -> Option<Row> {
-        let (stamp, value) = self.values.get_mut(&key)?;
-        self.order.remove(stamp);
-        self.clock += 1;
-        *stamp = self.clock;
-        self.order.insert(*stamp, key);
-        Some(Arc::clone(value))
+        let &idx = self.values.get(&key)?;
+        self.move_to_tail(idx);
+        self.nodes[idx].value.as_ref().map(Arc::clone)
     }
     fn put(&mut self, key: (usize, usize), value: Row, budget: usize) {
         let size = value.len() * 2 + 512;
@@ -116,22 +159,58 @@ impl Cache {
             return;
         }
         while self.bytes + size > budget {
-            let (_, key) = self.order.pop_first().expect("nonempty bounded row cache");
-            let (_, old) = self.values.remove(&key).expect("paired cache entry");
-            self.bytes -= old.len() * 2 + 512;
+            let victim = self.head;
+            debug_assert!(victim != NONE_IDX, "nonempty bounded row cache");
+            let next = self.nodes[victim].next;
+            self.head = next;
+            if next != NONE_IDX {
+                self.nodes[next].prev = NONE_IDX;
+            } else {
+                self.tail = NONE_IDX;
+            }
+            let old_key = self.nodes[victim].key;
+            self.bytes -= self.nodes[victim].size;
+            self.nodes[victim].value = None;
+            self.nodes[victim].prev = NONE_IDX;
+            self.nodes[victim].next = NONE_IDX;
+            self.values.remove(&old_key);
+            self.free.push(victim);
         }
-        self.clock += 1;
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = CacheNode {
+                key,
+                value: Some(value),
+                size,
+                prev: self.tail,
+                next: NONE_IDX,
+            };
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(CacheNode {
+                key,
+                value: Some(value),
+                size,
+                prev: self.tail,
+                next: NONE_IDX,
+            });
+            slot
+        };
+        if self.tail != NONE_IDX {
+            self.nodes[self.tail].next = idx;
+        } else {
+            self.head = idx;
+        }
+        self.tail = idx;
         self.bytes += size;
-        self.values.insert(key, (self.clock, value));
-        self.order.insert(self.clock, key);
+        self.values.insert(key, idx);
     }
 }
 type Uploads = Vec<(String, Vec<u8>)>;
 type DecodeTask = (bool, usize, usize);
 
-/// Dispatch across the persistent worker pool whenever at least two cold rows
-/// need reading so concurrent pread calls overlap SSD latency without spawning
-/// fresh OS threads.
+/// Dispatch across the persistent worker pool when enough cold rows need
+/// decoding to amortize waking the worker threads over sequential NEON decode.
 const PARALLEL_DECODE_THRESHOLD: usize = 2;
 
 struct LookupData {
@@ -467,6 +546,12 @@ impl Inputs {
             }
         }
         self.lookup.prepare_for(program, tokens, history, capacity)
+    }
+    pub(super) fn prepare_batch_target(
+        &self,
+        items: &[(&[u32], &[u32], usize)],
+    ) -> Result<Vec<Uploads>> {
+        self.lookup.prepare_batch_target(items)
     }
     #[cfg(test)]
     pub(super) fn prepare(
@@ -886,6 +971,81 @@ impl Lookup {
             (format!("M{}_Ple", super::plan::arena_width(capacity)), ple),
         ])
     }
+    pub(super) fn prepare_batch_target(
+        &self,
+        items: &[(&[u32], &[u32], usize)],
+    ) -> Result<Vec<Uploads>> {
+        let assets = &self.data.assets;
+        let total_tokens: usize = items.iter().map(|(t, _, _)| t.len()).sum();
+        let mut embedding_rows: Vec<usize> = Vec::with_capacity(total_tokens);
+        let mut ple_rows: Vec<usize> = Vec::with_capacity(total_tokens * 16);
+        for &(tokens, history, capacity) in items {
+            if tokens.is_empty()
+                || tokens.len() > capacity
+                || !(1..=4096).contains(&capacity)
+                || tokens
+                    .iter()
+                    .chain(history)
+                    .any(|&t| t as usize >= assets.vocab)
+            {
+                return Err("Unsupported Flash input shape/token".into());
+            }
+            let mut previous: Vec<u32> = history
+                .iter()
+                .rev()
+                .take_while(|&&t| t != assets.eos)
+                .take(2)
+                .copied()
+                .collect();
+            previous.reverse();
+            for &token in tokens {
+                embedding_rows.push(token as usize);
+                let mut mixed = token as u64 * assets.multipliers[0];
+                for shift in 1..=2 {
+                    let prior = previous
+                        .len()
+                        .checked_sub(shift)
+                        .map(|i| previous[i])
+                        .unwrap_or(assets.eos);
+                    mixed ^= prior as u64 * assets.multipliers[shift];
+                    for head in (shift - 1) * 8..shift * 8 {
+                        ple_rows.push((mixed % assets.sizes[head] + assets.offsets[head]) as usize);
+                    }
+                }
+                if token == assets.eos {
+                    previous.clear();
+                } else {
+                    previous.push(token);
+                    if previous.len() > 2 {
+                        previous.remove(0);
+                    }
+                }
+            }
+        }
+        let (emb_values, ple_values) = self.fetch_rows(&embedding_rows, &ple_rows)?;
+        let mut out = Vec::with_capacity(items.len());
+        let mut emb_cursor = 0usize;
+        let mut ple_cursor = 0usize;
+        for &(tokens, _, capacity) in items {
+            let n = tokens.len();
+            let mut embedding = Vec::with_capacity(n * 5120);
+            for row in &emb_values[emb_cursor..emb_cursor + n] {
+                extend_u16_le(&mut embedding, row);
+            }
+            let mut ple = Vec::with_capacity(n * 5120);
+            for row in &ple_values[ple_cursor..ple_cursor + n * 16] {
+                extend_u16_le(&mut ple, row);
+            }
+            emb_cursor += n;
+            ple_cursor += n * 16;
+            let width = super::plan::arena_width(capacity);
+            out.push(vec![
+                (format!("M{width}_Embedding"), embedding),
+                (format!("M{width}_Ple"), ple),
+            ]);
+        }
+        Ok(out)
+    }
 }
 
 #[inline]
@@ -907,8 +1067,8 @@ fn extend_u16_le(dst: &mut Vec<u8>, src: &[u16]) {
 }
 /// Decoded-row LRU budgets in bytes. Repetitive prompts stay cached across
 /// requests; cold rows are read and decoded in parallel instead.
-const EMBEDDING_CACHE_BUDGET: usize = 64 * 1024 * 1024;
-const PLE_CACHE_BUDGET: usize = 128 * 1024 * 1024;
+const EMBEDDING_CACHE_BUDGET: usize = 128 * 1024 * 1024;
+const PLE_CACHE_BUDGET: usize = 512 * 1024 * 1024;
 
 fn shard_of(sources: &[Source], row: usize) -> Result<(usize, usize)> {
     let shard = sources
@@ -990,11 +1150,73 @@ fn decode_row(
     if !scale.is_finite() || scale <= 0.0 {
         return Err("Invalid INT8 row scale".into());
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        Ok(int8_row_to_f16_neon(packet, scale))
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     Ok(packet
         .iter()
         .map(|&v| f16::from_f32((v as i8) as f32 * scale).to_bits())
         .collect())
 }
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn f32x4_to_f16x4(v: std::arch::aarch64::float32x4_t) -> [u16; 4] {
+    let mut out = [0u16; 4];
+    let bits: u64;
+    // SAFETY: Baseline ARMv8.0-A NEON FCVTN converts four f32 lanes to IEEE-754 RN f16
+    // using only architectural vector/general registers without touching memory or stack.
+    unsafe {
+        std::arch::asm!(
+            "fcvtn {dst:v}.4h, {src:v}.4s",
+            "fmov {bits:x}, {dst:d}",
+            src = in(vreg) v,
+            dst = lateout(vreg) _,
+            bits = out(reg) bits,
+            options(pure, nomem, nostack),
+        );
+    }
+    out[0] = bits as u16;
+    out[1] = (bits >> 16) as u16;
+    out[2] = (bits >> 32) as u16;
+    out[3] = (bits >> 48) as u16;
+    out
+}
+
+#[cfg(target_arch = "aarch64")]
+fn int8_row_to_f16_neon(packet: &[u8], scale: f32) -> Vec<u16> {
+    use std::arch::aarch64::*;
+    let len = packet.len();
+    let mut out = vec![0u16; len];
+    let mut i = 0usize;
+    // SAFETY: Loop guard `i + 16 <= len` ensures 16-byte loads from `packet` are in bounds;
+    // NEON intrinsics are baseline on aarch64.
+    unsafe {
+        let vscale = vdupq_n_f32(scale);
+        while i + 16 <= len {
+            let b = vld1q_s8(packet.as_ptr().add(i) as *const i8);
+            let lo16 = vmovl_s8(vget_low_s8(b));
+            let hi16 = vmovl_s8(vget_high_s8(b));
+            let f0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16))), vscale);
+            let f1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16))), vscale);
+            let f2 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))), vscale);
+            let f3 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16))), vscale);
+            out[i..i + 4].copy_from_slice(&f32x4_to_f16x4(f0));
+            out[i + 4..i + 8].copy_from_slice(&f32x4_to_f16x4(f1));
+            out[i + 8..i + 12].copy_from_slice(&f32x4_to_f16x4(f2));
+            out[i + 12..i + 16].copy_from_slice(&f32x4_to_f16x4(f3));
+            i += 16;
+        }
+    }
+    while i < len {
+        out[i] = f16::from_f32((packet[i] as i8) as f32 * scale).to_bits();
+        i += 1;
+    }
+    out
+}
+
 fn decode(packet: &[u8], table: &Table) -> Result<Vec<u16>> {
     match table.signs.len() {
         160 => decode_fixed::<160, 8>(packet, table),
@@ -1010,46 +1232,201 @@ fn decode_fixed<const WIDTH: usize, const COLS: usize>(
     if !scale.is_finite() || scale <= 0. {
         return Err("Invalid E8P row scale".into());
     }
-    let mut rotated = [0f32; WIDTH];
-    for (i, code) in packet[2..].as_chunks::<2>().0.iter().enumerate() {
-        let values = &table.values[u16::from_le_bytes([code[0], code[1]]) as usize];
-        let base = i * 8;
-        for j in 0..8 {
-            rotated[base + j] = values[j] as f32 * scale;
-        }
-    }
     let paley_norm = (20f32).sqrt().recip();
     let col_norm = (COLS as f32).sqrt().recip();
-    let mut result = vec![0u16; WIDTH];
-    for (i, signs_row) in PALEY_20.iter().enumerate() {
-        let mut acc = [0f32; COLS];
-        for (j, &sign) in signs_row.iter().enumerate() {
-            let coefficient = sign * paley_norm;
-            let src = &rotated[j * COLS..(j + 1) * COLS];
-            for col in 0..COLS {
-                acc[col] += coefficient * src[col];
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let mut scaled = [0f32; WIDTH];
+        // SAFETY: `WIDTH` is 160 (`COLS = 8`) or 2560 (`COLS = 128`), `table.signs.len() == WIDTH`,
+        // `table.values` entries are 8 bytes, and all NEON loads/stores stay within `scaled`, `acc`,
+        // and `table.signs`.
+        unsafe {
+            let vscale = vdupq_n_f32(scale);
+            let vpaley = vdupq_n_f32(paley_norm);
+            for (i, code) in packet[2..].as_chunks::<2>().0.iter().enumerate() {
+                let values = &table.values[u16::from_le_bytes([code[0], code[1]]) as usize];
+                let v8 = vld1_s8(values.as_ptr());
+                let v16 = vmovl_s8(v8);
+                let f0 = vmulq_f32(
+                    vpaley,
+                    vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(v16))), vscale),
+                );
+                let f1 = vmulq_f32(
+                    vpaley,
+                    vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(v16))), vscale),
+                );
+                let base = i * 8;
+                vst1q_f32(scaled.as_mut_ptr().add(base), f0);
+                vst1q_f32(scaled.as_mut_ptr().add(base + 4), f1);
             }
-        }
-        let mut half = 1;
-        while half < COLS {
-            for block in acc.chunks_exact_mut(half * 2) {
-                for j in 0..half {
-                    let a = block[j];
-                    let b = block[j + half];
-                    block[j] = a + b;
-                    block[j + half] = a - b;
+            let mut result = vec![0u16; WIDTH];
+            let vcol_norm = vdupq_n_f32(col_norm);
+            if COLS == 8 {
+                let mut rows_lo = [vdupq_n_f32(0.0); 20];
+                let mut rows_hi = [vdupq_n_f32(0.0); 20];
+                for j in 0..20 {
+                    rows_lo[j] = vld1q_f32(scaled.as_ptr().add(j * 8));
+                    rows_hi[j] = vld1q_f32(scaled.as_ptr().add(j * 8 + 4));
+                }
+                for (i, signs_row) in PALEY_20.iter().enumerate() {
+                    let mut a0 = vaddq_f32(vdupq_n_f32(0.0), rows_lo[0]);
+                    let mut a1 = vaddq_f32(vdupq_n_f32(0.0), rows_hi[0]);
+                    for j in 1..20 {
+                        if signs_row[j] > 0.0 {
+                            a0 = vaddq_f32(a0, rows_lo[j]);
+                            a1 = vaddq_f32(a1, rows_hi[j]);
+                        } else {
+                            a0 = vaddq_f32(a0, vnegq_f32(rows_lo[j]));
+                            a1 = vaddq_f32(a1, vnegq_f32(rows_hi[j]));
+                        }
+                    }
+                    // 8-point WHT (half = 1, 2, 4) in exact IEEE-754 order.
+                    // half = 1: pairs (0,1), (2,3) in a0 and (4,5), (6,7) in a1
+                    let ev0 = vuzp1q_f32(a0, a1); // [0, 2, 4, 6]
+                    let od0 = vuzp2q_f32(a0, a1); // [1, 3, 5, 7]
+                    let s0 = vaddq_f32(ev0, od0); // [0+1, 2+3, 4+5, 6+7]
+                    let d0 = vsubq_f32(ev0, od0); // [0-1, 2-3, 4-5, 6-7]
+                    let b0 = vzip1q_f32(s0, d0); // [0+1, 0-1, 2+3, 2-3]
+                    let b1 = vzip2q_f32(s0, d0); // [4+5, 4-5, 6+7, 6-7]
+                    // half = 2: pairs (0,2),(1,3) in b0 and (4,6),(5,7) in b1
+                    let lo_pair = vcombine_f32(vget_low_f32(b0), vget_low_f32(b1)); // [0,1, 4,5]
+                    let hi_pair = vcombine_f32(vget_high_f32(b0), vget_high_f32(b1)); // [2,3, 6,7]
+                    let s1 = vaddq_f32(lo_pair, hi_pair); // [0+2, 1+3, 4+6, 5+7]
+                    let d1 = vsubq_f32(lo_pair, hi_pair); // [0-2, 1-3, 4-6, 5-7]
+                    let c0 = vcombine_f32(vget_low_f32(s1), vget_low_f32(d1)); // [0..3]
+                    let c1 = vcombine_f32(vget_high_f32(s1), vget_high_f32(d1)); // [4..7]
+                    // half = 4: (c0, c1)
+                    let out0 = vaddq_f32(c0, c1);
+                    let out1 = vsubq_f32(c0, c1);
+
+                    let base = i * 8;
+                    let sg = vld1_s8(table.signs.as_ptr().add(base));
+                    let sg16 = vmovl_s8(sg);
+                    let sg0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(sg16)));
+                    let sg1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(sg16)));
+                    let r0 = vmulq_f32(vmulq_f32(out0, vcol_norm), sg0);
+                    let r1 = vmulq_f32(vmulq_f32(out1, vcol_norm), sg1);
+                    result[base..base + 4].copy_from_slice(&f32x4_to_f16x4(r0));
+                    result[base + 4..base + 8].copy_from_slice(&f32x4_to_f16x4(r1));
+                }
+                return Ok(result);
+            }
+            // COLS == 128 path (embedding rows)
+            for (i, signs_row) in PALEY_20.iter().enumerate() {
+                let mut acc = [0f32; COLS];
+                let mut col = 0usize;
+                while col < COLS {
+                    let mut v = vaddq_f32(vdupq_n_f32(0.0), vld1q_f32(scaled.as_ptr().add(col)));
+                    for (j, &sign) in signs_row.iter().enumerate().skip(1) {
+                        let s = vld1q_f32(scaled.as_ptr().add(j * COLS + col));
+                        if sign > 0.0 {
+                            v = vaddq_f32(v, s);
+                        } else {
+                            v = vaddq_f32(v, vnegq_f32(s));
+                        }
+                    }
+                    vst1q_f32(acc.as_mut_ptr().add(col), v);
+                    col += 4;
+                }
+                // WHT half = 1, 2
+                let mut b = 0usize;
+                while b < COLS {
+                    let v0 = vld1q_f32(acc.as_ptr().add(b));
+                    let v1 = vld1q_f32(acc.as_ptr().add(b + 4));
+                    let ev0 = vuzp1q_f32(v0, v1);
+                    let od0 = vuzp2q_f32(v0, v1);
+                    let s0 = vaddq_f32(ev0, od0);
+                    let d0 = vsubq_f32(ev0, od0);
+                    let b0 = vzip1q_f32(s0, d0);
+                    let b1 = vzip2q_f32(s0, d0);
+                    let lo_pair = vcombine_f32(vget_low_f32(b0), vget_low_f32(b1));
+                    let hi_pair = vcombine_f32(vget_high_f32(b0), vget_high_f32(b1));
+                    let s1 = vaddq_f32(lo_pair, hi_pair);
+                    let d1 = vsubq_f32(lo_pair, hi_pair);
+                    let c0 = vcombine_f32(vget_low_f32(s1), vget_low_f32(d1));
+                    let c1 = vcombine_f32(vget_high_f32(s1), vget_high_f32(d1));
+                    vst1q_f32(acc.as_mut_ptr().add(b), c0);
+                    vst1q_f32(acc.as_mut_ptr().add(b + 4), c1);
+                    b += 8;
+                }
+                let mut half = 4usize;
+                while half < COLS {
+                    let mut start = 0usize;
+                    while start < COLS {
+                        let mut j = 0usize;
+                        while j < half {
+                            let va = vld1q_f32(acc.as_ptr().add(start + j));
+                            let vb = vld1q_f32(acc.as_ptr().add(start + j + half));
+                            vst1q_f32(acc.as_mut_ptr().add(start + j), vaddq_f32(va, vb));
+                            vst1q_f32(acc.as_mut_ptr().add(start + j + half), vsubq_f32(va, vb));
+                            j += 4;
+                        }
+                        start += half * 2;
+                    }
+                    half *= 2;
+                }
+                let base = i * COLS;
+                let mut c = 0usize;
+                while c < COLS {
+                    let sg = vld1_s8(table.signs.as_ptr().add(base + c));
+                    let sg16 = vmovl_s8(sg);
+                    let sg0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(sg16)));
+                    let sg1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(sg16)));
+                    let r0 = vmulq_f32(vmulq_f32(vld1q_f32(acc.as_ptr().add(c)), vcol_norm), sg0);
+                    let r1 = vmulq_f32(
+                        vmulq_f32(vld1q_f32(acc.as_ptr().add(c + 4)), vcol_norm),
+                        sg1,
+                    );
+                    result[base + c..base + c + 4].copy_from_slice(&f32x4_to_f16x4(r0));
+                    result[base + c + 4..base + c + 8].copy_from_slice(&f32x4_to_f16x4(r1));
+                    c += 8;
                 }
             }
-            half *= 2;
-        }
-        let base = i * COLS;
-        let dst = &mut result[base..base + COLS];
-        let sign_slice = &table.signs[base..base + COLS];
-        for col in 0..COLS {
-            dst[col] = f16::from_f32((acc[col] * col_norm) * sign_slice[col] as f32).to_bits();
+            Ok(result)
         }
     }
-    Ok(result)
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut rotated = [0f32; WIDTH];
+        for (i, code) in packet[2..].as_chunks::<2>().0.iter().enumerate() {
+            let values = &table.values[u16::from_le_bytes([code[0], code[1]]) as usize];
+            let base = i * 8;
+            for j in 0..8 {
+                rotated[base + j] = values[j] as f32 * scale;
+            }
+        }
+        let mut result = vec![0u16; WIDTH];
+        for (i, signs_row) in PALEY_20.iter().enumerate() {
+            let mut acc = [0f32; COLS];
+            for (j, &sign) in signs_row.iter().enumerate() {
+                let coefficient = sign * paley_norm;
+                let src = &rotated[j * COLS..(j + 1) * COLS];
+                for col in 0..COLS {
+                    acc[col] += coefficient * src[col];
+                }
+            }
+            let mut half = 1;
+            while half < COLS {
+                for block in acc.chunks_exact_mut(half * 2) {
+                    for j in 0..half {
+                        let a = block[j];
+                        let b = block[j + half];
+                        block[j] = a + b;
+                        block[j + half] = a - b;
+                    }
+                }
+                half *= 2;
+            }
+            let base = i * COLS;
+            let dst = &mut result[base..base + COLS];
+            let sign_slice = &table.signs[base..base + COLS];
+            for col in 0..COLS {
+                dst[col] = f16::from_f32((acc[col] * col_norm) * sign_slice[col] as f32).to_bits();
+            }
+        }
+        Ok(result)
+    }
 }
 
 #[cfg(test)]

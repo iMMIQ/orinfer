@@ -13,17 +13,23 @@ pub(super) fn plan(
     operation: BatchOperation,
     include_plan: bool,
 ) -> Result<Vec<Invocation>> {
+    let is_warm = matches!(operation, BatchOperation::Warm | BatchOperation::WarmHead);
     let body = operation != BatchOperation::DraftHead;
     let head = operation != BatchOperation::Warm;
     let spec = m.mtp.as_ref().ok_or("Missing draft adapter")?;
-    let capacity = spec.batch_draft_profiles.last().copied().unwrap_or(0);
+    let draft_capacity = spec.batch_draft_profiles.last().copied().unwrap_or(0);
+    let capacity = if is_warm {
+        spec.batch_warm_capacity.max(draft_capacity)
+    } else {
+        draft_capacity
+    };
     let rows = crate::packet::Rows::packet(segments, capacity, capacity)?;
     let used = rows.total;
-    if segments
-        .iter()
-        .any(|s| operation != BatchOperation::Warm && s.tokens != 1)
-    {
+    if segments.iter().any(|s| !is_warm && s.tokens != 1) {
         return Err("Draft packet requires unique independent one-token rows".into());
+    }
+    if operation == BatchOperation::WarmHead && segments.len() > draft_capacity {
+        return Err("WarmHead packet exceeds draft head capacity".into());
     }
     if !include_plan {
         return Ok(vec![]);
@@ -84,11 +90,7 @@ pub(super) fn plan(
     }
     for (lane, segment) in segments.iter().enumerate() {
         if body {
-            for operation in super::draft_rows::causal_begin(
-                m,
-                segment.tokens,
-                operation == BatchOperation::Warm,
-            ) {
+            for operation in super::draft_rows::causal_begin(m, segment.tokens, is_warm) {
                 let launch = if let Operation::Kernel { name } = &operation {
                     Some(
                         m.dynamic_batch_kernels
@@ -189,6 +191,27 @@ pub(super) fn plan(
             None,
             &BTreeMap::new(),
         )?;
+        if operation == BatchOperation::WarmHead {
+            // Save every owner's endpoint hidden state into DraftM1_Condition, then compact
+            // into DraftRows_Hidden[0..segments.len()] inside the same graph before draft_rows/head.
+            for (lane, segment) in segments.iter().enumerate() {
+                let endpoint = offsets[lane] + segment.tokens - 1;
+                push(
+                    &mut out,
+                    copy(&hidden, "DraftM1_Condition", 20480),
+                    Some(segment.slot),
+                    BTreeMap::from([(hidden.clone(), row(&hidden, endpoint)?)]),
+                );
+            }
+            for (lane, segment) in segments.iter().enumerate() {
+                push(
+                    &mut out,
+                    copy("DraftM1_Condition", &hidden, 20480),
+                    Some(segment.slot),
+                    BTreeMap::from([(hidden.clone(), row(&hidden, lane)?)]),
+                );
+            }
+        }
     }
     if head {
         super::rows::append(
@@ -212,7 +235,7 @@ pub(super) fn plan(
             if !head && source != &hidden {
                 continue;
             }
-            if !body && source == &hidden {
+            if (!body || operation == BatchOperation::WarmHead) && source == &hidden {
                 continue;
             }
             let endpoint = if source == &hidden {

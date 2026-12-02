@@ -42,6 +42,30 @@ pub(super) fn validate(manifest: &Manifest) -> Result<()> {
             matrices.push((format!("Q4_blk.{layer}.{role}"), 2560, 6144, true));
         }
     }
+    let has_q4_shexp = storage.names().any(|n| {
+        n.starts_with("Q4_blk.")
+            && (n.ends_with(".ffn_gate_shexp_packed")
+                || n.ends_with(".ffn_up_shexp_packed")
+                || n.ends_with(".ffn_down_shexp_packed"))
+    });
+    if has_q4_shexp {
+        for layer in 0..48 {
+            for (role, outputs, inputs, has_signs) in [
+                ("ffn_gate_shexp", 640, 2560, true),
+                ("ffn_up_shexp", 640, 2560, false),
+                ("ffn_down_shexp", 2560, 640, true),
+            ] {
+                let w8_weight = format!("W_blk.{layer}.{role}.weight_weight");
+                let w8_scale = format!("W_blk.{layer}.{role}.weight_scale");
+                if storage.names().any(|n| n == w8_weight || n == w8_scale) {
+                    return Err(format!(
+                        "Duplicate resident W8 and Q4 banks for blk.{layer}.{role}"
+                    ));
+                }
+                matrices.push((format!("Q4_blk.{layer}.{role}"), outputs, inputs, has_signs));
+            }
+        }
+    }
     let selected: BTreeSet<_> = matrices
         .iter()
         .map(|(prefix, _, _, _)| format!("{prefix}_packed"))
@@ -131,6 +155,8 @@ pub(super) fn prerequisites(manifest: &mut Manifest, kernels: &[Kernel]) -> Resu
         };
         let signs = if let Some(layer) = base.strip_suffix(".attn_qkv") {
             format!("{layer}.attn_gate_signs")
+        } else if let Some(layer) = base.strip_suffix(".ffn_up_shexp") {
+            format!("{layer}.ffn_gate_shexp_signs")
         } else {
             format!("{base}_signs")
         };

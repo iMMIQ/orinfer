@@ -75,7 +75,12 @@ pub(super) fn build<Data>(
         let Some((slot, choice)) = kernel.name.split_once("/choice/") else {
             continue;
         };
-        if !slot.starts_with("prefill_m4096/") || !contracts.contains_key(slot) {
+        if !(slot.starts_with("prefill_m4096/")
+            || slot.starts_with("causal_rows/target/")
+            || slot.starts_with("causal_rows/verify/")
+            || slot.starts_with("flash_decode/"))
+            || !contracts.contains_key(slot)
+        {
             return Err("Measured prefill choice lacks a canonical slot".into());
         }
         let mut parts = choice.split('/');
@@ -130,6 +135,17 @@ pub(super) fn build<Data>(
     }
     for choices in variants.values_mut() {
         choices.sort_by_key(|v| v.min_rows);
+        if choices.len() >= 2
+            && choices[0].min_rows == 1
+            && choices[0].max_rows == 4096
+            && choices[0]
+                .kernels
+                .first()
+                .is_some_and(|name| name.ends_with("/hc_partials"))
+            && choices[1].min_rows > 1
+        {
+            choices[0].max_rows = choices[1].min_rows - 1;
+        }
     }
     Ok(variants)
 }

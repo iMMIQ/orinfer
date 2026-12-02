@@ -1,14 +1,22 @@
 //! Model semantics and execution composition, independent of precision selection.
 use orinfer_model_sdk::{architecture::BatchSegment, artifact::Result, packet};
 
+pub type PreparedUploads = Vec<(String, Vec<u8>)>;
+
 pub trait Adapter {
     fn prepare(
         &self,
         _program: &str,
         _tokens: &[u32],
         _history: &[u32],
-    ) -> Result<Vec<(String, Vec<u8>)>> {
+    ) -> Result<PreparedUploads> {
         Ok(vec![])
+    }
+    fn prepare_batch(&self, items: &[(&str, &[u32], &[u32])]) -> Result<Vec<PreparedUploads>> {
+        items
+            .iter()
+            .map(|&(program, tokens, history)| self.prepare(program, tokens, history))
+            .collect()
     }
     fn prefetch_inputs(&self, _tokens: &[u32], _history: &[u32]) {}
     fn batch(&self, segments: &[BatchSegment], include_plan: bool) -> Result<packet::BatchPlan>;

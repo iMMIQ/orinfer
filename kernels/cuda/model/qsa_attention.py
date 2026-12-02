@@ -74,6 +74,7 @@ def sparse_attention(
     expanded_capacity: int = 0,
     partitions_per_cta: int = 1,
     min_position: int = 0,
+    min_extent: int = 0,
 ):
     geometry(m, capacity)
 
@@ -580,6 +581,11 @@ def sparse_attention(
                         tir.BufferLoad(position, [0]) + axes["blockIdx.x"] >= min_position,
                         cond,
                     )
+                if min_extent > 0:
+                    cond = tir.And(
+                        tir.BufferLoad(position, [0]) + m >= min_extent,
+                        cond,
+                    )
                 return tir.SBlock(
                     node.iter_vars,
                     node.reads,
@@ -661,44 +667,50 @@ def dense_causal_qsa_attention(
     block_k: int = 32,
     threads: int = 128,
     dynamic_rows: bool = True,
+    fuse_gate: bool = False,
+    qk_f16: bool = False,
 ):
     """GQA-12 dense causal FlashAttention for QSA queries at Position + row < dense_limit.
 
-    Each CTA processes block_q consecutive queries x 12 GQA query heads (q_rows = block_q * 12),
-    sharing each ExpandedK/ExpandedV tile across q_rows queries via cp.async with overlapped
-    ExpandedV loading during QK + softmax, writing exact split-0 (Max, Den, Out) for sparse_merge.
+    Each CTA processes block_q consecutive queries x 12 GQA query heads (q_rows = block_q * 12,
+    or 64 padded FullRow when block_q == 5), sharing each ExpandedK/ExpandedV tile across
+    q_rows queries via cp.async with overlapped ExpandedV loading during QK + softmax.
+    When fuse_gate is True, applies the sigmoid Gate and writes directly to Output for
+    Position + m <= expanded_capacity (eliding sparse_merge).
     """
     geometry(m, capacity)
     if (
         not 0 < dense_limit <= expanded_capacity <= capacity
         or dense_limit > 2048
-        or block_q not in (4, 8)
+        or block_q not in (4, 5, 8)
         or block_k not in (32, 64)
         or threads not in (128, 256)
+        or (block_q == 5 and threads != 128)
     ):
         raise ValueError("Invalid dense causal QSA geometry")
     m = row_count(m, dynamic_rows)
-    q_rows = block_q * 12
+    live_q_rows = block_q * 12
+    q_rows = 64 if block_q == 5 else live_q_rows
+    use_fullrow = block_q == 5
+    policy = T.GemmWarpPolicy.FullRow if use_fullrow else T.GemmWarpPolicy.Square
 
-    @T.prim_func
-    def dense_causal_qsa(
-        Query: T.Tensor((m, 24, 256), T.float16),
-        ExpandedK: T.Tensor((expanded_capacity, 2, 256), T.float16),
-        ExpandedV: T.Tensor((expanded_capacity, 2, 256), T.float16),
-        Position: T.Tensor((1,), T.int32),
-        Max: T.Tensor((m, 24, splits), T.float32),
-        Den: T.Tensor((m, 24, splits), T.float32),
-        Out: T.Tensor((m, 24, splits, 256), T.float32),
-    ):
+    @T.macro
+    def run_dense(Query, ExpandedK, ExpandedV, Position, Gate, Output, Max, Den, Out):
         with T.Kernel(T.ceildiv(m, block_q), 2, threads=threads) as (by, kh):
             pos0 = Position[0]
             q_start = by * block_q
             abs_start = pos0 + q_start
-            if abs_start < dense_limit:
+            live_extent = (pos0 + m <= expanded_capacity) if fuse_gate else True
+            if abs_start < dense_limit and live_extent:
                 q = T.alloc_shared((q_rows, 256), T.float16)
                 k = T.alloc_shared((block_k, 256), T.float16)
                 v = T.alloc_shared((block_k, 256), T.float16)
-                p = T.alloc_shared((q_rows, block_k), T.float16)
+                p = (
+                    T.alloc_fragment((q_rows, block_k), T.float16)
+                    if use_fullrow
+                    else T.alloc_shared((q_rows, block_k), T.float16)
+                )
+                scores_f16 = T.alloc_fragment((q_rows, block_k), T.float16) if qk_f16 else None
                 scores = T.alloc_fragment((q_rows, block_k), T.float32)
                 acc = T.alloc_fragment((q_rows, 256), T.float32)
                 maximum = T.alloc_fragment((q_rows,), T.float32)
@@ -706,14 +718,21 @@ def dense_causal_qsa_attention(
                 previous = T.alloc_fragment((q_rows,), T.float32)
                 correction = T.alloc_fragment((q_rows,), T.float32)
                 rowsum = T.alloc_fragment((q_rows,), T.float32)
+                scale_log2 = T.float32(0.0625 * 1.4426950408889634)
                 for r, group in T.Parallel(q_rows, 32, coalesced_width=T.int32(1)):
                     qi = r // 12
                     hi = r % 12
-                    live = q_start + qi < m and abs_start + qi < dense_limit
+                    live = r < live_q_rows and q_start + qi < m and abs_start + qi < dense_limit
                     T.ptx_cp_async(
                         T.access_ptr(q[r, group * 8], "w", 8),
                         T.access_ptr(
-                            Query[T.min(q_start + qi, m - 1), kh * 12 + hi, group * 8], "r", 8
+                            Query[
+                                T.min(q_start + qi, m - 1),
+                                kh * 12 + T.min(hi, 11),
+                                group * 8,
+                            ],
+                            "r",
+                            8,
                         ),
                         8,
                         predicate=live,
@@ -721,6 +740,10 @@ def dense_causal_qsa_attention(
                 T.ptx_commit_group()
                 T.ptx_wait_group(0)
                 T.sync_threads()
+                if qk_f16:
+                    for r, d in T.Parallel(q_rows, 256):
+                        q[r, d] = T.cast(T.cast(q[r, d], T.float32) * scale_log2, T.float16)
+                    T.sync_threads()
                 T.clear(acc)
                 T.clear(denom)
                 T.fill(maximum, -3.402823466e38)
@@ -750,50 +773,738 @@ def dense_causal_qsa_attention(
                     T.ptx_commit_group()
                     T.ptx_wait_group(1)
                     T.sync_threads()
-                    T.gemm(q, k, scores, transpose_B=True, clear_accum=True)
+                    if qk_f16:
+                        T.gemm(q, k, scores_f16, transpose_B=True, clear_accum=True, policy=policy)
+                    else:
+                        T.gemm(q, k, scores, transpose_B=True, clear_accum=True, policy=policy)
                     for r in T.Parallel(q_rows):
                         previous[r] = maximum[r]
                     if k_base + block_k <= abs_start:
-                        for r, j in T.Parallel(q_rows, block_k):
-                            scores[r, j] *= 0.0625
+                        if qk_f16:
+                            for r, j in T.Parallel(q_rows, block_k):
+                                scores[r, j] = T.cast(scores_f16[r, j], T.float32)
+                        else:
+                            for r, j in T.Parallel(q_rows, block_k):
+                                scores[r, j] *= scale_log2
                         T.reduce_max(scores, maximum, dim=1, clear=False)
                         for r, j in T.Parallel(q_rows, block_k):
-                            scores[r, j] = T.exp(scores[r, j] - maximum[r])
+                            scores[r, j] = T.exp2(scores[r, j] - maximum[r])
                             p[r, j] = scores[r, j]
                     else:
                         for r, j in T.Parallel(q_rows, block_k):
+                            raw_score = (
+                                T.cast(scores_f16[r, j], T.float32)
+                                if qk_f16
+                                else scores[r, j] * scale_log2
+                            )
                             scores[r, j] = T.if_then_else(
                                 k_base + j <= abs_start + (r // 12) and k_base + j < max_k,
-                                scores[r, j] * 0.0625,
+                                raw_score,
                                 -3.402823466e38,
                             )
                         T.reduce_max(scores, maximum, dim=1, clear=False)
                         for r, j in T.Parallel(q_rows, block_k):
                             scores[r, j] = T.if_then_else(
                                 k_base + j <= abs_start + (r // 12) and k_base + j < max_k,
-                                T.exp(scores[r, j] - maximum[r]),
+                                T.exp2(scores[r, j] - maximum[r]),
                                 T.float32(0),
                             )
                             p[r, j] = scores[r, j]
                     T.reduce_sum(scores, rowsum, dim=1)
                     for r in T.Parallel(q_rows):
-                        correction[r] = T.exp(previous[r] - maximum[r])
+                        correction[r] = T.exp2(previous[r] - maximum[r])
                         denom[r] = denom[r] * correction[r] + rowsum[r]
                     for r, d in T.Parallel(q_rows, 256):
                         acc[r, d] *= correction[r]
                     T.ptx_wait_group(0)
                     T.sync_threads()
+                    T.gemm(p, v, acc, policy=policy)
+                if fuse_gate:
+                    for r, d in T.Parallel(q_rows, 256):
+                        qi = r // 12
+                        hi = r % 12
+                        if r < live_q_rows and q_start + qi < m and abs_start + qi < dense_limit:
+                            Output[q_start + qi, kh * 12 + hi, d] = (
+                                acc[r, d]
+                                / T.max(denom[r], T.float32(1e-30))
+                                / (
+                                    T.float32(1.0)
+                                    + T.exp(-T.cast(Gate[q_start + qi, kh * 12 + hi, d], T.float32))
+                                )
+                            )
+                else:
+                    for r, d in T.Parallel(q_rows, 256):
+                        qi = r // 12
+                        hi = r % 12
+                        if r < live_q_rows and q_start + qi < m and abs_start + qi < dense_limit:
+                            Out[q_start + qi, kh * 12 + hi, 0, d] = acc[r, d]
+                    for r in T.Parallel(q_rows):
+                        qi = r // 12
+                        hi = r % 12
+                        if r < live_q_rows and q_start + qi < m and abs_start + qi < dense_limit:
+                            Max[q_start + qi, kh * 12 + hi, 0] = maximum[r]
+                            Den[q_start + qi, kh * 12 + hi, 0] = denom[r]
+
+    if fuse_gate:
+
+        @T.prim_func
+        def dense_causal_qsa_fused(
+            Query: T.Tensor((m, 24, 256), T.float16),
+            ExpandedK: T.Tensor((expanded_capacity, 2, 256), T.float16),
+            ExpandedV: T.Tensor((expanded_capacity, 2, 256), T.float16),
+            Position: T.Tensor((1,), T.int32),
+            Gate: T.Tensor((m, 24, 256), T.float16),
+            Output: T.Tensor((m, 24, 256), T.float16),
+        ):
+            run_dense(
+                Query, ExpandedK, ExpandedV, Position, Gate, Output, Position, Position, Position
+            )
+
+        return dense_causal_qsa_fused
+
+    @T.prim_func
+    def dense_causal_qsa(
+        Query: T.Tensor((m, 24, 256), T.float16),
+        ExpandedK: T.Tensor((expanded_capacity, 2, 256), T.float16),
+        ExpandedV: T.Tensor((expanded_capacity, 2, 256), T.float16),
+        Position: T.Tensor((1,), T.int32),
+        Max: T.Tensor((m, 24, splits), T.float32),
+        Den: T.Tensor((m, 24, splits), T.float32),
+        Out: T.Tensor((m, 24, splits, 256), T.float32),
+    ):
+        run_dense(Query, ExpandedK, ExpandedV, Position, Query, Query, Max, Den, Out)
+
+    return dense_causal_qsa
+
+
+def sparse_attention_fused_gate(
+    m: int,
+    capacity: int,
+    expanded_capacity: int = 8192,
+    *,
+    block_k: int = 16,
+    threads: int = 64,
+    min_position: int = 2048,
+    dynamic_rows: bool = True,
+):
+    """High-occupancy single-split sparse QSA with overlapped ExpandedK/V and fused Gate.
+
+    Uses block_k=16, threads=64 (4 CTAs/SM on SM87, 25 KiB SMEM) with fast 2-warp softmax
+    reduction and direct Output write (eliding 402 MiB/layer split Out DRAM roundtrips and
+    sparse_merge) whenever Position + m <= expanded_capacity.
+    """
+    geometry(m, capacity)
+    if not 0 < expanded_capacity <= capacity or block_k != 16 or threads != 64 or min_position < 0:
+        raise ValueError("Invalid fused-gate sparse QSA geometry")
+    m = row_count(m, dynamic_rows)
+    warps = threads // 32
+
+    @T.macro
+    def reduce_2warp(scores, scratch, partial, result, maximum):
+        pairs = T.alloc_fragment((16, 8), T.float32)
+        tile = T.reshape(scores, (16, 8, 2))
+        if maximum:
+            T.reduce_max(tile, pairs, dim=2)
+        else:
+            T.reduce_sum(tile, pairs, dim=2)
+        for i, c in T.Parallel(16, 8):
+            scratch[c // 4, i, c % 4] = pairs[i, c]
+        T.sync_threads()
+        for i, slot in T.Parallel(16, 4):
+            a, b = scratch[0, i, slot], scratch[1, i, slot]
+            partial[i, slot] = T.max(a, b) if maximum else (a + b)
+        if maximum:
+            T.reduce_max(partial, result, dim=1, clear=False)
+        else:
+            T.reduce_sum(partial, result, dim=1)
+
+    @T.prim_func
+    def sparse_qsa_fused_gate(
+        Query: T.Tensor((m, 24, 256), T.float16),
+        ExpandedK: T.Tensor((expanded_capacity, 2, 256), T.float16),
+        ExpandedV: T.Tensor((expanded_capacity, 2, 256), T.float16),
+        Selected: T.Tensor((m, 2051), T.int32),
+        Position: T.Tensor((1,), T.int32),
+        Gate: T.Tensor((m, 24, 256), T.float16),
+        Output: T.Tensor((m, 24, 256), T.float16),
+    ):
+        with T.Kernel(m, 2, threads=threads) as (row, kh):
+            T.import_source(PACKED_SOURCE)
+            pos0 = Position[0]
+            if pos0 + row >= min_position and pos0 + m <= expanded_capacity:
+                q = T.alloc_shared((16, 256), T.float16)
+                k = T.alloc_shared((block_k, 256), T.float16)
+                v = T.alloc_shared((block_k, 256), T.float16)
+                p = T.alloc_shared((16, block_k), T.float16)
+                scores = T.alloc_fragment((16, block_k), T.float32)
+                acc = T.alloc_fragment((16, 256), T.float32)
+                maximum = T.alloc_fragment((16,), T.float32)
+                denom = T.alloc_fragment((16,), T.float32)
+                previous = T.alloc_fragment((16,), T.float32)
+                correction = T.alloc_fragment((16,), T.float32)
+                rowsum = T.alloc_fragment((16,), T.float32)
+                max_scratch = T.alloc_shared((2, 16, 4), T.float32)
+                sum_scratch = T.alloc_shared((2, 16, 4), T.float32)
+                partial = T.alloc_fragment((16, 4), T.float32)
+                T.annotate_layout(
+                    {
+                        partial: tilelang.Fragment(
+                            (16, 4),
+                            forward_thread_fn=lambda i, j, replica: (i % 8) * 4 + j + replica * 32,
+                            forward_index_fn=lambda i, j: i // 8,
+                            replicate=2,
+                        )
+                    }
+                )
+                for i, group in T.Parallel(16, 32, coalesced_width=T.int32(1)):
+                    T.ptx_cp_async(
+                        T.access_ptr(q[i, group * 8], "w", 8),
+                        T.access_ptr(Query[row, kh * 12 + T.min(i, 11), group * 8], "r", 8),
+                        8,
+                        predicate=i < 12,
+                    )
+                T.ptx_commit_group()
+                T.ptx_wait_group(0)
+                T.sync_threads()
+
+                T.clear(acc)
+                T.clear(denom)
+                T.fill(maximum, -3.402823466e38)
+                scale_log2 = T.float32(0.0625 * 1.4426950408889634)
+                cursor = pos0 + row
+                length = T.min((cursor + 1) // 4, 512) * 4 + (cursor + 1) % 4
+                num_tiles = T.ceildiv(length, block_k)
+                tid = T.get_thread_binding()
+                lane = tid % 32
+                warp = tid // 32
+                token_ids = T.alloc_local((block_k // warps,), T.int32)
+
+                for tile in T.serial(num_tiles):
+                    T.sync_threads()
+                    for g in T.unroll(block_k // warps):
+                        slot = tile * block_k + warp + g * warps
+                        token_ids[g] = T.call_pure_extern(
+                            "int32",
+                            "qsa_warp_token",
+                            T.access_ptr(Selected[row, T.min(slot, 2050)], "r", 1),
+                            slot < length,
+                        )
+                    for g in T.unroll(block_k // warps):
+                        j = warp + g * warps
+                        tok = token_ids[g]
+                        T.ptx_cp_async(
+                            T.access_ptr(k[j, lane * 8], "w", 8),
+                            T.access_ptr(ExpandedK[T.max(tok, 0), kh, lane * 8], "r", 8),
+                            8,
+                            predicate=tok >= 0 and tok <= cursor,
+                        )
+                    T.ptx_commit_group()
+                    for g in T.unroll(block_k // warps):
+                        j = warp + g * warps
+                        tok = token_ids[g]
+                        T.ptx_cp_async(
+                            T.access_ptr(v[j, lane * 8], "w", 8),
+                            T.access_ptr(ExpandedV[T.max(tok, 0), kh, lane * 8], "r", 8),
+                            8,
+                            predicate=tok >= 0 and tok <= cursor,
+                        )
+                    T.ptx_commit_group()
+                    T.ptx_wait_group(1)
+                    T.sync_threads()
+
+                    T.gemm(q, k, scores, transpose_B=True, clear_accum=True)
+                    for i in T.Parallel(16):
+                        previous[i] = maximum[i]
+                    if (tile + 1) * block_k <= length:
+                        for i, j in T.Parallel(16, block_k):
+                            scores[i, j] *= scale_log2
+                    else:
+                        for i, j in T.Parallel(16, block_k):
+                            scores[i, j] = T.if_then_else(
+                                tile * block_k + j < length,
+                                scores[i, j] * scale_log2,
+                                -3.402823466e38,
+                            )
+                    reduce_2warp(scores, max_scratch, partial, maximum, True)
+                    if (tile + 1) * block_k <= length:
+                        for i, j in T.Parallel(16, block_k):
+                            scores[i, j] = T.exp2(scores[i, j] - maximum[i])
+                            p[i, j] = scores[i, j]
+                    else:
+                        for i, j in T.Parallel(16, block_k):
+                            scores[i, j] = T.if_then_else(
+                                tile * block_k + j < length,
+                                T.exp2(scores[i, j] - maximum[i]),
+                                0,
+                            )
+                            p[i, j] = scores[i, j]
+                    reduce_2warp(scores, sum_scratch, partial, rowsum, False)
+                    for i in T.Parallel(16):
+                        correction[i] = T.exp2(previous[i] - maximum[i])
+                        denom[i] = denom[i] * correction[i] + rowsum[i]
+                    for i, d in T.Parallel(16, 256):
+                        acc[i, d] *= correction[i]
+                    T.ptx_wait_group(0)
+                    T.sync_threads()
                     T.gemm(p, v, acc)
+
+                for i, d in T.Parallel(16, 256):
+                    if i < 12:
+                        Output[row, kh * 12 + i, d] = (
+                            acc[i, d]
+                            / T.max(denom[i], T.float32(1e-30))
+                            / (
+                                T.float32(1.0)
+                                + T.exp(-T.cast(Gate[row, kh * 12 + i, d], T.float32))
+                            )
+                        )
+
+    return sparse_qsa_fused_gate
+
+
+_BLOCKQ_UNION_SOURCE = r"""
+template<int NWARPS>
+__device__ __forceinline__ int qsa_compact_packed_n(
+    const unsigned char* mask, int num_blks, unsigned short* union_out, int* warp_counts
+) {
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    constexpr int NTHREADS = NWARPS * 32;
+    int total_written = 0;
+    for (int base = 0; base < num_blks; base += NTHREADS) {
+        int b = base + tid;
+        unsigned char m = (b < num_blks) ? mask[b] : 0;
+        bool active = (m != 0);
+        unsigned ballot = __ballot_sync(0xffffffffu, active);
+        int w_cnt = __popc(ballot);
+        int w_rank = __popc(ballot & ((1u << lane) - 1u));
+        if (lane == 0) warp_counts[warp] = w_cnt;
+        __syncthreads();
+        int w_off = 0;
+        int chunk_tot = 0;
+        #pragma unroll
+        for (int w = 0; w < NWARPS; ++w) {
+            int c = warp_counts[w];
+            if (w < warp) w_off += c;
+            chunk_tot += c;
+        }
+        if (active) {
+            unsigned short packed = static_cast<unsigned short>((b & 0x7ff) | ((m & 0x1f) << 11));
+            union_out[total_written + w_off + w_rank] = packed;
+        }
+        total_written += chunk_tot;
+        __syncthreads();
+    }
+    return total_written;
+}
+__device__ __forceinline__ int qsa_compact_packed_4w(
+    const unsigned char* mask, int num_blks, unsigned short* union_out, int* warp_counts
+) {
+    return qsa_compact_packed_n<4>(mask, num_blks, union_out, warp_counts);
+}
+__device__ __forceinline__ void qsa_load_tile_meta(
+    const unsigned short* union_packed,
+    int tile_base,
+    int n_union,
+    int blks_per_tile,
+    int all_q_bits,
+    int* tile_blks,
+    unsigned char* tile_masks,
+    int* tile_all_full
+) {
+    int tid = threadIdx.x;
+    if (tid < 32) {
+        int active = (tid < blks_per_tile);
+        int ub_idx = tile_base + tid;
+        int b_id = -1;
+        int m_bits = 0;
+        if (active && ub_idx < n_union) {
+            unsigned short p = union_packed[ub_idx];
+            b_id = p & 0x7ff;
+            m_bits = (p >> 11) & 0x1f;
+        }
+        if (active) {
+            tile_blks[tid] = b_id;
+            tile_masks[tid] = static_cast<unsigned char>(m_bits);
+        }
+        bool ok = (!active) || (b_id >= 0 && ((m_bits & all_q_bits) == all_q_bits));
+        unsigned all_ok = __ballot_sync(0xffffffffu, ok);
+        if (tid == 0) {
+            tile_all_full[0] = (all_ok == 0xffffffffu) ? 1 : 0;
+        }
+    }
+}
+__device__ __forceinline__ int qsa_compact_split_4w(
+    const unsigned char* mask, int num_blks, unsigned short* u_blks, unsigned char* u_masks, int* warp_counts
+) {
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    int total_written = 0;
+    for (int base = 0; base < num_blks; base += 128) {
+        int b = base + tid;
+        unsigned char m = (b < num_blks) ? mask[b] : 0;
+        bool active = (m != 0);
+        unsigned ballot = __ballot_sync(0xffffffffu, active);
+        int w_cnt = __popc(ballot);
+        int w_rank = __popc(ballot & ((1u << lane) - 1u));
+        if (lane == 0) warp_counts[warp] = w_cnt;
+        __syncthreads();
+        int w_off = 0;
+        int chunk_tot = 0;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            int c = warp_counts[w];
+            if (w < warp) w_off += c;
+            chunk_tot += c;
+        }
+        if (active) {
+            int idx = total_written + w_off + w_rank;
+            u_blks[idx] = static_cast<unsigned short>(b);
+            u_masks[idx] = m;
+        }
+        total_written += chunk_tot;
+        __syncthreads();
+    }
+    return total_written;
+}
+__device__ __forceinline__ void qsa_load_tile_meta_split(
+    const unsigned short* u_blks,
+    const unsigned char* u_masks,
+    int tile_base,
+    int n_union,
+    int blks_per_tile,
+    int all_q_bits,
+    int* tile_blks,
+    unsigned char* tile_masks,
+    int* tile_all_full
+) {
+    int tid = threadIdx.x;
+    if (tid < 32) {
+        int active = (tid < blks_per_tile);
+        int ub_idx = tile_base + tid;
+        int b_id = -1;
+        int m_bits = 0;
+        if (active && ub_idx < n_union) {
+            b_id = static_cast<int>(u_blks[ub_idx]);
+            m_bits = static_cast<int>(u_masks[ub_idx]);
+        }
+        if (active) {
+            tile_blks[tid] = b_id;
+            tile_masks[tid] = static_cast<unsigned char>(m_bits);
+        }
+        bool ok = (!active) || (b_id >= 0 && ((m_bits & all_q_bits) == all_q_bits));
+        unsigned all_ok = __ballot_sync(0xffffffffu, ok);
+        if (tid == 0) {
+            tile_all_full[0] = (all_ok == 0xffffffffu) ? 1 : 0;
+        }
+    }
+}
+"""
+
+
+def sparse_attention_blockq_fused_gate(
+    m: int,
+    capacity: int,
+    expanded_capacity: int = 8192,
+    *,
+    block_q: int = 5,
+    block_k: int = 64,
+    threads: int = 128,
+    min_position: int = 2048,
+    dynamic_rows: bool = True,
+    qk_f16: bool = False,
+):
+    """Union-compacted FlashAttention-2 FullRow exact sparse QSA with fused Gate.
+
+    Groups block_q=5 consecutive queries (60 live GQA-12 heads padded to 64 rows,
+    4 warps x 16 rows FullRow with register P and warp-shuffle softmax) to share
+    each ExpandedK/ExpandedV tile across 5 queries while applying each query's exact
+    4-token Selected block bitmask and pending tail mask. Supports expanded_capacity
+    up to 16384 (12288 keeps <=76 KiB SMEM for 2 CTAs/SM on SM87).
+    """
+    geometry(m, capacity)
+    if (
+        not 0 < expanded_capacity <= min(capacity, 16384)
+        or expanded_capacity % 4 != 0
+        or block_q != 5
+        or block_k not in (32, 64)
+        or threads != 128
+        or min_position < 0
+    ):
+        raise ValueError("Invalid block-Q fused-gate sparse QSA geometry")
+    m = row_count(m, dynamic_rows)
+    live_q_rows = block_q * 12
+    q_rows = 64
+    max_blks = expanded_capacity // 4
+    blks_per_tile = block_k // 4
+    nwarps = threads // 32
+    all_q_bits = (1 << block_q) - 1
+    single_kv = block_k == 64
+    split_union = expanded_capacity > 8192
+    policy = T.GemmWarpPolicy.FullRow
+
+    @T.prim_func
+    def sparse_qsa_blockq_fused_gate(
+        Query: T.Tensor((m, 24, 256), T.float16),
+        ExpandedK: T.Tensor((expanded_capacity, 2, 256), T.float16),
+        ExpandedV: T.Tensor((expanded_capacity, 2, 256), T.float16),
+        Selected: T.Tensor((m, 2051), T.int32),
+        Position: T.Tensor((1,), T.int32),
+        Gate: T.Tensor((m, 24, 256), T.float16),
+        Output: T.Tensor((m, 24, 256), T.float16),
+    ):
+        with T.Kernel(T.ceildiv(m, block_q), 2, threads=threads) as (by, kh):
+            T.import_source(_BLOCKQ_UNION_SOURCE)
+            pos0 = Position[0]
+            q_start = by * block_q
+            abs_start = pos0 + q_start
+            if abs_start + block_q > min_position and pos0 + m <= expanded_capacity:
+                q = T.alloc_shared((q_rows, 256), T.float16)
+                k = T.alloc_shared((block_k, 256), T.float16)
+                v = k if single_kv else T.alloc_shared((block_k, 256), T.float16)
+                p = T.alloc_fragment((q_rows, block_k), T.float16)
+                blk_mask = T.alloc_shared((max_blks,), T.uint8)
+                union_packed = T.alloc_shared((max_blks,), T.uint16)
+                if split_union:
+                    union_masks = T.alloc_shared((max_blks,), T.uint8)
+                tile_blks = T.alloc_shared((blks_per_tile,), T.int32)
+                tile_masks = T.alloc_shared((blks_per_tile,), T.uint8)
+                warp_cnts = T.alloc_shared((nwarps,), T.int32)
+                tile_all_full = T.alloc_shared((1,), T.int32)
+
+                scores_f16 = T.alloc_fragment((q_rows, block_k), T.float16) if qk_f16 else None
+                scores = T.alloc_fragment((q_rows, block_k), T.float32)
+                acc = T.alloc_fragment((q_rows, 256), T.float32)
+                maximum = T.alloc_fragment((q_rows,), T.float32)
+                denom = T.alloc_fragment((q_rows,), T.float32)
+                previous = T.alloc_fragment((q_rows,), T.float32)
+                correction = T.alloc_fragment((q_rows,), T.float32)
+                rowsum = T.alloc_fragment((q_rows,), T.float32)
+
+                for r, group in T.Parallel(q_rows, 32, coalesced_width=T.int32(1)):
+                    qi = r // 12
+                    hi = r % 12
+                    live = r < live_q_rows and q_start + qi < m and abs_start + qi >= min_position
+                    T.ptx_cp_async(
+                        T.access_ptr(q[r, group * 8], "w", 8),
+                        T.access_ptr(
+                            Query[
+                                T.min(q_start + qi, m - 1),
+                                kh * 12 + T.min(hi, 11),
+                                group * 8,
+                            ],
+                            "r",
+                            8,
+                        ),
+                        8,
+                        predicate=live,
+                    )
+                T.ptx_commit_group()
+
+                max_live_q = T.min(m - 1, q_start + block_q - 1)
+                num_blks = (pos0 + max_live_q) // 4 + 1
+                tid = T.get_thread_binding()
+                for s in T.serial(T.ceildiv(max_blks, threads)):
+                    idx = s * threads + tid
+                    if idx < num_blks:
+                        blk_mask[idx] = T.uint8(0)
+                T.sync_threads()
+
+                for qi in T.serial(block_q):
+                    row = q_start + qi
+                    cursor = pos0 + row
+                    if row < m and cursor >= min_position:
+                        n_full = T.min((cursor + 1) // 4, 512)
+                        bit = T.uint8(1 << qi)
+                        for s in T.unroll(512 // threads):
+                            bi = s * threads + tid
+                            if bi < n_full:
+                                tok = Selected[row, bi * 4]
+                                if tok >= 0:
+                                    blk_mask[tok >> 2] = blk_mask[tok >> 2] | bit
+                    T.sync_threads()
+
+                if tid < block_q:
+                    row = q_start + tid
+                    cursor = pos0 + row
+                    if row < m and cursor >= min_position and (cursor + 1) % 4 != 0:
+                        tb = (cursor + 1) // 4
+                        blk_mask[tb] = blk_mask[tb] | T.uint8(128)
+                T.sync_threads()
+
+                if split_union:
+                    n_union = T.call_extern(
+                        "int32",
+                        "qsa_compact_split_4w",
+                        T.access_ptr(blk_mask[0], "r", max_blks),
+                        num_blks,
+                        T.access_ptr(union_packed[0], "w", max_blks),
+                        T.access_ptr(union_masks[0], "w", max_blks),
+                        T.access_ptr(warp_cnts[0], "rw", nwarps),
+                    )
+                else:
+                    n_union = T.call_extern(
+                        "int32",
+                        "qsa_compact_packed_4w",
+                        T.access_ptr(blk_mask[0], "r", max_blks),
+                        num_blks,
+                        T.access_ptr(union_packed[0], "w", max_blks),
+                        T.access_ptr(warp_cnts[0], "rw", nwarps),
+                    )
+
+                T.ptx_wait_group(0)
+                T.sync_threads()
+
+                scale_log2 = T.float32(0.0625 * 1.4426950408889634)
+                if qk_f16:
+                    for r, d in T.Parallel(q_rows, 256):
+                        q[r, d] = T.cast(T.cast(q[r, d], T.float32) * scale_log2, T.float16)
+                    T.sync_threads()
+
+                T.clear(acc)
+                T.clear(denom)
+                T.fill(maximum, -3.402823466e38)
+                num_tiles = T.ceildiv(n_union, blks_per_tile)
+
+                for tile in T.serial(num_tiles):
+                    T.sync_threads()
+                    if split_union:
+                        T.call_extern(
+                            "void",
+                            "qsa_load_tile_meta_split",
+                            T.access_ptr(union_packed[0], "r", max_blks),
+                            T.access_ptr(union_masks[0], "r", max_blks),
+                            tile * blks_per_tile,
+                            n_union,
+                            blks_per_tile,
+                            all_q_bits,
+                            T.access_ptr(tile_blks[0], "w", blks_per_tile),
+                            T.access_ptr(tile_masks[0], "w", blks_per_tile),
+                            T.access_ptr(tile_all_full[0], "w", 1),
+                        )
+                    else:
+                        T.call_extern(
+                            "void",
+                            "qsa_load_tile_meta",
+                            T.access_ptr(union_packed[0], "r", max_blks),
+                            tile * blks_per_tile,
+                            n_union,
+                            blks_per_tile,
+                            all_q_bits,
+                            T.access_ptr(tile_blks[0], "w", blks_per_tile),
+                            T.access_ptr(tile_masks[0], "w", blks_per_tile),
+                            T.access_ptr(tile_all_full[0], "w", 1),
+                        )
+                    T.sync_threads()
+
+                    for j, group in T.Parallel(block_k, 32, coalesced_width=T.int32(1)):
+                        b_id = tile_blks[j // 4]
+                        tok = b_id * 4 + (j % 4)
+                        live_k = b_id >= 0 and tok < expanded_capacity
+                        T.ptx_cp_async(
+                            T.access_ptr(k[j, group * 8], "w", 8),
+                            T.access_ptr(ExpandedK[T.max(tok, 0), kh, group * 8], "r", 8),
+                            8,
+                            predicate=live_k,
+                        )
+                    T.ptx_commit_group()
+                    if not single_kv:
+                        for j, group in T.Parallel(block_k, 32, coalesced_width=T.int32(1)):
+                            b_id = tile_blks[j // 4]
+                            tok = b_id * 4 + (j % 4)
+                            live_k = b_id >= 0 and tok < expanded_capacity
+                            T.ptx_cp_async(
+                                T.access_ptr(v[j, group * 8], "w", 8),
+                                T.access_ptr(ExpandedV[T.max(tok, 0), kh, group * 8], "r", 8),
+                                8,
+                                predicate=live_k,
+                            )
+                        T.ptx_commit_group()
+                        T.ptx_wait_group(1)
+                    else:
+                        T.ptx_wait_group(0)
+                    T.sync_threads()
+
+                    if qk_f16:
+                        T.gemm(q, k, scores_f16, transpose_B=True, clear_accum=True, policy=policy)
+                    else:
+                        T.gemm(q, k, scores, transpose_B=True, clear_accum=True, policy=policy)
+                    if single_kv:
+                        T.sync_threads()
+                        for j, group in T.Parallel(block_k, 32, coalesced_width=T.int32(1)):
+                            b_id = tile_blks[j // 4]
+                            tok = b_id * 4 + (j % 4)
+                            live_k = b_id >= 0 and tok < expanded_capacity
+                            T.ptx_cp_async(
+                                T.access_ptr(v[j, group * 8], "w", 8),
+                                T.access_ptr(ExpandedV[T.max(tok, 0), kh, group * 8], "r", 8),
+                                8,
+                                predicate=live_k,
+                            )
+                        T.ptx_commit_group()
+
+                    for r in T.Parallel(q_rows):
+                        previous[r] = maximum[r]
+                    if tile_all_full[0] == 1:
+                        if qk_f16:
+                            for r, j in T.Parallel(q_rows, block_k):
+                                scores[r, j] = T.cast(scores_f16[r, j], T.float32)
+                        else:
+                            for r, j in T.Parallel(q_rows, block_k):
+                                scores[r, j] *= scale_log2
+                        T.reduce_max(scores, maximum, dim=1, clear=False)
+                        for r, j in T.Parallel(q_rows, block_k):
+                            scores[r, j] = T.exp2(scores[r, j] - maximum[r])
+                            p[r, j] = scores[r, j]
+                    else:
+                        for r, j in T.Parallel(q_rows, block_k):
+                            qi = r // 12
+                            cursor = abs_start + qi
+                            full_end = ((cursor + 1) // 4) * 4
+                            b_id = tile_blks[j // 4]
+                            tok = b_id * 4 + (j % 4)
+                            m_byte = tile_masks[j // 4]
+                            valid = b_id >= 0 and (
+                                ((T.cast(m_byte, T.int32) >> qi) & 1) != 0
+                                or (tok >= full_end and tok <= cursor)
+                            )
+                            raw_score = (
+                                T.cast(scores_f16[r, j], T.float32)
+                                if qk_f16
+                                else scores[r, j] * scale_log2
+                            )
+                            scores[r, j] = T.if_then_else(valid, raw_score, -3.402823466e38)
+                        T.reduce_max(scores, maximum, dim=1, clear=False)
+                        for r, j in T.Parallel(q_rows, block_k):
+                            scores[r, j] = T.if_then_else(
+                                scores[r, j] > T.float32(-1e30),
+                                T.exp2(scores[r, j] - maximum[r]),
+                                T.float32(0),
+                            )
+                            p[r, j] = scores[r, j]
+                    T.reduce_sum(scores, rowsum, dim=1)
+                    for r in T.Parallel(q_rows):
+                        correction[r] = T.exp2(previous[r] - maximum[r])
+                        denom[r] = denom[r] * correction[r] + rowsum[r]
+                    for r, d in T.Parallel(q_rows, 256):
+                        acc[r, d] *= correction[r]
+                    T.ptx_wait_group(0)
+                    T.sync_threads()
+                    T.gemm(p, v, acc, policy=policy)
+
                 for r, d in T.Parallel(q_rows, 256):
                     qi = r // 12
                     hi = r % 12
-                    if q_start + qi < m and abs_start + qi < dense_limit:
-                        Out[q_start + qi, kh * 12 + hi, 0, d] = acc[r, d]
-                for r in T.Parallel(q_rows):
-                    qi = r // 12
-                    hi = r % 12
-                    if q_start + qi < m and abs_start + qi < dense_limit:
-                        Max[q_start + qi, kh * 12 + hi, 0] = maximum[r]
-                        Den[q_start + qi, kh * 12 + hi, 0] = denom[r]
+                    if r < live_q_rows and q_start + qi < m and abs_start + qi >= min_position:
+                        Output[q_start + qi, kh * 12 + hi, d] = (
+                            acc[r, d]
+                            / T.max(denom[r], T.float32(1e-30))
+                            / (
+                                T.float32(1.0)
+                                + T.exp(-T.cast(Gate[q_start + qi, kh * 12 + hi, d], T.float32))
+                            )
+                        )
 
-    return dense_causal_qsa
+    return sparse_qsa_blockq_fused_gate

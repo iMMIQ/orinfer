@@ -73,6 +73,33 @@ impl ModelRuntime {
         }
         self.read_controls(output, count)
     }
+
+    pub(super) fn read_sampling_output_and_controls(
+        &self,
+        output: &str,
+        rows: usize,
+        slots: &[usize],
+        names: [&str; 2],
+    ) -> Result<(Vec<u32>, Vec<[i32; 2]>)> {
+        let count = rows * 2;
+        let (samples, controls) = self
+            .execution
+            .read_controls_and_sequence_controls(output, count, slots, names)?;
+        if !samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|pair| pair[1] == SAMPLING_NEEDS_RADIX)
+        {
+            return Ok((samples, controls));
+        }
+        self.execution.submit_program_rows(
+            "sampling_rows_fallback",
+            rows,
+            ExecutionPhase::Decode,
+        )?;
+        Ok((self.read_controls(output, count)?, controls))
+    }
 }
 
 pub(super) fn validate_output(values: &[u32], vocab: usize) -> Result<u32> {
@@ -112,14 +139,16 @@ pub(super) fn inputs(
         .iter()
         .filter(|(id, _)| **id < vocab as u32)
         .collect();
-    result.push((
-        "BiasIds",
-        ids(&bias.iter().map(|(id, _)| **id).collect::<Vec<_>>()),
-    ));
-    result.push((
-        "BiasValues",
-        bias.iter().flat_map(|(_, v)| v.to_le_bytes()).collect(),
-    ));
+    if !bias.is_empty() {
+        result.push((
+            "BiasIds",
+            ids(&bias.iter().map(|(id, _)| **id).collect::<Vec<_>>()),
+        ));
+        result.push((
+            "BiasValues",
+            bias.iter().flat_map(|(_, v)| v.to_le_bytes()).collect(),
+        ));
+    }
     if let Some(mask) = mask {
         result.push(("Mask", ids(&padded_mask(mask, vocab))));
     }

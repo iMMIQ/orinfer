@@ -152,7 +152,7 @@ impl ModelRuntime {
                         false,
                     );
                     let rem_s = (budget_s - at.elapsed().as_secs_f64()).max(0.);
-                    let mut fit = ((rem_s * 0.90) / stage_est.max(0.0005)).floor() as usize;
+                    let mut fit = ((rem_s * 0.96) / stage_est.max(0.0005)).floor() as usize;
                     if !self
                         .prefill_costs
                         .has_stage(chunk, req.offset + chunk, false)
@@ -222,7 +222,7 @@ impl ModelRuntime {
                 - before.sequence_capture_s;
             let stage_s = (began.elapsed().as_secs_f64() - cold).max(0.000001);
             let observed = if executed_stages > 1 {
-                (stage_s / executed_stages as f64) * 1.15
+                (stage_s / executed_stages as f64) * 1.04
             } else {
                 stage_s
             };

@@ -457,21 +457,28 @@ impl ModelRuntime {
             }
             let allow_evict = checkpoint.allows_eviction(adjacent);
             // Reclaim before allocating so capture itself respects the budget,
-            // including shared blocks pinned by the pending checkpoint.
+            // including shared blocks pinned by the pending checkpoint. Defer
+            // releasing evicted snapshots into snapshot_recycling so matching
+            // cuMemAlloc slabs are reused in-place without nvmap free+alloc.
+            let mut recycled = Vec::new();
             while admission != Admission::Ready {
-                if !(allow_evict && self.evict_prefix(Some(context))?) {
+                if !(allow_evict && self.evict_prefix_deferred(Some(context), &mut recycled)?) {
+                    drop(recycled);
+                    let _ = self.execution.collect_snapshots();
                     return Err("Prefix budget planning failure".into());
                 }
                 admission = self.prefix_cache.device.admission(&plan, plan.new_bytes);
             }
             let snapshot = loop {
-                if let Some(s) = self.execution.snapshot(&plan)? {
+                if let Some(s) = self.execution.snapshot_recycling(&plan, &mut recycled)? {
                     break Some(s);
                 }
-                if !(allow_evict && self.evict_prefix(Some(context))?) {
+                if !(allow_evict && self.evict_prefix_deferred(Some(context), &mut recycled)?) {
                     break None;
                 }
             };
+            drop(recycled);
+            self.execution.collect_snapshots()?;
             if let Some(snapshot) = snapshot {
                 let fitting = self.prefix_cache.device.admission(&snapshot, 0);
                 if fitting == Admission::Ready || (fitting == Admission::Reclaim && allow_evict) {
@@ -511,6 +518,7 @@ impl ModelRuntime {
                     );
                     context.parent = Some((false, id));
                     context.statistics.checkpoints_stored += 1;
+                    self.prefill_costs.observe_store(at.elapsed().as_secs_f64());
                 } else {
                     self.execution.release_snapshot(snapshot)?;
                     if !adjacent {
@@ -633,6 +641,18 @@ impl ModelRuntime {
         }
     }
     pub(super) fn evict_prefix(&mut self, context: Option<&mut Context>) -> Result<bool> {
+        let mut recycled = Vec::new();
+        let evicted = self.evict_prefix_deferred(context, &mut recycled)?;
+        for source in recycled {
+            self.execution.release_snapshot(source)?;
+        }
+        Ok(evicted)
+    }
+    fn evict_prefix_deferred(
+        &mut self,
+        context: Option<&mut Context>,
+        recycled: &mut Vec<crate::backend::snapshot::Snapshot>,
+    ) -> Result<bool> {
         let Some(id) = (if context.is_some() {
             self.prefix_cache.device.victim_for_capture(|id| {
                 self.reserved_requests
@@ -678,7 +698,7 @@ impl ModelRuntime {
         } else {
             entry.snapshot
         };
-        self.execution.release_snapshot(source)?;
+        recycled.push(source);
         context.statistics.evictions += 1;
         Ok(true)
     }

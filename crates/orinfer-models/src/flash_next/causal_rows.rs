@@ -69,16 +69,21 @@ pub(super) fn register(m: &mut Manifest) {
 }
 
 pub(super) fn configure(m: &mut Manifest) -> Result<()> {
+    let target_cap = m.batch_layout.as_ref().map_or(512, |l| l.segment_tokens);
     let mut entries = Vec::new();
     for name in m.programs.keys() {
         if name.starts_with("causal_rows/") || name == "mtp_restore" {
             entries.push((
                 name.clone(),
-                if name.contains("/verify/") || name.contains("/restore/") || name == "mtp_restore"
+                if name == "causal_rows/draft" {
+                    512
+                } else if name.contains("/verify/")
+                    || name.contains("/restore/")
+                    || name == "mtp_restore"
                 {
                     8
                 } else {
-                    512
+                    target_cap
                 },
             ));
         }

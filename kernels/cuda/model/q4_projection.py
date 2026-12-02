@@ -8,7 +8,14 @@ weights without group scale operations inside the dot-product loop.
 import tilelang.language as T
 from orinfer_build.compiler.cuda.common import orin_jit
 from kernels.shared.rows import row_count
-from kernels.cuda.model.integer_core import dp4a, tensor_core_tiles, tile_coordinates
+from kernels.cuda.model.integer_core import (
+    DP4A_SOURCE,
+    dp4a,
+    rescale,
+    swiglu,
+    tensor_core_tiles,
+    tile_coordinates,
+)
 
 
 MAGNITUDES = (3, 10, 19, 31, 46, 67, 93, 127)
@@ -205,5 +212,507 @@ def unpack_q4(N: int, K: int, magnitudes=MAGNITUDES):
                         T.call_pure_extern("uint32", "q4_decode", T.cast(W[n, k], T.uint32)),
                         T.int32,
                     )
+
+    return main
+
+
+def _q4_vec4_source(magnitudes=MAGNITUDES):
+    return (
+        DP4A_SOURCE
+        + decode_source(magnitudes)
+        + r"""
+__device__ __forceinline__ void q4_dp4a_vec8_multi(
+    const void* __restrict__ a_base, int row_stride_bytes, int m_live,
+    const void* __restrict__ w_ptr, int* acc_arr
+) {
+    uint4 wv = *reinterpret_cast<const uint4*>(w_ptr);
+    unsigned d0 = q4_decode(wv.x & 0xffffu);
+    unsigned d1 = q4_decode(wv.x >> 16);
+    unsigned d2 = q4_decode(wv.y & 0xffffu);
+    unsigned d3 = q4_decode(wv.y >> 16);
+    unsigned d4 = q4_decode(wv.z & 0xffffu);
+    unsigned d5 = q4_decode(wv.z >> 16);
+    unsigned d6 = q4_decode(wv.w & 0xffffu);
+    unsigned d7 = q4_decode(wv.w >> 16);
+    const char* ap = reinterpret_cast<const char*>(a_base);
+    #pragma unroll
+    for (int r = 0; r < m_live; ++r) {
+        const char* rp = ap + r * row_stride_bytes;
+        uint4 a0 = *reinterpret_cast<const uint4*>(rp);
+        uint4 a1 = *reinterpret_cast<const uint4*>(rp + 16);
+        int acc = acc_arr[r];
+        acc = __dp4a(static_cast<int>(a0.x), static_cast<int>(d0), acc);
+        acc = __dp4a(static_cast<int>(a0.y), static_cast<int>(d1), acc);
+        acc = __dp4a(static_cast<int>(a0.z), static_cast<int>(d2), acc);
+        acc = __dp4a(static_cast<int>(a0.w), static_cast<int>(d3), acc);
+        acc = __dp4a(static_cast<int>(a1.x), static_cast<int>(d4), acc);
+        acc = __dp4a(static_cast<int>(a1.y), static_cast<int>(d5), acc);
+        acc = __dp4a(static_cast<int>(a1.z), static_cast<int>(d6), acc);
+        acc = __dp4a(static_cast<int>(a1.w), static_cast<int>(d7), acc);
+        acc_arr[r] = acc;
+    }
+}
+__device__ __forceinline__ int q4_wsum_i32(int v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 16);
+    v += __shfl_xor_sync(0xffffffffu, v, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v;
+}
+"""
+    )
+
+
+@orin_jit(pass_configs={"tl.disable_thread_storage_sync": True})
+def q4_dp4a_vec4(
+    M,
+    N,
+    K,
+    block_m=1,
+    block_n=16,
+    output_dtype="float32",
+    magnitudes=MAGNITUDES,
+    *,
+    dynamic_rows=False,
+):
+    """Vectorized uint4-load Q4 DP4A projection for single-token high-N GEMVs (e.g. LM head)."""
+    validate_shape(M, N, K)
+    if block_m not in (1, 2, 3, 4) or block_n not in (8, 16):
+        raise ValueError("Invalid Q4 vec4 DP4A tile")
+    m_sym = row_count(M, dynamic_rows)
+    per_warp = block_n // 4
+    k_chunks = K // 32
+    source = _q4_vec4_source(magnitudes)
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((m_sym, K), T.int8),
+        W: T.Tensor((N, K // 4), T.uint16),
+        S: T.Tensor((N,), T.float16),
+        AS: T.Tensor((m_sym,), T.float16),
+        Out: T.Tensor((m_sym, N), output_dtype),
+    ):
+        with T.Kernel(T.ceildiv(N, block_n), T.ceildiv(m_sym, block_m), threads=128) as (bx, by):
+            T.import_source(source)
+            tid = T.get_thread_binding()
+            warp = tid // 32
+            lane = tid % 32
+            row0 = by * block_m
+            m_live = T.min(block_m, m_sym - row0)
+            for p in T.unroll(per_warp):
+                col = bx * block_n + warp * per_warp + p
+                if col < N:
+                    acc = T.alloc_local((block_m,), T.int32)
+                    for r in T.unroll(block_m):
+                        acc[r] = 0
+                    for step in T.unroll(T.ceildiv(k_chunks, 32)):
+                        ck = step * 32 + lane
+                        if ck < k_chunks:
+                            T.call_extern(
+                                "void",
+                                "q4_dp4a_vec8_multi",
+                                T.access_ptr(A[row0, ck * 32], "r", 32),
+                                K,
+                                m_live,
+                                T.access_ptr(W[col, ck * 8], "r", 8),
+                                T.access_ptr(acc[0], "rw", block_m),
+                            )
+                    ws = T.cast(S[col], T.float32)
+                    for r in T.unroll(block_m):
+                        tot = T.call_extern("int32", "q4_wsum_i32", acc[r])
+                        if lane == 0 and r < m_live:
+                            Out[row0 + r, col] = rescale(tot, ws, T.cast(AS[row0 + r], T.float32))
+
+    return main
+
+
+@orin_jit
+def q4_projection_swiz(
+    M,
+    N,
+    K,
+    block_m=128,
+    block_n=128,
+    block_k=64,
+    stages=3,
+    group_m=4,
+    threads=128,
+    output_dtype="float16",
+    magnitudes=MAGNITUDES,
+    *,
+    dynamic_rows=True,
+):
+    """Direct TileLang-swizzled pipelined W4A8 INT8 Tensor Core GEMM (bit-exact with unpack+i8)."""
+    validate_shape(M, N, K)
+    if (
+        block_m not in (64, 128)
+        or block_n not in (64, 128)
+        or block_k not in (64, 128)
+        or N % block_n
+        or K % block_k
+        or stages not in (2, 3)
+        or group_m not in (1, 2, 4, 8)
+    ):
+        raise ValueError("Invalid swizzled Q4 projection tile")
+    m_sym = row_count(M, dynamic_rows)
+    tiles_m = T.ceildiv(m_sym, block_m)
+    tiles_n = N // block_n
+    source = decode_source(magnitudes)
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((m_sym, K), T.int8),
+        W: T.Tensor((N, K // 4), T.uint16),
+        S: T.Tensor((N,), T.float16),
+        AS: T.Tensor((m_sym,), T.float16),
+        Out: T.Tensor((m_sym, N), output_dtype),
+    ):
+        with T.Kernel(tiles_m * tiles_n, threads=threads) as pid:
+            T.import_source(source)
+            by, bx = tile_coordinates(pid, tiles_m, tiles_n, group_m)
+            a = T.alloc_shared((block_m, block_k), T.int8)
+            wp = T.alloc_shared((block_n, block_k // 4), T.uint16)
+            w = T.alloc_shared((block_n, block_k), T.int8)
+            acc = T.alloc_fragment((block_m, block_n), T.int32)
+            ws = T.alloc_fragment((block_n,), T.float32)
+            ts = T.alloc_fragment((block_m,), T.float32)
+            for j in T.Parallel(block_n):
+                ws[j] = T.cast(S[bx * block_n + j], T.float32)
+            for i in T.Parallel(block_m):
+                ts[i] = T.if_then_else(
+                    by * block_m + i < m_sym,
+                    T.cast(AS[T.min(by * block_m + i, m_sym - 1)], T.float32),
+                    0.0,
+                )
+            T.clear(acc)
+            for kg in T.Pipelined(K // block_k, num_stages=stages):
+                T.copy(A[by * block_m, kg * block_k], a)
+                T.copy(W[bx * block_n, kg * (block_k // 4)], wp)
+                dec = T.alloc_fragment((block_n, block_k // 4), T.uint32)
+                for j, k in T.Parallel(block_n, block_k // 4):
+                    dec[j, k] = T.call_pure_extern(
+                        "uint32", "q4_decode", T.cast(wp[j, k], T.uint32)
+                    )
+                for j, k in T.Parallel(block_n, block_k):
+                    w[j, k] = T.cast((dec[j, k // 4] >> ((k % 4) * 8)) & 255, T.int8)
+                T.gemm(a, w, acc, transpose_B=True)
+            for i, j in T.Parallel(block_m, block_n):
+                if by * block_m + i < m_sym:
+                    Out[by * block_m + i, bx * block_n + j] = rescale(acc[i, j], ws[j], ts[i])
+
+    return main
+
+
+@orin_jit
+def q4_swiglu_gemv(
+    M,
+    N,
+    K,
+    BN=16,
+    output_dtype="float16",
+    magnitudes=MAGNITUDES,
+    *,
+    dynamic_rows=False,
+    block_m=None,
+):
+    """Fused Q4 gate+up DP4A projection + SwiGLU for small-batch decode."""
+    validate_shape(M, N, K)
+    BM = min(M, 8) if block_m is None else block_m
+    if type(BM) is not int or not 1 <= BM <= 8 or BN not in (4, 8, 16):
+        raise ValueError("Q4 SwiGLU DP4A requires BM=1..8 and BN=4/8/16")
+    M = row_count(M, dynamic_rows)
+    source = decode_source(magnitudes)
+    project = dp4a(M, N, K, BM, BN, codec="q4", source=source, dual=True)
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K // 4), T.int32),
+        W: T.Tensor((N, K // 4), T.uint16),
+        U: T.Tensor((N, K // 4), T.uint16),
+        WS: T.Tensor((N,), T.float16),
+        US: T.Tensor((N,), T.float16),
+        AS: T.Tensor((M,), T.float16),
+        Out: T.Tensor((M, N), output_dtype),
+    ):
+        with T.Kernel(T.ceildiv(N, BN), T.ceildiv(M, BM), threads=128) as (bx, by):
+            project(A, W, U, WS, US, AS, Out, by, bx)
+
+    return main
+
+
+@orin_jit
+def q4_swiglu_projection(
+    M,
+    N,
+    K,
+    BN=64,
+    BK=128,
+    output_dtype="float16",
+    magnitudes=MAGNITUDES,
+    *,
+    block_m=16,
+    dynamic_rows=False,
+    stages=2,
+    group_m=0,
+):
+    """Fused Q4 gate+up Tensor Core projection + SwiGLU."""
+    validate_shape(M, N, K)
+    if BN not in (32, 64, 128) or BK % 128 or K % BK:
+        raise ValueError("Invalid Q4 SwiGLU Tensor Core tile")
+    if block_m not in (8, 16, 32, 64, 128):
+        raise ValueError("Invalid Q4 SwiGLU row tile")
+    if type(stages) is not int or stages not in (1, 2):
+        raise ValueError("Invalid Q4 SwiGLU pipeline depth")
+    BM = block_m
+    M = row_count(M, dynamic_rows)
+    threads = 64 if BN == 32 else 128
+    source = decode_source(magnitudes)
+    tiles, project = tensor_core_tiles(
+        M, N, K, BM, BN, BK, stages=stages, codec="q4", source=source, dual=True, cache_scales=True
+    )
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), T.int8),
+        W: T.Tensor((N, K // 4), T.uint16),
+        U: T.Tensor((N, K // 4), T.uint16),
+        WS: T.Tensor((N,), T.float16),
+        US: T.Tensor((N,), T.float16),
+        AS: T.Tensor((M,), T.float16),
+        Out: T.Tensor((M, N), output_dtype),
+    ):
+        if group_m:
+            with T.Kernel(tiles * T.ceildiv(N, BN), threads=threads) as pid:
+                by, bx = tile_coordinates(pid, tiles, T.ceildiv(N, BN), group_m)
+                project(A, W, U, WS, US, AS, Out, by, bx)
+        else:
+            with T.Kernel(tiles, T.ceildiv(N, BN), threads=threads) as (by, bx):
+                project(A, W, U, WS, US, AS, Out, by, bx)
+
+    return main
+
+
+@orin_jit
+def q4_swiglu_swiz(
+    M,
+    N,
+    K,
+    block_m=128,
+    block_n=64,
+    block_k=64,
+    stages=2,
+    group_m=4,
+    threads=128,
+    output_dtype="float16",
+    magnitudes=MAGNITUDES,
+    *,
+    dynamic_rows=True,
+):
+    """Pipelined swizzled fused Q4 gate+up+SwiGLU for prefill."""
+    validate_shape(M, N, K)
+    if (
+        block_m not in (64, 128)
+        or block_n not in (64, 128)
+        or block_k not in (64, 128)
+        or N % block_n
+        or K % block_k
+        or stages not in (2, 3)
+        or group_m not in (1, 2, 4, 8)
+    ):
+        raise ValueError("Invalid swizzled Q4 SwiGLU tile")
+    m_sym = row_count(M, dynamic_rows)
+    tiles_m = T.ceildiv(m_sym, block_m)
+    tiles_n = N // block_n
+    source = decode_source(magnitudes)
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((m_sym, K), T.int8),
+        W: T.Tensor((N, K // 4), T.uint16),
+        U: T.Tensor((N, K // 4), T.uint16),
+        WS: T.Tensor((N,), T.float16),
+        US: T.Tensor((N,), T.float16),
+        AS: T.Tensor((m_sym,), T.float16),
+        Out: T.Tensor((m_sym, N), output_dtype),
+    ):
+        with T.Kernel(tiles_m * tiles_n, threads=threads) as pid:
+            T.import_source(source)
+            by, bx = tile_coordinates(pid, tiles_m, tiles_n, group_m)
+            a = T.alloc_shared((block_m, block_k), T.int8)
+            wp = T.alloc_shared((block_n, block_k // 4), T.uint16)
+            up_p = T.alloc_shared((block_n, block_k // 4), T.uint16)
+            w = T.alloc_shared((block_n, block_k), T.int8)
+            acc = T.alloc_fragment((block_m, block_n), T.int32)
+            up_acc = T.alloc_fragment((block_m, block_n), T.int32)
+            ws = T.alloc_fragment((block_n,), T.float32)
+            us = T.alloc_fragment((block_n,), T.float32)
+            ts = T.alloc_fragment((block_m,), T.float32)
+            for j in T.Parallel(block_n):
+                ws[j] = T.cast(WS[bx * block_n + j], T.float32)
+                us[j] = T.cast(US[bx * block_n + j], T.float32)
+            for i in T.Parallel(block_m):
+                ts[i] = T.if_then_else(
+                    by * block_m + i < m_sym,
+                    T.cast(AS[T.min(by * block_m + i, m_sym - 1)], T.float32),
+                    0.0,
+                )
+            T.clear(acc)
+            T.clear(up_acc)
+            for kg in T.Pipelined(K // block_k, num_stages=stages):
+                T.copy(A[by * block_m, kg * block_k], a)
+                T.copy(W[bx * block_n, kg * (block_k // 4)], wp)
+                T.copy(U[bx * block_n, kg * (block_k // 4)], up_p)
+                dec = T.alloc_fragment((block_n, block_k // 4), T.uint32)
+                for j, k in T.Parallel(block_n, block_k // 4):
+                    dec[j, k] = T.call_pure_extern(
+                        "uint32", "q4_decode", T.cast(wp[j, k], T.uint32)
+                    )
+                for j, k in T.Parallel(block_n, block_k):
+                    w[j, k] = T.cast((dec[j, k // 4] >> ((k % 4) * 8)) & 255, T.int8)
+                T.gemm(a, w, acc, transpose_B=True)
+                for j, k in T.Parallel(block_n, block_k // 4):
+                    dec[j, k] = T.call_pure_extern(
+                        "uint32", "q4_decode", T.cast(up_p[j, k], T.uint32)
+                    )
+                for j, k in T.Parallel(block_n, block_k):
+                    w[j, k] = T.cast((dec[j, k // 4] >> ((k % 4) * 8)) & 255, T.int8)
+                T.gemm(a, w, up_acc, transpose_B=True)
+            for i, j in T.Parallel(block_m, block_n):
+                if by * block_m + i < m_sym:
+                    g = rescale(acc[i, j], ws[j], ts[i])
+                    v = rescale(up_acc[i, j], us[j], ts[i])
+                    Out[by * block_m + i, bx * block_n + j] = swiglu(g, v)
+
+    return main
+
+
+def _q4_swiglu_vec4_source(magnitudes=MAGNITUDES):
+    return (
+        DP4A_SOURCE
+        + decode_source(magnitudes)
+        + r"""
+__device__ __forceinline__ void q4_swiglu_dp4a_vec8_multi(
+    const void* __restrict__ a_base, int row_stride_bytes, int m_live,
+    const void* __restrict__ w_ptr, const void* __restrict__ u_ptr,
+    int* acc_w, int* acc_u
+) {
+    uint4 wv = *reinterpret_cast<const uint4*>(w_ptr);
+    uint4 uv = *reinterpret_cast<const uint4*>(u_ptr);
+    unsigned dw0 = q4_decode(wv.x & 0xffffu), dw1 = q4_decode(wv.x >> 16);
+    unsigned dw2 = q4_decode(wv.y & 0xffffu), dw3 = q4_decode(wv.y >> 16);
+    unsigned dw4 = q4_decode(wv.z & 0xffffu), dw5 = q4_decode(wv.z >> 16);
+    unsigned dw6 = q4_decode(wv.w & 0xffffu), dw7 = q4_decode(wv.w >> 16);
+    unsigned du0 = q4_decode(uv.x & 0xffffu), du1 = q4_decode(uv.x >> 16);
+    unsigned du2 = q4_decode(uv.y & 0xffffu), du3 = q4_decode(uv.y >> 16);
+    unsigned du4 = q4_decode(uv.z & 0xffffu), du5 = q4_decode(uv.z >> 16);
+    unsigned du6 = q4_decode(uv.w & 0xffffu), du7 = q4_decode(uv.w >> 16);
+    const char* ap = reinterpret_cast<const char*>(a_base);
+    #pragma unroll
+    for (int r = 0; r < m_live; ++r) {
+        const char* rp = ap + r * row_stride_bytes;
+        uint4 a0 = *reinterpret_cast<const uint4*>(rp);
+        uint4 a1 = *reinterpret_cast<const uint4*>(rp + 16);
+        int aw = acc_w[r], au = acc_u[r];
+        aw = __dp4a(static_cast<int>(a0.x), static_cast<int>(dw0), aw);
+        au = __dp4a(static_cast<int>(a0.x), static_cast<int>(du0), au);
+        aw = __dp4a(static_cast<int>(a0.y), static_cast<int>(dw1), aw);
+        au = __dp4a(static_cast<int>(a0.y), static_cast<int>(du1), au);
+        aw = __dp4a(static_cast<int>(a0.z), static_cast<int>(dw2), aw);
+        au = __dp4a(static_cast<int>(a0.z), static_cast<int>(du2), au);
+        aw = __dp4a(static_cast<int>(a0.w), static_cast<int>(dw3), aw);
+        au = __dp4a(static_cast<int>(a0.w), static_cast<int>(du3), au);
+        aw = __dp4a(static_cast<int>(a1.x), static_cast<int>(dw4), aw);
+        au = __dp4a(static_cast<int>(a1.x), static_cast<int>(du4), au);
+        aw = __dp4a(static_cast<int>(a1.y), static_cast<int>(dw5), aw);
+        au = __dp4a(static_cast<int>(a1.y), static_cast<int>(du5), au);
+        aw = __dp4a(static_cast<int>(a1.z), static_cast<int>(dw6), aw);
+        au = __dp4a(static_cast<int>(a1.z), static_cast<int>(du6), au);
+        aw = __dp4a(static_cast<int>(a1.w), static_cast<int>(dw7), aw);
+        au = __dp4a(static_cast<int>(a1.w), static_cast<int>(du7), au);
+        acc_w[r] = aw;
+        acc_u[r] = au;
+    }
+}
+__device__ __forceinline__ int q4sw_wsum_i32(int v) {
+    v += __shfl_xor_sync(0xffffffffu, v, 16);
+    v += __shfl_xor_sync(0xffffffffu, v, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    return v;
+}
+"""
+    )
+
+
+@orin_jit(pass_configs={"tl.disable_thread_storage_sync": True})
+def q4_swiglu_dp4a_vec4(
+    M,
+    N,
+    K,
+    block_m=4,
+    block_n=8,
+    output_dtype="float16",
+    magnitudes=MAGNITUDES,
+    *,
+    dynamic_rows=True,
+):
+    """Vectorized uint4-load fused Q4 gate+up DP4A SwiGLU for small-batch decode."""
+    validate_shape(M, N, K)
+    if block_m not in (1, 2, 3, 4, 8) or block_n not in (8, 16):
+        raise ValueError("Invalid Q4 SwiGLU vec4 DP4A tile")
+    m_sym = row_count(M, dynamic_rows)
+    per_warp = block_n // 4
+    k_chunks = K // 32
+    source = _q4_swiglu_vec4_source(magnitudes)
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((m_sym, K), T.int8),
+        W: T.Tensor((N, K // 4), T.uint16),
+        U: T.Tensor((N, K // 4), T.uint16),
+        WS: T.Tensor((N,), T.float16),
+        US: T.Tensor((N,), T.float16),
+        AS: T.Tensor((m_sym,), T.float16),
+        Out: T.Tensor((m_sym, N), output_dtype),
+    ):
+        with T.Kernel(T.ceildiv(N, block_n), T.ceildiv(m_sym, block_m), threads=128) as (bx, by):
+            T.import_source(source)
+            tid = T.get_thread_binding()
+            warp = tid // 32
+            lane = tid % 32
+            row0 = by * block_m
+            m_live = T.min(block_m, m_sym - row0)
+            for p in T.unroll(per_warp):
+                col = bx * block_n + warp * per_warp + p
+                if col < N:
+                    acc_w = T.alloc_local((block_m,), T.int32)
+                    acc_u = T.alloc_local((block_m,), T.int32)
+                    for r in T.unroll(block_m):
+                        acc_w[r] = 0
+                        acc_u[r] = 0
+                    for step in T.unroll(T.ceildiv(k_chunks, 32)):
+                        ck = step * 32 + lane
+                        if ck < k_chunks:
+                            T.call_extern(
+                                "void",
+                                "q4_swiglu_dp4a_vec8_multi",
+                                T.access_ptr(A[row0, ck * 32], "r", 32),
+                                K,
+                                m_live,
+                                T.access_ptr(W[col, ck * 8], "r", 8),
+                                T.access_ptr(U[col, ck * 8], "r", 8),
+                                T.access_ptr(acc_w[0], "rw", block_m),
+                                T.access_ptr(acc_u[0], "rw", block_m),
+                            )
+                    ws = T.cast(WS[col], T.float32)
+                    us = T.cast(US[col], T.float32)
+                    for r in T.unroll(block_m):
+                        tw = T.call_extern("int32", "q4sw_wsum_i32", acc_w[r])
+                        tu = T.call_extern("int32", "q4sw_wsum_i32", acc_u[r])
+                        if lane == 0 and r < m_live:
+                            asc = T.cast(AS[row0 + r], T.float32)
+                            Out[row0 + r, col] = swiglu(rescale(tw, ws, asc), rescale(tu, us, asc))
 
     return main

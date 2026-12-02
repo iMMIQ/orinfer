@@ -462,7 +462,7 @@ mod graph_cache_tests {
         let mut cache = crate::backend::cuda::executor::BatchGraphCache::new();
         let large = BATCH_GRAPH_NODES * 2 / 3;
         let small = BATCH_GRAPH_NODES / 4;
-        let remaining = 49_152 - large - small;
+        let remaining = BATCH_GRAPH_NODES - large - small;
         cache.insert(vec![(2, 1)].into(), (ptr::null_mut(), 8, large));
         cache.insert(vec![(0, 1)].into(), (ptr::null_mut(), 3, small));
         assert_eq!(batch_graph_victim(&cache, remaining), None);
@@ -476,15 +476,15 @@ mod graph_cache_tests {
             Some(vec![(2, 1)].into())
         );
         cache.remove(&vec![(0, 1)].into());
-        assert_eq!(batch_graph_victim(&cache, 49_152 - large), None);
+        assert_eq!(batch_graph_victim(&cache, BATCH_GRAPH_NODES - large), None);
     }
     #[test]
     fn entry_limit_bounds_small_graphs() {
-        let mut cache: crate::backend::cuda::executor::BatchGraphCache = (0..48)
+        let mut cache: crate::backend::cuda::executor::BatchGraphCache = (0..BATCH_GRAPH_ENTRIES)
             .map(|slot| (vec![(slot, 1)].into(), (ptr::null_mut(), slot as u64, 1)))
             .collect();
         assert_eq!(batch_graph_victim(&cache, 1), Some(vec![(0, 1)].into()));
-        cache.remove(&vec![(47, 1)].into());
+        cache.remove(&vec![(BATCH_GRAPH_ENTRIES - 1, 1)].into());
         assert_eq!(batch_graph_victim(&cache, 1), None);
     }
     #[test]

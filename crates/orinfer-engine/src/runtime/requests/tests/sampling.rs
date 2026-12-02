@@ -329,10 +329,22 @@ fn validate_sampled_lookup_requests() {
 
     let mut requests = start(&mut model);
     assert!(requests.iter().all(|r| r.warm.tokens + 1 == r.input.len()));
-    // Selection only: a committed suffix has a confident seven-token copy.
-    // Restore the real history before dispatching any GPU work.
-    let history = (1..=15).chain(1..=8).collect();
-    let original = std::mem::replace(&mut requests[0].core.history, history);
+    // Selection only: only lane 0 has a confident seven-token copy; give other
+    // lanes non-repeating synthetic histories so fixture prompts cannot trigger
+    // extra matches before restoring all real histories prior to GPU dispatch.
+    let originals: Vec<_> = requests
+        .iter_mut()
+        .enumerate()
+        .map(|(lane, req)| {
+            let synthetic: Vec<u32> = if lane == 0 {
+                (1..=15).chain(1..=8).collect()
+            } else {
+                let base = (lane as u32 + 1) * 1000;
+                (base..base + 23).collect()
+            };
+            std::mem::replace(&mut req.core.history, synthetic)
+        })
+        .collect();
     for owners in 1..=4 {
         for (policy, target_tpot_ms, expected) in [
             (scheduler::Policy::Latency, 2000., true),
@@ -377,7 +389,9 @@ fn validate_sampled_lookup_requests() {
             }
         }
     }
-    requests[0].core.history = original;
+    for (req, original) in requests.iter_mut().zip(originals) {
+        req.core.history = original;
+    }
     for request in &mut requests {
         request.prompt_lookup = Default::default();
     }
@@ -415,6 +429,7 @@ fn validate_sampled_lookup_requests() {
                 LookupChoice {
                     ordinary: other,
                     proposals,
+                    bumped: Default::default(),
                 },
                 &mut steps,
                 &mut || {},

@@ -593,6 +593,50 @@ def expert_histogram_local(M, E=512, K=10, block=1024, dynamic_rows=False):
 
 
 @orin_jit
+def expert_histogram_local_smem(M, E=512, K=10, block=1024, dynamic_rows=False):
+    """SMEM-staged deterministic local histogram: bit-exact Partial and Slots."""
+    if (
+        any(type(x) is not int or x <= 0 for x in (M, E, K, block))
+        or K > E
+        or E % 256
+        or block not in (512, 1024, 2048)
+    ):
+        raise ValueError("Invalid SMEM segmented MoE histogram geometry")
+    M = row_count(M, dynamic_rows)
+    segments = (M * K + block - 1) // block
+    count = M
+
+    @T.prim_func
+    def main(
+        IDs: T.Tensor((M, K), T.int32),
+        Partial: T.Tensor((E, segments), T.int32),
+        Slots: T.Tensor((M, K), T.int32),
+    ):
+        with T.Kernel(segments, threads=256) as segment:
+            tid = T.get_thread_binding()
+            smem_ids = T.alloc_shared((block,), T.int32)
+            base = segment * block
+            total = count * K
+            for step in T.unroll(block // 256):
+                j = step * 256 + tid
+                idx = base + j
+                smem_ids[j] = T.if_then_else(idx < total, IDs[idx // K, idx % K], -1)
+            T.sync_threads()
+            for ep in T.unroll(E // 256):
+                expert = ep * 256 + tid
+                cnt = T.alloc_local((1,), T.int32)
+                cnt[0] = 0
+                for j in T.serial(block):
+                    if smem_ids[j] == expert:
+                        idx = base + j
+                        Slots[idx // K, idx % K] = cnt[0]
+                        cnt[0] += 1
+                Partial[expert, segment] = cnt[0]
+
+    return main
+
+
+@orin_jit
 def expert_histogram_offsets(M, E=512, K=10, block=1024, dynamic_rows=False):
     if (
         any(type(x) is not int or x <= 0 for x in (M, E, K, block))

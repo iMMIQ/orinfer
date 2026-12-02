@@ -110,13 +110,7 @@ pub(super) async fn start(settings: &Settings) -> Result<Worker> {
                         // mapping, packet plans and module loading: measured
                         // ~0.6s of extra first-prompt TTFT on Flash Next.
                         let warm_started = Instant::now();
-                        let greedy = orinfer_engine::sampling::Options {
-                            temperature: 0.0,
-                            ..Default::default()
-                        };
-                        if let Err(error) =
-                            loaded.model.generate(&[0], 1, &greedy, || false, |_| true)
-                        {
+                        if let Err(error) = loaded.model.warmup_serving(scheduler.max_active) {
                             let message = format!("Model warmup failed: {error}");
                             worker_lifecycle.fail(
                                 orinfer_engine::error::EngineError::take(message.clone(), true),

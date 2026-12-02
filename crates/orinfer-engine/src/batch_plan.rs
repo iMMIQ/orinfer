@@ -231,6 +231,37 @@ impl BatchPlanCache {
         Ok(())
     }
 
+    pub(crate) fn prepare_batch_inputs(
+        &self,
+        items: &[(&str, &[u32], &[u32])],
+        mut upload: impl FnMut(usize, &str, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        for &(program, tokens, history) in items {
+            if !(1..=4096).contains(&tokens.len()) || history.len() > 262144 || program.len() > 256
+            {
+                return Err("Invalid model input preparation extent".into());
+            }
+        }
+        let batch_uploads = self.adapter.prepare_batch(items)?;
+        if batch_uploads.len() != items.len() {
+            return Err("Batch input preparation length mismatch".into());
+        }
+        for (idx, uploads) in batch_uploads.into_iter().enumerate() {
+            let mut seen = BTreeSet::new();
+            if uploads.len() > 16
+                || uploads
+                    .iter()
+                    .any(|(name, data)| data.len() > 128 * 1024 * 1024 || !seen.insert(name))
+            {
+                return Err("Duplicate or oversized input upload".into());
+            }
+            for (name, data) in uploads {
+                upload(idx, &name, &data)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn visual_layout(
         &self,
         tokens: &[u32],

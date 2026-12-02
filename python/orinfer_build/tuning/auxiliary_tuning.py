@@ -213,7 +213,9 @@ _QSA_STATE = {"K", "V", "KS", "VS", "Position"}
 _QSA_ATTENTION = _QSA_STATE | {"Query", "Selected", "Max", "Den", "Out"}
 
 
-def _packed_qsa(rows, context, expanded_capacity=0, *, skip_empty=False, min_position=0):
+def _packed_qsa(
+    rows, context, expanded_capacity=0, *, skip_empty=False, min_position=0, min_extent=0
+):
     from kernels.cuda.model.qsa_attention import sparse_attention
 
     return sparse_attention.__wrapped__(
@@ -229,6 +231,7 @@ def _packed_qsa(rows, context, expanded_capacity=0, *, skip_empty=False, min_pos
         skip_empty=skip_empty,
         partitions_per_cta=2 if expanded_capacity and skip_empty else 1,
         min_position=min_position,
+        min_extent=min_extent,
     )
 
 
@@ -450,7 +453,7 @@ def publish_expert_input_prefill(package, manifest, compiler):
 
     originals = {k["name"]: k for k in package["kernels"]}
     top = package["config_signature"]["text"]["num_experts_per_tok"]
-    added, launches = {}, {}
+    added, launches, retired = {}, {}, set()
     for plan in manifest["prefill_plans"]:
         rows = plan["chunk_tokens"]
         ops = manifest["programs"][plan["prefill_program"]]
@@ -471,7 +474,11 @@ def publish_expert_input_prefill(package, manifest, compiler):
                 or compiler.buffers[rotation["Signs"]["name"]]["shape"] != [640]
             ):
                 raise ValueError("Incompatible expert down rotation and bit-plane layouts")
-            choice = f"/choice/2048-{rows}/1"
+            for prev_start in (64, 2048):
+                old_c = f"/choice/{prev_start}-{rows}/1"
+                retired.add(old["name"] + old_c + "/k0")
+                retired.add(split["name"] + old_c + "/skip")
+            choice = f"/choice/64-{rows}/1"
             name = old["name"] + choice + "/k0"
             bindings = {role: rotation[role] for role in ("S", "Signs", "X")}
             bindings.update({role: planes[role] for role in ("High", "Low", "Sum")})
@@ -494,29 +501,40 @@ def publish_expert_input_prefill(package, manifest, compiler):
             added[skip] = dict(split, name=skip)
     if not added:
         raise ValueError("Missing native expert down input producers")
-    package["kernels"].extend(added.values())
-    package["dynamic_batch_kernels"].extend(launches.values())
-    package["plan_kernel_contracts"] = sorted(set(package["plan_kernel_contracts"]) | added.keys())
+    package["kernels"] = [
+        k for k in package["kernels"] if k["name"] not in retired and k["name"] not in added
+    ] + list(added.values())
+    package["dynamic_batch_kernels"] = [
+        k
+        for k in package["dynamic_batch_kernels"]
+        if k["name"] not in retired and k["name"] not in launches
+    ] + list(launches.values())
+    package["plan_kernel_contracts"] = sorted(
+        (set(package["plan_kernel_contracts"]) - retired) | added.keys()
+    )
     return sorted(added)
 
 
 def publish_q4_prefill(data, package, manifest, compiler):
-    """Expand one dense Q4 projection into shared temporary INT8 storage."""
-    from kernels.cuda.model.int8_projection import int8_projection
-    from kernels.cuda.model.q4_projection import unpack_q4
+    """Accelerate dense Q4 prefill projections: direct swizzled W4A8 on 64..1024, expanded swizzled INT8 on 1025..4096."""
+    from kernels.cuda.model.int8_projection import int8_projection_swiz
+    from kernels.cuda.model.q4_projection import q4_projection_swiz, unpack_q4
 
     if package["architecture"] != "flash_next":
         raise ValueError("Dense Q4 prefill expansion requires Flash Next")
     originals = {k["name"]: k for k in package["kernels"]}
     replacements, launches, retired = {}, {}, set()
-    width = 2560
     workspaces = {}
-    for role, outputs in (("Attention", 12288), ("GdnGate", 6144)):
+    for role, shape in (
+        ("Attention", [12288, 2560]),
+        ("GdnGate", [6144, 2560]),
+        ("OutProj", [2560, 6144]),
+    ):
         name = f"FlashPrefillExpanded{role}"
         desc = dict(
             name=name,
             dtype="i8",
-            shape=[outputs, width],
+            shape=shape,
             alignment=256,
             layout="native_contiguous",
             access="read_write",
@@ -555,22 +573,52 @@ def publish_q4_prefill(data, package, manifest, compiler):
             outputs, packed_width = weights["shape"]
             if weights["dtype"] != "u16":
                 raise ValueError("Unexpected dense Q4 prefill dtype")
-            if packed_width * 4 != width or outputs not in (6144, 10240, 12288):
+            in_width = packed_width * 4
+            if in_width == 2560 and outputs in (6144, 10240, 12288):
+                expanded = workspaces["GdnGate" if outputs == 6144 else "Attention"]
+                intervals = ((1025, rows, 128, 128, 2, 4, 128),)
+            elif in_width == 6144 and outputs == 2560:
+                expanded = workspaces["OutProj"]
+                intervals = ((1025, rows, 128, 128, 2, 4, 128),)
+            else:
                 continue
-            expanded = workspaces["GdnGate" if outputs == 6144 else "Attention"]
-            for start in (769, 1200, 2048):
-                old_choice = f"{old['name']}/choice/{start}-{rows - 1}/1"
-                retired.update((f"{old_choice}/k0", f"{old_choice}/k1"))
-            # Expansion wins from the seventh 128-row tile. A full block
-            # uses the smaller INT8 row tile for more independent CTAs.
-            for first, last, block in ((769, rows - 1, 128), (rows, rows, 64)):
+            for existing in originals:
+                if existing.startswith(f"{old['name']}/choice/"):
+                    retired.add(existing)
+            # Single-kernel direct swizzled pipelined W4A8 GEMM (BK=128, stages=2) beats both
+            # BK=64 s3 and unpack+int8 across 64..1024 (-6.0ms @ 640, -8.5ms @ 768, bit-exact).
+            swiz_name = f"{old['name']}/choice/64-1024/1/k0"
+            swiz_kernel, swiz_launch = compiler.emit(
+                old,
+                swiz_name,
+                args,
+                rows,
+                build=lambda o=outputs, w=in_width: q4_projection_swiz.__wrapped__(
+                    rows,
+                    o,
+                    w,
+                    block_m=128,
+                    block_n=128,
+                    block_k=128,
+                    stages=2,
+                    group_m=4,
+                    threads=128,
+                    output_dtype="float16",
+                    dynamic_rows=True,
+                ),
+                key=f"q4-swiz-v2-{rows}-{outputs}-{in_width}-128x128x128-s2-g4",
+                symbolic=True,
+            )
+            replacements[swiz_name] = swiz_kernel
+            launches[swiz_name] = swiz_launch
+            for first, last, block, bk, st, group_m, threads in intervals:
                 base = f"{old['name']}/choice/{first}-{last}/1"
                 for idx, (bindings, key, build, symbolic) in enumerate(
                     (
                         (
                             {"W": args["W"], "Output": expanded},
-                            f"q4-expand-{outputs}",
-                            lambda: unpack_q4.__wrapped__(outputs, width),
+                            f"q4-expand-{outputs}-{in_width}",
+                            lambda o=outputs, w=in_width: unpack_q4.__wrapped__(o, w),
                             False,
                         ),
                         (
@@ -581,15 +629,20 @@ def publish_q4_prefill(data, package, manifest, compiler):
                                 "TokenScale": args["AS"],
                                 "Output": args["Out"],
                             },
-                            f"q4-expanded-int8-{rows}-{outputs}-{block}",
-                            lambda: int8_projection.__wrapped__(
-                                rows,
-                                outputs,
-                                width,
-                                block_m=block,
-                                block_n=128,
-                                block_k=128,
-                                dynamic_rows=True,
+                            f"q4-expanded-int8-swiz-v5-{rows}-{outputs}-{in_width}-{block}-k{bk}-s{st}-g{group_m}-t{threads}",
+                            lambda o=outputs, w=in_width, b=block, k_=bk, s_=st, g=group_m, th=threads: (
+                                int8_projection_swiz.__wrapped__(
+                                    rows,
+                                    o,
+                                    w,
+                                    block_m=b,
+                                    block_n=128,
+                                    block_k=k_,
+                                    stages=s_,
+                                    group_m=g,
+                                    threads=th,
+                                    dynamic_rows=True,
+                                )
                             ),
                             True,
                         ),

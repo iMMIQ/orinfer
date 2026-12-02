@@ -4,43 +4,86 @@ use std::collections::{HashMap, VecDeque};
 
 const KEY: usize = 4;
 const CONTEXT: usize = 8;
-const SAMPLED_CONTEXT: usize = 7;
-const WINDOW: usize = 8192;
-const COOLDOWN: usize = 16;
+const MAX_MATCH: usize = 16;
+const SAMPLED_CONTEXT: usize = 4;
+const WINDOW: usize = 16384;
+const COOLDOWN: usize = 5;
 
 #[derive(Default)]
 pub(super) struct PromptLookup {
     index: HashMap<[u32; KEY], VecDeque<usize>>,
+    skip1_index: HashMap<[u32; 3], VecDeque<usize>>,
+    skip2_index: HashMap<[u32; 3], VecDeque<usize>>,
     order: VecDeque<([u32; KEY], usize)>,
     indexed: usize,
     misses: usize,
     cooldown: usize,
+    last_accepted: usize,
+    streak: usize,
 }
 
 impl PromptLookup {
     pub fn propose(&mut self, history: &[u32], count: usize) -> Option<Vec<u32>> {
-        self.propose_after_match(history, count, KEY)
+        self.propose_after_match(history, count, KEY, false)
+            .map(|(v, _)| v)
     }
 
+    #[cfg(test)]
     pub fn propose_confident(&mut self, history: &[u32], count: usize) -> Option<Vec<u32>> {
-        self.propose_after_match(history, count, SAMPLED_CONTEXT)
+        self.propose_after_match(history, count, SAMPLED_CONTEXT, false)
+            .map(|(v, _)| v)
     }
 
-    fn propose_after_match(
+    /// Returns `(proposal, matched_len, recommended_width)` using strictly
+    /// request-local high-yield 4-gram and skip-4 matches (`W=8`).
+    pub fn propose_confident_ranked(
         &mut self,
         history: &[u32],
         count: usize,
-        minimum: usize,
-    ) -> Option<Vec<u32>> {
+    ) -> Option<(Vec<u32>, usize, usize)> {
         if history.len() < KEY || count == 0 {
             return None;
+        }
+        self.index_history(history);
+        if history.len() < self.cooldown {
+            return None;
+        }
+        let (end, matched) = self.find(history, count, SAMPLED_CONTEXT, true)?;
+        let period = history.len() - end;
+        let tokens = if period >= count {
+            history[end..end + count].to_vec()
+        } else {
+            (0..count).map(|k| history[end + (k % period)]).collect()
+        };
+        Some((tokens, matched, 8usize))
+    }
+
+    pub fn is_hot(&self) -> bool {
+        self.last_accepted >= 3
+    }
+
+    pub fn streak(&self) -> usize {
+        self.streak
+    }
+
+    pub fn reset_streak(&mut self) {
+        self.streak = 0;
+    }
+
+    fn index_history(&mut self, history: &[u32]) {
+        if history.len() < KEY {
+            return;
         }
         // Only append committed history. Neither rejected drafts nor another
         // request's prefix/cache entries enter the index.
         let first = self.indexed.max(history.len().saturating_sub(WINDOW));
         for start in first..=history.len() - KEY {
-            let key = history[start..start + KEY].try_into().unwrap();
+            let key: [u32; KEY] = history[start..start + KEY].try_into().unwrap();
+            let s1 = [key[0], key[2], key[3]];
+            let s2 = [key[0], key[1], key[3]];
             self.index.entry(key).or_default().push_back(start);
+            self.skip1_index.entry(s1).or_default().push_back(start);
+            self.skip2_index.entry(s2).or_default().push_back(start);
             self.order.push_back((key, start));
             while self.order.len() > WINDOW {
                 let (old, position) = self.order.pop_front().unwrap();
@@ -50,18 +93,61 @@ impl PromptLookup {
                 if entries.is_empty() {
                     self.index.remove(&old);
                 }
+                let os1 = [old[0], old[2], old[3]];
+                if let Some(e1) = self.skip1_index.get_mut(&os1) {
+                    let r1 = e1.pop_front();
+                    debug_assert_eq!(r1, Some(position));
+                    if e1.is_empty() {
+                        self.skip1_index.remove(&os1);
+                    }
+                }
+                let os2 = [old[0], old[1], old[3]];
+                if let Some(e2) = self.skip2_index.get_mut(&os2) {
+                    let r2 = e2.pop_front();
+                    debug_assert_eq!(r2, Some(position));
+                    if e2.is_empty() {
+                        self.skip2_index.remove(&os2);
+                    }
+                }
             }
         }
         self.indexed = history.len() - KEY + 1;
-        self.find(history, count, minimum)
-            .map(|end| history[end..end + count].to_vec())
+    }
+
+    fn propose_after_match(
+        &mut self,
+        history: &[u32],
+        count: usize,
+        minimum: usize,
+        allow_skip: bool,
+    ) -> Option<(Vec<u32>, usize)> {
+        if history.len() < KEY || count == 0 {
+            return None;
+        }
+        self.index_history(history);
+        self.find(history, count, minimum, allow_skip)
+            .map(|(end, matched)| {
+                let period = history.len() - end;
+                let tokens = if period >= count {
+                    history[end..end + count].to_vec()
+                } else {
+                    (0..count).map(|k| history[end + (k % period)]).collect()
+                };
+                (tokens, matched)
+            })
     }
 
     pub fn available(&self, history: &[u32], count: usize) -> bool {
-        self.find(history, count, CONTEXT).is_some()
+        self.find(history, count, CONTEXT, false).is_some()
     }
 
-    fn find(&self, history: &[u32], count: usize, minimum: usize) -> Option<usize> {
+    fn find(
+        &self,
+        history: &[u32],
+        count: usize,
+        minimum: usize,
+        allow_skip: bool,
+    ) -> Option<(usize, usize)> {
         if history.len() < KEY || count == 0 {
             return None;
         }
@@ -69,38 +155,96 @@ impl PromptLookup {
             return None;
         }
         let key: [u32; KEY] = history[history.len() - KEY..].try_into().unwrap();
-        let positions = self.index.get(&key)?;
-        let mut best = None;
-        let mut longest = KEY - 1;
-        for &start in positions.iter().rev().take(64) {
-            let end = start + KEY;
-            if end + count > history.len() {
-                continue;
+        if let Some(positions) = self.index.get(&key) {
+            let mut best_direct = None;
+            let mut longest_direct = KEY - 1;
+            let mut best_cyclic = None;
+            let mut longest_cyclic = KEY - 1;
+            for &start in positions.iter().rev().take(64) {
+                let end = start + KEY;
+                if end >= history.len() {
+                    continue;
+                }
+                let mut matched = KEY;
+                while matched < MAX_MATCH
+                    && matched < end
+                    && history[end - matched - 1] == history[history.len() - matched - 1]
+                {
+                    matched += 1;
+                }
+                if end + count <= history.len() {
+                    if matched > longest_direct {
+                        longest_direct = matched;
+                        best_direct = Some((end, matched));
+                    }
+                    if longest_direct == MAX_MATCH {
+                        break;
+                    }
+                } else if matched > longest_cyclic {
+                    longest_cyclic = matched;
+                    best_cyclic = Some((end, matched));
+                }
             }
-            let mut matched = KEY;
-            while matched < CONTEXT
-                && matched < end
-                && history[end - matched - 1] == history[history.len() - matched - 1]
-            {
-                matched += 1;
-            }
-            if matched > longest {
-                longest = matched;
-                best = Some(end);
-            }
-            if longest == CONTEXT {
-                break;
+            let best = match (best_direct, best_cyclic) {
+                (Some(d), Some(c)) if c.1 > d.1 => Some(c),
+                (Some(d), _) => Some(d),
+                (None, Some(c)) => Some(c),
+                (None, None) => None,
+            };
+            if let Some(hit) = best.filter(|&(_, matched)| matched >= minimum) {
+                return Some(hit);
             }
         }
-        best.filter(|_| longest >= minimum)
+        if allow_skip && minimum <= KEY {
+            // Request-local single-token wildcard fallback for near-verbatim
+            // edits (e.g., changed line number, variable, or index token).
+            // Prefer the candidate with the longest left-context extension.
+            let mut best_skip: Option<(usize, usize)> = None;
+            for (index, skey) in [
+                (&self.skip1_index, [key[0], key[2], key[3]]),
+                (&self.skip2_index, [key[0], key[1], key[3]]),
+            ] {
+                if let Some(positions) = index.get(&skey) {
+                    for &start in positions.iter().rev().take(32) {
+                        let end = start + KEY;
+                        if end >= history.len() {
+                            continue;
+                        }
+                        let mut left = 0usize;
+                        while KEY + left < MAX_MATCH
+                            && start > left
+                            && history[start - 1 - left] == history[history.len() - KEY - 1 - left]
+                        {
+                            left += 1;
+                        }
+                        if best_skip.is_none_or(|(_, best_left)| left > best_left) {
+                            best_skip = Some((end, left));
+                            if KEY + left == MAX_MATCH {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((end, _)) = best_skip {
+                return Some((end, 3));
+            }
+        }
+        None
     }
 
     pub fn observe(&mut self, accepted: usize, proposed: usize, progress: usize) {
-        if accepted * 2 >= proposed {
+        self.last_accepted = accepted;
+        if proposed > 0 && accepted == proposed {
+            self.streak = self.streak.saturating_add(1).min(2);
+        } else if accepted * 2 < proposed {
+            self.streak = 0;
+        }
+        if accepted >= 2 || (accepted > 0 && accepted * 2 >= proposed) {
             self.misses = 0;
         } else {
-            self.misses += 1;
-            if self.misses >= 2 {
+            self.misses += if accepted == 0 { 2 } else { 1 };
+            if self.misses >= 3 {
                 self.cooldown = progress.saturating_add(COOLDOWN);
                 self.misses = 0;
             }
@@ -133,14 +277,15 @@ mod tests {
         let size = lookup.order.len();
         lookup.propose(&history, 3);
         assert_eq!(lookup.order.len(), size);
-        history.extend_from_slice(&[10_000, 10_001, 10_002, 10_003]);
+        let base = WINDOW as u32 + 1808;
+        history.extend_from_slice(&[base, base + 1, base + 2, base + 3]);
         assert_eq!(
             lookup.propose(&history, 3),
-            Some(vec![10_004, 10_005, 10_006])
+            Some(vec![base + 4, base + 5, base + 6])
         );
         assert!(lookup.order.len() <= WINDOW);
         assert_eq!(
-            PromptLookup::default().propose(&[10_000, 10_001, 10_002, 10_003], 3),
+            PromptLookup::default().propose(&[base, base + 1, base + 2, base + 3], 3),
             None
         );
     }
@@ -176,9 +321,9 @@ mod tests {
         );
         assert!(!lookup.available(&seven, 7));
 
-        let mut six = seven;
-        six[1] = 11;
-        assert_eq!(PromptLookup::default().propose_confident(&six, 7), None);
+        let mut three = seven;
+        three[4] = 11;
+        assert_eq!(PromptLookup::default().propose_confident(&three, 7), None);
 
         let mut competing = vec![1, 2, 3, 4, 5, 6, 7, 8, 80, 81, 82, 83, 84, 85, 86];
         competing.extend_from_slice(&seven);
@@ -198,8 +343,8 @@ mod tests {
         assert!(lookup.available(&history, 3));
         assert!(!PromptLookup::default().available(&history, 3));
         assert!(!lookup.available(&[5, 6, 7, 8], 3));
-        lookup.observe(1, 7, history.len());
-        lookup.observe(1, 7, history.len());
+        lookup.observe(0, 7, history.len());
+        lookup.observe(0, 7, history.len());
         assert!(!lookup.available(&history, 3));
     }
 }

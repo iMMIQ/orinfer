@@ -11,9 +11,13 @@ fn hc(part: &str, select: &impl Fn(&str) -> Result<usize>) -> Result<[usize; 4]>
     Ok([root, inject, inject, inject + 1])
 }
 
-fn ffn(select: &impl Fn(&str) -> Result<usize>) -> Result<[usize; 4]> {
+fn ffn(
+    select: &impl Fn(&str) -> Result<usize>,
+    select_q4: &impl Fn(&str) -> Result<usize>,
+) -> Result<[usize; 4]> {
     let expert = select("ffn_gate_up_exps.weight_packed")?;
-    let shared = select("ffn_gate_shexp.weight_weight")?;
+    let shared =
+        select("ffn_gate_shexp.weight_weight").or_else(|_| select_q4("ffn_gate_shexp_packed"))?;
     let gate = select("ffn_gate_inp_shexp.weight_value")?;
     Ok([
         expert,
@@ -90,7 +94,8 @@ pub(super) fn build(manifest: &mut Manifest, kernels: &[Kernel]) -> Result<()> {
             let ab = select("ssm_beta.weight_weight")? + 1;
             regions.push([qkv, gate, ab, ab + 1]);
         }
-        regions.push(ffn(&select)?);
+        let select_q4 = |suffix: &str| exact(&format!("Q4_blk.{layer}.{suffix}"));
+        regions.push(ffn(&select, &select_q4)?);
     }
     let branches = endpoints(regions, |index| match ops.get(index)? {
         Operation::Kernel { name } => Some(name.clone()),
@@ -128,9 +133,42 @@ pub(super) fn build_rows(manifest: &mut Manifest, kernels: &[Kernel]) -> Result<
                 .filter_map(|(i, name)| Some((i, *catalog.get(name)?)));
             projection(candidates, suffix, |name| name.ends_with(suffix))
         };
-        let mut regions = vec![hc(part, &select)?];
+        let has_skip = |indices: &[usize]| {
+            indices.iter().any(|&idx| {
+                manifest
+                    .row_execution
+                    .as_ref()
+                    .and_then(|rows| rows.variants.get(names[idx]))
+                    .is_some_and(|variants| variants.iter().any(|v| v.kernels.is_empty()))
+            })
+        };
+        let mut regions = Vec::new();
+        let hc_region = hc(part, &select)?;
+        if !has_skip(&[hc_region[0], hc_region[1], hc_region[3]]) {
+            regions.push(hc_region);
+        }
+        if part == "hc_attn" {
+            // For GDN pre layers, ssm_alpha + ssm_beta read only the A8 scratch
+            // produced before qkv's Q4 rotation and write disjoint outputs, so
+            // they overlap cleanly on the side stream with q4_rotation + qkv + gate.
+            if let (Ok(qkv), Ok(alpha), Ok(beta)) = (
+                select("attn_qkv_packed"),
+                select("ssm_alpha.weight_weight"),
+                select("ssm_beta.weight_weight"),
+            ) && qkv < alpha
+                && alpha <= beta
+                && beta + 1 < names.len()
+            {
+                // Allow `beta` to be skipped when fused into `alpha` (k9+k10 -> k9)
+                // as long as fork (`qkv`), branch start (`alpha`), and join (`beta+1` = g_beta)
+                // remain live.
+                if !has_skip(&[qkv, alpha, beta + 1]) {
+                    regions.push([qkv, alpha, beta, beta + 1]);
+                }
+            }
+        }
         if part == "hc_ffn" {
-            regions.push(ffn(&select)?);
+            regions.push(ffn(&select, &select)?);
         }
         manifest.graph_branches.insert(
             program.clone(),

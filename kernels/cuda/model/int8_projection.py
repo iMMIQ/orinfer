@@ -8,7 +8,7 @@ import tilelang.language as T
 
 from orinfer_build.compiler.cuda.common import orin_jit
 from kernels.shared.rows import row_count
-from kernels.cuda.model.integer_core import dp4a, tensor_core_tiles, tile_coordinates
+from kernels.cuda.model.integer_core import dp4a, rescale, tensor_core_tiles, tile_coordinates
 
 
 @orin_jit
@@ -25,6 +25,8 @@ def int8_projection(
     output_stride: int | None = None,
     tail_m: int = 0,
     cache_scales: bool = False,
+    threads: int = 128,
+    stages: int = 2,
 ):
     if any(type(v) is not int or v <= 0 for v in (M, N, K)) or K % 64 or K * 128 * 128 > 2**31 - 1:
         raise ValueError("Invalid INT8 projection geometry")
@@ -38,13 +40,17 @@ def int8_projection(
         raise ValueError("Invalid INT8 scale-cache choice")
     if type(group_m) is not int or group_m not in (0, 1, 2, 4, 8):
         raise ValueError("Invalid INT8 row grouping")
+    if threads not in (128, 256):
+        raise ValueError("Invalid INT8 thread count")
+    if stages not in (1, 2, 3, 4):
+        raise ValueError("Invalid INT8 pipeline stages")
     M = row_count(M, dynamic_rows)
     stride = N if output_stride is None else output_stride
     if type(stride) is not int or stride < N:
         raise ValueError("INT8 output stride must contain the complete output row")
     nt = (N + block_n - 1) // block_n
     mt, project = tensor_core_tiles(
-        M, N, K, block_m, block_n, block_k, tail_m=tail_m, cache_scales=cache_scales
+        M, N, K, block_m, block_n, block_k, stages=stages, tail_m=tail_m, cache_scales=cache_scales
     )
 
     @T.prim_func
@@ -55,7 +61,7 @@ def int8_projection(
         TokenScale: T.Tensor((M,), T.float16),
         Output: T.Tensor((M, stride), output_dtype),
     ):
-        with T.Kernel(mt * nt, threads=128) as pid:
+        with T.Kernel(mt * nt, threads=threads) as pid:
             by, bx = tile_coordinates(pid, mt, nt, group_m)
             project(A, Weight, Weight, WeightScale, WeightScale, TokenScale, Output, by, bx)
 
@@ -103,5 +109,72 @@ def int8_small_projection(
     ):
         with T.Kernel(T.ceildiv(M, bm), T.ceildiv(N, bn), threads=128) as (by, bx):
             project(A, Weight, Weight, WeightScale, WeightScale, TokenScale, Output, by, bx)
+
+    return main
+
+
+@orin_jit
+def int8_projection_swiz(
+    M: int,
+    N: int,
+    K: int,
+    output_dtype: str = "float16",
+    block_m: int = 128,
+    block_n: int = 128,
+    block_k: int = 128,
+    stages: int = 2,
+    group_m: int = 4,
+    threads: int = 128,
+    dynamic_rows: bool = True,
+):
+    """Direct TileLang-swizzled pipelined W8A8 INT8 Tensor Core GEMM (bit-exact with int8_projection)."""
+    if (
+        any(type(v) is not int or v <= 0 for v in (M, N, K))
+        or block_m not in (64, 128)
+        or block_n not in (64, 128)
+        or block_k not in (64, 128)
+        or N % block_n
+        or K % block_k
+        or stages not in (2, 3, 4)
+        or group_m not in (1, 2, 4, 8)
+        or threads not in (128, 256)
+        or output_dtype not in ("float16", "float32")
+    ):
+        raise ValueError("Invalid swizzled INT8 projection tile")
+    m_sym = row_count(M, dynamic_rows)
+    tiles_m = T.ceildiv(m_sym, block_m)
+    tiles_n = N // block_n
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((m_sym, K), T.int8),
+        Weight: T.Tensor((N, K), T.int8),
+        WeightScale: T.Tensor((N,), T.float16),
+        TokenScale: T.Tensor((m_sym,), T.float16),
+        Output: T.Tensor((m_sym, N), output_dtype),
+    ):
+        with T.Kernel(tiles_m * tiles_n, threads=threads) as pid:
+            by, bx = tile_coordinates(pid, tiles_m, tiles_n, group_m)
+            a = T.alloc_shared((block_m, block_k), T.int8)
+            w = T.alloc_shared((block_n, block_k), T.int8)
+            acc = T.alloc_fragment((block_m, block_n), T.int32)
+            ws = T.alloc_fragment((block_n,), T.float32)
+            ts = T.alloc_fragment((block_m,), T.float32)
+            for j in T.Parallel(block_n):
+                ws[j] = T.cast(WeightScale[bx * block_n + j], T.float32)
+            for i in T.Parallel(block_m):
+                ts[i] = T.if_then_else(
+                    by * block_m + i < m_sym,
+                    T.cast(TokenScale[T.min(by * block_m + i, m_sym - 1)], T.float32),
+                    0.0,
+                )
+            T.clear(acc)
+            for kg in T.Pipelined(K // block_k, num_stages=stages):
+                T.copy(A[by * block_m, kg * block_k], a)
+                T.copy(Weight[bx * block_n, kg * block_k], w)
+                T.gemm(a, w, acc, transpose_B=True)
+            for i, j in T.Parallel(block_m, block_n):
+                if by * block_m + i < m_sym:
+                    Output[by * block_m + i, bx * block_n + j] = rescale(acc[i, j], ws[j], ts[i])
 
     return main

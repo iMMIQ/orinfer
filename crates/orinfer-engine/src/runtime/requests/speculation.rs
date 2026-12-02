@@ -49,6 +49,7 @@ pub(super) struct BatchChoice {
 pub(super) struct LookupChoice {
     pub(super) ordinary: Vec<(usize, usize)>,
     pub(super) proposals: Vec<(usize, Vec<u32>)>,
+    pub(super) bumped: BTreeSet<usize>,
 }
 
 impl LookupChoice {
@@ -60,11 +61,20 @@ impl LookupChoice {
 fn lookup_cost_key(
     requests: &[&mut RequestState],
     owners: impl Iterator<Item = usize>,
+    total_rows: usize,
 ) -> (usize, usize) {
     let (count, context) = owners.fold((0, 0), |(count, context), i| {
         (count + 1, context + requests[i].history.len())
     });
-    (count, context.max(1).next_power_of_two())
+    (count * 128 + total_rows, context.max(1).next_power_of_two())
+}
+
+fn supports_gpu_shortlist(req: &RequestState) -> bool {
+    req.sampling.temperature > 0.0
+        && req.sampling.top_k > 0
+        && req.sampling.top_k <= super::sampling::SHORTLIST_TOP_K
+        && req.sampling.top_logprobs.is_none()
+        && !req.decoder.has_constraint()
 }
 
 fn verification_operation(ordinary: usize) -> BatchOperation {
@@ -105,10 +115,7 @@ impl ModelRuntime {
         let width = spec.verification_widths().into_iter().max().unwrap_or(1);
         let margin = requests.len().saturating_mul(width).max(ring / 4).min(ring);
         let threshold = ring.saturating_sub(margin);
-        let skip_sampled = requests.len() >= 2
-            && self
-                .dynamic_speculation
-                .concurrent_sampling_prefers_ordinary();
+        let skip_sampled = requests.len() >= 2 && self.prefer_lookup_over_concurrent_mtp();
         let mut due: Vec<_> = requests
             .iter()
             .enumerate()
@@ -250,6 +257,14 @@ impl ModelRuntime {
         let spec = self.manifest.mtp.as_ref()?;
         let key = Self::speculation_key(requests, joint);
         if key.batch == 0 {
+            return None;
+        }
+        if self.prompt_lookup
+            && key.batch >= 2
+            && key.sampling
+            && key.prefill == 0
+            && self.prefer_lookup_over_concurrent_mtp()
+        {
             return None;
         }
         let mixed = key.prefill > 0;
@@ -566,9 +581,64 @@ impl ModelRuntime {
             &[&spec.verification_tokens, &spec.verification_status],
             control_width,
         )?;
-        for ((i, round), values) in rounds
+        let mut round_shortlists: Vec<Option<Vec<crate::sampling::Distribution>>> =
+            vec![None; rounds.len()];
+        if let Some(batch) = self
+            .manifest
+            .sampling
+            .as_ref()
+            .and_then(|s| s.batch.as_ref())
+            .cloned()
+        {
+            let eligible_rows: usize = rounds
+                .iter()
+                .filter(|(i, r)| r.host_sampling && supports_gpu_shortlist(requests[*i]))
+                .map(|(_, r)| r.plan.tokens)
+                .sum();
+            if eligible_rows > 0 && eligible_rows <= batch.capacity {
+                let verify_logits = spec.verification_logits.clone();
+                let mut histories: Vec<Vec<u32>> = Vec::with_capacity(rounds.len());
+                let mut owners: Vec<(usize, usize)> = Vec::new();
+                for (idx, (i, round)) in rounds.iter().enumerate() {
+                    if round.host_sampling && supports_gpu_shortlist(requests[*i]) {
+                        let mut h = requests[*i].history.clone();
+                        h.extend_from_slice(&round.drafts);
+                        owners.push((idx, histories.len()));
+                        histories.push(h);
+                    }
+                }
+                let mut rows_spec = Vec::with_capacity(eligible_rows);
+                for &(idx, h_idx) in &owners {
+                    let (i, round) = &rounds[idx];
+                    let req = &requests[*i];
+                    let base_len = req.history.len();
+                    for offset in 0..round.plan.tokens {
+                        rows_spec.push(SamplingRow {
+                            source: (&verify_logits, req.slot, offset),
+                            history: &histories[h_idx][..base_len + offset],
+                            options: &req.sampling,
+                            step: req.generated + offset,
+                            mask: None,
+                        });
+                    }
+                }
+                if let Ok(mut dists) = self.gpu_sampling_shortlists(&batch, &rows_spec) {
+                    let mut drain = dists.drain(..);
+                    for &(idx, _) in &owners {
+                        let width = rounds[idx].1.plan.tokens;
+                        let chunk: Vec<_> = drain.by_ref().take(width).collect();
+                        if chunk.len() == width && chunk.iter().all(Option::is_some) {
+                            round_shortlists[idx] =
+                                Some(chunk.into_iter().map(Option::unwrap).collect());
+                        }
+                    }
+                }
+            }
+        }
+        for (((i, round), values), shortlists) in rounds
             .into_iter()
             .zip(control_values.chunks_exact(2 * control_width))
+            .zip(round_shortlists)
         {
             let width = round.plan.tokens;
             requests[i].mtp.verification_s +=
@@ -581,6 +651,7 @@ impl ModelRuntime {
                         &values[..width],
                         &values[control_width..control_width + width],
                     )),
+                    shortlists,
                 );
                 match result {
                     Ok(round) => committed.push((i, round)),
@@ -673,11 +744,23 @@ impl ModelRuntime {
         prefills: &[(usize, usize)],
         overlap: &mut dyn FnMut(),
     ) -> Result<Vec<BatchSegment>> {
+        self.execute_target_verification_sync(requests, rounds, prefills, true, overlap)
+    }
+    fn execute_target_verification_sync(
+        &mut self,
+        requests: &mut [&mut RequestState],
+        rounds: &[(usize, PreparedRound)],
+        prefills: &[(usize, usize)],
+        sync_after: bool,
+        overlap: &mut dyn FnMut(),
+    ) -> Result<Vec<BatchSegment>> {
         let mut segments = if prefills.is_empty() {
             vec![]
         } else {
             self.prepare_batch_inputs(requests, prefills)?
         };
+        let mut round_slots = Vec::with_capacity(rounds.len());
+        let mut round_items: Vec<(&str, &[u32], &[u32])> = Vec::with_capacity(rounds.len());
         for (i, round) in rounds {
             let req = &mut requests[*i];
             self.execution.ensure_sequence_program_at(
@@ -691,47 +774,53 @@ impl ModelRuntime {
                 &self.manifest.input,
                 &round.verification,
             )?;
-            self.prepare_sequence_program_inputs(
-                req.slot,
-                &round.plan.program,
-                &round.verification,
-                &req.history[..req.history.len() - 1],
-            )?;
             self.upload_sequence_segment_controls(req.slot, round.plan.tokens)?;
             segments.push(BatchSegment {
                 slot: req.slot,
                 tokens: round.plan.tokens,
             });
         }
-        if let Some(table) = self
-            .manifest
-            .mtp
-            .as_ref()
-            .and_then(|s| s.verification_table.as_ref())
-        {
-            let mut offset = 0;
-            for segment in &segments {
-                self.execution.upload_sequence_bytes(
-                    segment.slot,
-                    &table.row_offset,
-                    &(offset as u32).to_le_bytes(),
-                )?;
-                offset += segment.tokens;
-            }
+        for (i, round) in rounds {
+            let req = &requests[*i];
+            let last = req.history.len() - 1;
+            round_slots.push(req.slot);
+            round_items.push((
+                &round.plan.program,
+                &round.verification,
+                &req.history[last.saturating_sub(2)..last],
+            ));
+        }
+        if !round_items.is_empty() {
+            self.prepare_sequence_program_inputs_batch(&round_slots, &round_items)?;
         }
         let operation = verification_operation(prefills.len());
         let (plan, bindings) = self.batch_plans.cached_batch(&segments, operation)?;
         self.upload_spec_bindings(&segments, operation, bindings)?;
-        self.execution.execute_cached_batch_operation_with(
-            operation,
-            segments.iter().map(|s| (s.slot, s.tokens)).collect(),
-            &plan,
-            prefills.iter().all(|&(i, _)| !requests[i].prefilling),
-            rounds
-                .iter()
-                .all(|(i, _)| requests[*i].limit - requests[*i].generated >= 2),
-            overlap,
-        )?;
+        let decode = prefills.iter().all(|&(i, _)| !requests[i].prefilling);
+        let allow_capture = rounds.iter().all(|(i, r)| {
+            requests[*i].limit - requests[*i].generated >= 2
+                && (!r.is_lookup || matches!(r.plan.tokens, 3 | 4 | 8))
+        });
+        let seg_keys: Vec<_> = segments.iter().map(|s| (s.slot, s.tokens)).collect();
+        if sync_after {
+            self.execution.execute_cached_batch_operation_with(
+                operation,
+                seg_keys,
+                &plan,
+                decode,
+                allow_capture,
+                overlap,
+            )?;
+        } else {
+            self.execution.execute_cached_batch_operation_async_with(
+                operation,
+                seg_keys,
+                &plan,
+                decode,
+                allow_capture,
+                overlap,
+            )?;
+        }
         Ok(segments)
     }
 
@@ -746,68 +835,190 @@ impl ModelRuntime {
         let batch = self.manifest.sampling.as_ref()?.batch.as_ref()?;
         // The commit must preserve the target hidden history for lazy draft
         // catch-up. Lookup never mutates the draft state.
-        // Verify one copied continuation alongside up to three ordinary rows.
+        // Verify all confident copied continuations simultaneously alongside
+        // any remaining ordinary decode rows (and optional leading prefill
+        // segments in MixedRows) within packet and GPU-sampling capacity.
         const OWNERS: usize = 4;
-        const WIDTH: usize = 8;
-        let total = target.len() + WIDTH - 1;
+        const COLD_WIDTH: usize = 4;
+        const HOT_WIDTH: usize = 8;
+        let sampling_row_cap = if max_rows != 0 {
+            batch.capacity.min(max_rows)
+        } else {
+            batch.capacity
+        };
+        let has_prefill = target.iter().any(|&(i, _)| requests[i].prefilling);
+        let packet_row_cap = if has_prefill {
+            self.manifest
+                .prefill_batch_profiles
+                .iter()
+                .map(|p| p.tokens)
+                .max()
+                .unwrap_or(0)
+        } else {
+            sampling_row_cap
+        };
+        let verify_widths = if has_prefill {
+            &spec.mixed_verification_tokens
+        } else {
+            &spec.batch_verification_tokens
+        };
+        let has_cold_width = verify_widths.contains(&COLD_WIDTH);
+        let has_hot_width = verify_widths.contains(&HOT_WIDTH);
+        let decoder_count = target
+            .iter()
+            .filter(|&&(i, _)| !requests[i].prefilling)
+            .count();
+        let prefill_rows: usize = target
+            .iter()
+            .filter(|&&(i, _)| requests[i].prefilling)
+            .map(|&(_, n)| n)
+            .sum();
         if !self.prompt_lookup
             || !spec.batch_commit
             || !spec.commit_always
             || spec.hidden_ring.is_none()
             || self.manifest.packet_table().is_none()
-            || !spec.batch_verification_tokens.contains(&WIDTH)
-            || target.is_empty()
+            || (!has_cold_width && !has_hot_width)
+            || decoder_count == 0
             || target.len() > OWNERS
-            || total > batch.capacity
-            || (max_rows != 0 && total > max_rows)
+            || decoder_count + 1 > sampling_row_cap
+            || prefill_rows + decoder_count + 1 > packet_row_cap
             || target.iter().any(|&(i, _)| {
                 let req = &requests[i];
-                req.sampling.temperature <= 0.
-                    || req.sampling.top_logprobs.is_some()
-                    || req.decoder.has_constraint()
+                if req.prefilling {
+                    req.prefill_frame.is_some()
+                } else {
+                    req.sampling.temperature <= 0.
+                        || req.sampling.top_logprobs.is_some()
+                        || req.decoder.has_constraint()
+                }
             })
         {
             return None;
         }
-        if slack.is_finite() {
-            let key = lookup_cost_key(requests, target.iter().map(|&(i, _)| i));
-            let upper = self.sampled_lookup_costs.get(&key).map_or_else(
-                || {
-                    let context = target
-                        .iter()
-                        .map(|&(i, _)| requests[i].history.len())
-                        .max()
-                        .unwrap();
-                    self.predict_iteration(requests, target)
-                        + self.prefill_costs.chunk_upper(WIDTH, context + WIDTH)
-                },
-                Profile::upper,
-            );
-            if upper > slack {
-                return None;
+        let max_supported_width = if has_hot_width { HOT_WIDTH } else { COLD_WIDTH };
+        let min_supported_width = if has_cold_width {
+            COLD_WIDTH
+        } else {
+            HOT_WIDTH
+        };
+        let mut ordinary = Vec::with_capacity(target.len());
+        let mut proposals = Vec::with_capacity(decoder_count);
+        let mut candidates = Vec::with_capacity(decoder_count);
+        for &(i, rows) in target {
+            if requests[i].prefilling {
+                ordinary.push((i, rows));
+                continue;
             }
-        }
-        let (index, proposal) = target.iter().find_map(|&(i, _)| {
             let req = &mut requests[i];
             let remaining = (req.limit - req.generated).min(
                 self.manifest
                     .max_context
                     .saturating_sub(req.history.len() - 1),
             );
-            if remaining < WIDTH {
+            let is_hot = req.prompt_lookup.is_hot() || req.prompt_lookup.streak() > 0;
+            let ranked = (remaining >= min_supported_width)
+                .then(|| {
+                    req.prompt_lookup
+                        .propose_confident_ranked(&req.core.history, max_supported_width - 1)
+                })
+                .flatten();
+            if let Some((mut proposal, matched, desired_width)) = ranked {
+                let want = desired_width.min(remaining);
+                let width = if has_hot_width && want >= HOT_WIDTH {
+                    HOT_WIDTH
+                } else if has_cold_width && want >= COLD_WIDTH {
+                    COLD_WIDTH
+                } else {
+                    ordinary.push((i, rows));
+                    continue;
+                };
+                if proposal.len() < width - 1 {
+                    ordinary.push((i, rows));
+                    continue;
+                }
+                proposal.truncate(width - 1);
+                candidates.push((i, rows, proposal, matched, is_hot));
+            } else {
+                ordinary.push((i, rows));
+            }
+        }
+        // Admit highest-confidence matches first; allow all matched owners up to
+        // packet/sampling capacity to amortize the shared weight pass.
+        candidates.sort_by_key(|a| std::cmp::Reverse((a.4, a.3)));
+        let mut sampling_rows = decoder_count;
+        let mut packet_rows = prefill_rows + decoder_count;
+        let mut bumped = BTreeSet::new();
+        for (i, rows, mut proposal, _matched, is_hot) in candidates {
+            let max_extra = sampling_row_cap
+                .saturating_sub(sampling_rows)
+                .min(packet_row_cap.saturating_sub(packet_rows));
+            let min_extra = min_supported_width - 1;
+            if max_extra >= min_extra {
+                if proposal.len() > max_extra && has_cold_width && max_extra >= COLD_WIDTH - 1 {
+                    proposal.truncate(COLD_WIDTH - 1);
+                }
+                if max_extra >= proposal.len() {
+                    sampling_rows += proposal.len();
+                    packet_rows += proposal.len();
+                    proposals.push((i, proposal));
+                    continue;
+                }
+            }
+            if is_hot {
+                bumped.insert(i);
+            }
+            ordinary.push((i, rows));
+        }
+        if proposals.is_empty() {
+            return None;
+        }
+        if slack.is_finite() {
+            let context = target
+                .iter()
+                .map(|&(i, _)| requests[i].history.len())
+                .max()
+                .unwrap();
+            let base_iter = self.predict_iteration(requests, target);
+            while !proposals.is_empty() {
+                let upper = if has_prefill {
+                    let extra = sampling_rows.saturating_sub(decoder_count);
+                    // Lookup drafts ride on the same mixed-packet weight pass; each
+                    // extra row adds ~2.5ms of verify/commit work, not a model draft pass.
+                    base_iter + 0.0025 * extra as f64
+                } else {
+                    let key =
+                        lookup_cost_key(requests, target.iter().map(|&(i, _)| i), sampling_rows);
+                    self.sampled_lookup_costs.get(&key).map_or_else(
+                        || {
+                            let extra = sampling_rows.saturating_sub(decoder_count).max(1);
+                            base_iter
+                                + self
+                                    .prefill_costs
+                                    .chunk_upper(extra + 1, context + max_supported_width)
+                        },
+                        Profile::upper,
+                    )
+                };
+                if upper <= slack {
+                    break;
+                }
+                let (i, proposal) = proposals.pop().unwrap();
+                sampling_rows -= proposal.len();
+                bumped.insert(i);
+                ordinary.push((i, 1));
+            }
+            if proposals.is_empty() {
                 return None;
             }
-            req.prompt_lookup
-                .propose_confident(&req.core.history, WIDTH - 1)
-                .map(|proposal| (i, proposal))
-        })?;
+        }
+        // Canonicalize proposal order by descending draft width so mixed-width
+        // verification/commit plans and CUDA Graphs share one shape per multiset.
+        proposals.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
         let choice = LookupChoice {
-            ordinary: target
-                .iter()
-                .copied()
-                .filter(|&(i, _)| i != index)
-                .collect(),
-            proposals: vec![(index, proposal)],
+            ordinary,
+            proposals,
+            bumped,
         };
         let segments: Vec<_> = choice
             .ordinary
@@ -837,6 +1048,21 @@ impl ModelRuntime {
         overlap: &mut dyn FnMut(),
     ) -> Result<()> {
         let started = Instant::now();
+        let (prefills, decoders): (Vec<_>, Vec<_>) = choice
+            .ordinary
+            .iter()
+            .copied()
+            .partition(|&(i, _)| requests[i].prefilling);
+        if decoders.len() + choice.proposals.len() >= 2 {
+            self.concurrent_sampled_lookup_rounds =
+                self.concurrent_sampled_lookup_rounds.saturating_add(1);
+        }
+        let total_rows = choice.ordinary.iter().map(|&(_, n)| n).sum::<usize>()
+            + choice
+                .proposals
+                .iter()
+                .map(|(_, tokens)| tokens.len() + 1)
+                .sum::<usize>();
         let cost_key = lookup_cost_key(
             requests,
             choice
@@ -844,6 +1070,7 @@ impl ModelRuntime {
                 .iter()
                 .map(|&(i, _)| i)
                 .chain(choice.proposals.iter().map(|(i, _)| *i)),
+            total_rows,
         );
         let mut rounds = Vec::with_capacity(choice.proposals.len());
         let spec = self
@@ -876,9 +1103,26 @@ impl ModelRuntime {
             ));
         }
         let at = Instant::now();
-        self.execute_target_verification(requests, &rounds, &choice.ordinary, overlap)?;
+        let pipeline = prefills.is_empty();
+        self.execute_target_verification_sync(
+            requests,
+            &rounds,
+            &choice.ordinary,
+            !pipeline,
+            overlap,
+        )?;
         let packet_s = at.elapsed().as_secs_f64();
-        let at = Instant::now();
+        if !prefills.is_empty() {
+            self.scheduler_statistics.mixed_iterations += 1;
+            self.scheduler_statistics.mixed_speculative_iterations += 1;
+            *self
+                .scheduler_statistics
+                .prefill_batch_histogram
+                .entry(prefills.len())
+                .or_default() += 1;
+            self.commit_batch(requests, &prefills, output)?;
+        }
+        let samp_at = Instant::now();
         let spec = self.manifest.mtp.as_ref().unwrap();
         let batch = self
             .manifest
@@ -889,13 +1133,21 @@ impl ModelRuntime {
         let histories: Vec<_> = rounds
             .iter()
             .map(|(i, round)| {
-                let mut history = requests[*i].history.clone();
-                history.extend_from_slice(&round.drafts);
-                history
+                let opt = &requests[*i].sampling;
+                if opt.repetition_penalty != 1.
+                    || opt.presence_penalty != 0.
+                    || opt.frequency_penalty != 0.
+                {
+                    let mut history = requests[*i].history.clone();
+                    history.extend_from_slice(&round.drafts);
+                    Some(history)
+                } else {
+                    None
+                }
             })
             .collect();
         let mut rows = Vec::new();
-        for &(i, _) in &choice.ordinary {
+        for &(i, _) in &decoders {
             let req = &requests[i];
             rows.push(SamplingRow {
                 source: (&self.manifest.logits, req.slot, 0),
@@ -910,30 +1162,36 @@ impl ModelRuntime {
             for offset in 0..round.plan.tokens {
                 rows.push(SamplingRow {
                     source: (&spec.verification_logits, req.slot, offset),
-                    history: &history[..req.history.len() + offset],
+                    history: history
+                        .as_deref()
+                        .map_or(&[][..], |h| &h[..req.history.len() + offset]),
                     options: &req.sampling,
                     step: req.generated + offset,
                     mask: None,
                 });
             }
         }
-        let samples = self.gpu_sampling_rows(batch, &rows)?;
-        let sampling_s = at.elapsed().as_secs_f64();
-        let rows_total = rows.len() as f64;
-        let slots: Vec<_> = choice
-            .ordinary
+        let slots: Vec<_> = decoders
             .iter()
             .map(|&(i, _)| requests[i].slot)
             .chain(rounds.iter().map(|(i, _)| requests[*i].slot))
             .collect();
-        let positions = self
-            .execution
-            .read_sequence_controls(&slots, [&self.manifest.position, &self.manifest.status])?;
+        let (samples, positions) = self.gpu_sampling_rows_with_controls(batch, &rows, &slots)?;
+        let total_exec_s = at.elapsed().as_secs_f64();
+        let (packet_s, sampling_s) = if pipeline {
+            (total_exec_s, 0.0)
+        } else {
+            (packet_s, samp_at.elapsed().as_secs_f64())
+        };
+        let rows_total = rows.len() as f64;
         let at = Instant::now();
         let mut samples = samples.as_chunks::<2>().0.iter();
         let mut positions = positions.into_iter();
-        for (i, _) in choice.ordinary {
+        for (i, _) in decoders {
             let req = &mut requests[i];
+            if !choice.bumped.contains(&i) {
+                req.prompt_lookup.reset_streak();
+            }
             let [position, status] = positions.next().unwrap();
             if position as usize != req.history.len() || status != 0 {
                 return Err("Sampled packet position/status failure".into());
@@ -1018,7 +1276,9 @@ impl ModelRuntime {
             ));
         }
         if !commits.is_empty() {
-            self.commit_spec_packet(&commits.iter().map(|(_, s, _, _)| *s).collect::<Vec<_>>())?;
+            self.commit_spec_packet_async(
+                &commits.iter().map(|(_, s, _, _)| *s).collect::<Vec<_>>(),
+            )?;
         }
         for (i, _, position, tokens) in commits {
             let req = &mut requests[i];
@@ -1026,10 +1286,12 @@ impl ModelRuntime {
             req.mtp.restore_s += at.elapsed().as_secs_f64() / slots.len() as f64;
             self.commit_sampled_tokens(req, i, tokens, output)?;
         }
-        self.sampled_lookup_costs
-            .entry(cost_key)
-            .or_default()
-            .observe(started.elapsed().as_secs_f64());
+        if prefills.is_empty() {
+            self.sampled_lookup_costs
+                .entry(cost_key)
+                .or_default()
+                .observe(started.elapsed().as_secs_f64());
+        }
         Ok(())
     }
 
@@ -1050,18 +1312,39 @@ impl ModelRuntime {
             .is_some_and(|t| t.deferred)
     }
     fn commit_spec_packet(&mut self, segments: &[BatchSegment]) -> Result<()> {
+        self.commit_spec_packet_sync(segments, true)
+    }
+    fn commit_spec_packet_async(&mut self, segments: &[BatchSegment]) -> Result<()> {
+        self.commit_spec_packet_sync(segments, false)
+    }
+    fn commit_spec_packet_sync(
+        &mut self,
+        segments: &[BatchSegment],
+        sync_after: bool,
+    ) -> Result<()> {
         use orinfer_model_sdk::packet::BatchOperation;
         let (plan, bindings) = self
             .batch_plans
             .cached_batch(segments, BatchOperation::Commit)?;
         self.upload_spec_bindings(segments, BatchOperation::Commit, bindings)?;
-        self.execution.execute_cached_batch_operation(
-            BatchOperation::Commit,
-            segments.iter().map(|s| (s.slot, s.tokens)).collect(),
-            &plan,
-            true,
-            true,
-        )
+        if sync_after {
+            self.execution.execute_cached_batch_operation(
+                BatchOperation::Commit,
+                segments.iter().map(|s| (s.slot, s.tokens)).collect(),
+                &plan,
+                true,
+                true,
+            )
+        } else {
+            self.execution.execute_cached_batch_operation_async_with(
+                BatchOperation::Commit,
+                segments.iter().map(|s| (s.slot, s.tokens)).collect(),
+                &plan,
+                true,
+                true,
+                &mut || {},
+            )
+        }
     }
     fn upload_spec_bindings(
         &mut self,
@@ -1201,10 +1484,20 @@ impl ModelRuntime {
             if segments.is_empty() {
                 return Err("Accepted warm chain exceeds native packet capacity".into());
             }
+            // Canonicalize segment order by token count so indirect CUDA graphs
+            // share one capture across all permutations of the same multiset.
+            segments.sort_unstable_by_key(|s| (s.tokens, s.slot));
             // Each owner processes its complete causal chain once. Only dense
             // projection/MoE rows are joined; heads consume request endpoints.
-            self.execute_spec_packet(&segments, BatchOperation::Warm)?;
-            self.execute_spec_packet(&endpoints, BatchOperation::DraftHead)?;
+            if self
+                .batch_plans
+                .supports_batch(&segments, BatchOperation::WarmHead)
+            {
+                self.execute_spec_packet(&segments, BatchOperation::WarmHead)?;
+            } else {
+                self.execute_spec_packet(&segments, BatchOperation::Warm)?;
+                self.execute_spec_packet(&endpoints, BatchOperation::DraftHead)?;
+            }
         }
         let total: usize = committed.iter().map(|(_, c)| c.tokens.len()).sum();
         let seconds = at.elapsed().as_secs_f64();
@@ -1287,9 +1580,49 @@ impl ModelRuntime {
             let controls = self
                 .execution
                 .read_sequence_controls(&slots, [spec.token.as_str(), spec.status.as_str()])?;
-            for (j, control) in active.into_iter().zip(controls) {
+            let mut draft_shortlists: Vec<Option<crate::sampling::Distribution>> =
+                vec![None; active.len()];
+            if let Some(batch) = self
+                .manifest
+                .sampling
+                .as_ref()
+                .and_then(|s| s.batch.as_ref())
+                .cloned()
+            {
+                let mut indices = Vec::new();
+                for (pos, &j) in active.iter().enumerate() {
+                    let (i, draft) = &drafts[j];
+                    if draft.round.host_sampling && supports_gpu_shortlist(requests[*i]) {
+                        indices.push(pos);
+                    }
+                }
+                if !indices.is_empty() && indices.len() <= batch.capacity {
+                    let draft_logits = spec.draft_logits.clone();
+                    let rows_spec: Vec<_> = indices
+                        .iter()
+                        .map(|&pos| {
+                            let (i, draft) = &drafts[active[pos]];
+                            let req = &requests[*i];
+                            SamplingRow {
+                                source: (&draft_logits, req.slot, 0),
+                                history: &draft.history,
+                                options: &req.sampling,
+                                step: req.generated + draft.round.drafts.len(),
+                                mask: None,
+                            }
+                        })
+                        .collect();
+                    if let Ok(dists) = self.gpu_sampling_shortlists(&batch, &rows_spec) {
+                        for (pos, dist) in indices.into_iter().zip(dists) {
+                            draft_shortlists[pos] = dist;
+                        }
+                    }
+                }
+            }
+            for ((j, control), shortlist) in active.into_iter().zip(controls).zip(draft_shortlists)
+            {
                 let (i, draft) = &mut drafts[j];
-                match self.consume_draft(requests[*i], draft, Some(control)) {
+                match self.consume_draft(requests[*i], draft, Some(control), shortlist) {
                     Ok(()) => {}
                     Err(_) if requests[*i].failure().is_some() => {
                         draft.done = true;
@@ -1481,6 +1814,7 @@ impl ModelRuntime {
         req: &mut RequestState,
         build: &mut DraftRound,
         controls: Option<[i32; 2]>,
+        shortlist: Option<crate::sampling::Distribution>,
     ) -> Result<()> {
         let spec = self.manifest.mtp.as_ref().ok_or("Missing MTP adapter")?;
         let round = &mut build.round;
@@ -1542,22 +1876,26 @@ impl ModelRuntime {
             })?;
             token
         } else {
-            self.execution.activate_sequence(req.slot)?;
-            let raw = self
-                .execution
-                .download_bytes(&spec.draft_logits, vocab * 4)?;
-            let law = draft_decoder
-                .law_validated(
-                    &floats(&raw, crate::artifact::Dtype::F32),
-                    draft_history,
-                    &draft_options,
-                )
-                .inspect_err(|error| {
-                    if draft_decoder.failure().is_some() {
-                        req.decoder.fail(error.clone());
-                    }
-                })?;
-            let distribution = law.distribution;
+            let distribution = if let Some(dist) = shortlist {
+                dist
+            } else {
+                self.execution.activate_sequence(req.slot)?;
+                let raw = self
+                    .execution
+                    .download_bytes(&spec.draft_logits, vocab * 4)?;
+                draft_decoder
+                    .law_validated(
+                        &floats(&raw, crate::artifact::Dtype::F32),
+                        draft_history,
+                        &draft_options,
+                    )
+                    .inspect_err(|error| {
+                        if draft_decoder.failure().is_some() {
+                            req.decoder.fail(error.clone());
+                        }
+                    })?
+                    .distribution
+            };
             let token = distribution.draw(crate::sampling::counter_uniform(
                 req.sampling.seed,
                 crate::mtp::DRAFT_STREAM,
@@ -1627,7 +1965,31 @@ impl ModelRuntime {
                     self.launch_rows(&program, 1, ExecutionPhase::Decode)?;
                 }
             }
-            self.consume_draft(req, &mut build, None)?;
+            let shortlist = if build.round.host_sampling
+                && supports_gpu_shortlist(req)
+                && let Some(batch) = self
+                    .manifest
+                    .sampling
+                    .as_ref()
+                    .and_then(|s| s.batch.as_ref())
+                    .cloned()
+                && let Some(spec) = self.manifest.mtp.as_ref()
+            {
+                let draft_logits = spec.draft_logits.clone();
+                let row = [SamplingRow {
+                    source: (&draft_logits, req.slot, 0),
+                    history: &build.history,
+                    options: &req.sampling,
+                    step: req.generated + build.round.drafts.len(),
+                    mask: None,
+                }];
+                self.gpu_sampling_shortlists(&batch, &row)
+                    .ok()
+                    .and_then(|mut v| v.pop().flatten())
+            } else {
+                None
+            };
+            self.consume_draft(req, &mut build, None, shortlist)?;
         }
         Ok(Preparation::Round(Self::finish_drafts(req, build)?))
     }
@@ -1675,6 +2037,7 @@ impl ModelRuntime {
         req: &mut RequestState,
         round: PreparedRound,
         controls: Option<(&[u32], &[u32])>,
+        shortlists: Option<Vec<crate::sampling::Distribution>>,
     ) -> Result<CommittedRound> {
         let spec = self.manifest.mtp.clone().ok_or("Missing MTP adapter")?;
         let PreparedRound {
@@ -1741,6 +2104,15 @@ impl ModelRuntime {
                 }
             }
             committed
+        } else if let Some(targets) = shortlists {
+            let core = &mut req.core;
+            crate::sampling::verify_distributions(
+                &proposals,
+                &targets,
+                &core.sampling,
+                &mut core.decoder,
+                core.generated,
+            )?
         } else {
             self.execution.activate_sequence(req.slot)?;
             let raw = self
@@ -1872,7 +2244,40 @@ impl ModelRuntime {
         req: &mut RequestState,
         round: PreparedRound,
     ) -> Result<Vec<u32>> {
-        let committed = self.sample_verified_round(req, round, None)?;
+        let shortlists = if round.host_sampling
+            && supports_gpu_shortlist(req)
+            && let Some(batch) = self
+                .manifest
+                .sampling
+                .as_ref()
+                .and_then(|s| s.batch.as_ref())
+                .cloned()
+            && round.plan.tokens <= batch.capacity
+            && let Some(spec) = self.manifest.mtp.as_ref()
+        {
+            let verify_logits = spec.verification_logits.clone();
+            let mut history = req.history.clone();
+            history.extend_from_slice(&round.drafts);
+            let base_len = req.history.len();
+            let rows_spec: Vec<_> = (0..round.plan.tokens)
+                .map(|offset| SamplingRow {
+                    source: (&verify_logits, req.slot, offset),
+                    history: &history[..base_len + offset],
+                    options: &req.sampling,
+                    step: req.generated + offset,
+                    mask: None,
+                })
+                .collect();
+            self.gpu_sampling_shortlists(&batch, &rows_spec)
+                .ok()
+                .and_then(|dists| {
+                    (dists.len() == round.plan.tokens && dists.iter().all(Option::is_some))
+                        .then(|| dists.into_iter().map(Option::unwrap).collect())
+                })
+        } else {
+            None
+        };
+        let committed = self.sample_verified_round(req, round, None, shortlists)?;
         let deferred = self.deferred_verification() || self.manifest.packet_table().is_some();
         if deferred {
             let spec = self.manifest.mtp.as_ref().ok_or("Missing MTP adapter")?;
@@ -1943,7 +2348,7 @@ mod policy_tests {
                         return Err("Expected a live speculative round".into());
                     };
                     m.verify_single_round(r, &round)?;
-                    let committed = m.sample_verified_round(r, round, None)?;
+                    let committed = m.sample_verified_round(r, round, None, None)?;
                     m.restore_verified_cursor(r, &committed, false)?;
                     Ok(committed)
                 })

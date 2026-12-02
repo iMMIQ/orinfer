@@ -104,6 +104,111 @@ pub(super) struct CacheTrimSnapshot {
 const CACHE_TRIM_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl ModelRuntime {
+    /// Pre-warm multi-request sequence workspaces, shared indirect decode CUDA
+    /// graphs, batched GPU sampling scratch, and reusable prefix snapshot slabs
+    /// before serving traffic so initial requests avoid cold driver/mapping latency.
+    pub(crate) fn warmup_serving(&mut self, max_active: usize) -> Result<()> {
+        let greedy = crate::sampling::Options {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let _ = self.generate(&[0], None, 1, &greedy, || false, |_| true)?;
+        // Pre-warm native prefill programs (workspaces + both medium and large-M
+        // cubin choices) before serving traffic so initial prompts avoid cold
+        // driver/mapping latency.
+        for warm_len in [512usize, 1200] {
+            if self
+                .manifest
+                .prefill_plans
+                .iter()
+                .any(|p| p.accepts(warm_len))
+                && self.manifest.max_context >= warm_len + 8
+            {
+                let dummy_prefill = vec![0u32; warm_len];
+                let _ = self.generate(&dummy_prefill, None, 1, &greedy, || false, |_| true);
+            }
+        }
+        let count = max_active.min(4);
+        if !self.manifest.batch_profiles.is_empty() && count > 1 && self.manifest.max_context >= 32
+        {
+            let sampled = crate::sampling::Options {
+                temperature: 1.0,
+                top_k: 20,
+                top_p: 0.95,
+                seed: 1,
+                ..Default::default()
+            };
+            let sched = scheduler::Options {
+                max_active: count,
+                max_batch_tokens: self
+                    .manifest
+                    .batch_profiles
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(count)
+                    .max(count),
+                ..Default::default()
+            };
+            // Repeated 4-gram pattern also exercises and captures the SampledLookup W=8
+            // verification/commit graphs when prompt_lookup is enabled.
+            let prompt: Vec<u32> = if self.prompt_lookup && self.manifest.vocab > 8 {
+                vec![0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3]
+            } else {
+                vec![0, 1]
+            };
+            let mut active = Vec::with_capacity(count);
+            let never = || false;
+            for _ in 0..count {
+                let input = GenerationInput {
+                    input_tokens: prompt.clone(),
+                    images: vec![],
+                    audios: vec![],
+                    max_new_tokens: 16,
+                    sampling: sampled.clone(),
+                    prefix_hints: vec![],
+                };
+                match self.start_request(input, &never) {
+                    Ok(req) => active.push(req),
+                    Err(_) => break,
+                }
+            }
+            if active.len() >= 2 {
+                // Step until all requests leave prefill and capture B=count, then
+                // capture B=count-1 .. B=2 shared indirect decode graphs.
+                for _ in 0..(active.len() * 3 + 4) {
+                    let mut refs: Vec<&mut RequestState> = active.iter_mut().collect();
+                    let _ = self.advance_requests(&mut refs, &sched);
+                    if active.iter().all(|r| !r.prefilling && r.generated >= 2) {
+                        break;
+                    }
+                }
+                while active.len() > 2 {
+                    if let Some(mut req) = active.pop() {
+                        let _ = self.finish_request(&mut req, false);
+                    }
+                    let mut refs: Vec<&mut RequestState> = active.iter_mut().collect();
+                    let _ = self.advance_requests(&mut refs, &sched);
+                }
+            }
+            for mut req in active {
+                let _ = self.finish_request(&mut req, false);
+            }
+            let _ = self.reap_abandoned();
+        }
+        // Evict any warmup checkpoints so serving starts with an empty prefix cache.
+        while self.evict_prefix(None).unwrap_or(false) {}
+        self.execution.collect_snapshots()?;
+        self.scheduler_statistics = Default::default();
+        self.execution.reset_batch_statistics();
+        self.prefix_statistics = Default::default();
+        self.iteration_costs.clear();
+        self.sampled_lookup_costs.clear();
+        self.dynamic_speculation = Default::default();
+        self.decode_turn = false;
+        Ok(())
+    }
+
     pub(super) fn reap_abandoned(&mut self) -> Result<()> {
         let slots = std::mem::take(
             &mut *self
@@ -427,9 +532,6 @@ impl ModelRuntime {
         };
         let mut needed = needed_bytes(fixed, prospective)?;
         let future = future as usize;
-        // Reclaim idle arenas before evicting useful prefixes. Snapshot bytes
-        // are only prospective capacity; they must not hide idle allocations
-        // or graphs that need releasing under current memory pressure.
         if self.admission_free_bytes()? < needed {
             self.execution.reclaim_idle_graphs()?;
         }
@@ -614,6 +716,15 @@ impl ModelRuntime {
         }
         Ok(())
     }
+    pub(super) fn prefer_lookup_over_concurrent_mtp(&self) -> bool {
+        #[cfg(test)]
+        if self.dynamic_speculation.fixed_width.is_some() {
+            return false;
+        }
+        self.dynamic_speculation
+            .concurrent_sampling_prefers_ordinary()
+            || self.concurrent_sampled_lookup_rounds > 0
+    }
     fn should_skip_prefill_mtp_warm(
         &self,
         spec: &crate::mtp::Spec,
@@ -621,9 +732,7 @@ impl ModelRuntime {
     ) -> bool {
         !self.reserved_requests.is_empty()
             && self.lookup_warm_capacity(spec, sampling).is_some()
-            && self
-                .dynamic_speculation
-                .concurrent_sampling_prefers_ordinary()
+            && self.prefer_lookup_over_concurrent_mtp()
     }
     fn lookup_warm_capacity(
         &self,
@@ -673,7 +782,7 @@ impl ModelRuntime {
         let slot = self.execution.lease_sequence(&limits)?;
         let result = (|| {
             self.execution
-                .reset_sequence_reusing_pages(&self.manifest.reset_buffers)?;
+                .reset_sequence_if_dirty(&self.manifest.reset_buffers)?;
             let media = self.prefix_media(&input.input_tokens, &input.images, &input.audios)?;
             self.prepare_owned_visual_capacity(
                 &input.input_tokens,
@@ -686,7 +795,10 @@ impl ModelRuntime {
             let (offset, mut warm, restored_mtp_warmed) =
                 self.restore_prefix(&input.input_tokens, &media, false, &mut prefix)?;
             let mtp_blocked = self.manifest.mtp.as_ref().is_some_and(|spec| {
-                !restored_mtp_warmed || self.should_skip_prefill_mtp_warm(spec, &input.sampling)
+                !restored_mtp_warmed
+                    || (input.max_new_tokens <= 1
+                        && self.lookup_warm_capacity(spec, &input.sampling).is_some())
+                    || self.should_skip_prefill_mtp_warm(spec, &input.sampling)
             });
             if !mtp_blocked
                 && offset > 0
@@ -1262,14 +1374,20 @@ impl ModelRuntime {
             return Err("Missing batch layout".into());
         }
         shapes.sort_unstable();
+        let mut used: usize = selected.iter().map(|(_, n)| n).sum();
+        let total_remaining: usize = candidates
+            .iter()
+            .filter(|&&i| requests[i].prefill_frame.is_none())
+            .map(|&i| Self::prefill_boundary(requests[i]) - requests[i].offset)
+            .sum();
         // Split cold prompt cohorts into real chunks before sharing the dense
-        // projections. Leave room for up to four requests in a 2048-row plan.
-        let per_request_cap = if cap > 128 {
+        // projections, but avoid artificially fragmenting when all queued
+        // prompts fit completely within the remaining packet capacity.
+        let per_request_cap = if cap > 128 && total_remaining > cap.saturating_sub(used) {
             cap / candidates.len().clamp(1, 4)
         } else {
             cap
         };
-        let mut used: usize = selected.iter().map(|(_, n)| n).sum();
         for &i in candidates {
             if requests[i].prefill_frame.is_some() {
                 continue;
@@ -1468,6 +1586,9 @@ impl ModelRuntime {
             Work::Prefill(..) => true,
             Work::MixedSpeculative(_) => true,
             Work::Batch(selected) => selected.iter().any(|&(i, _)| requests[i].prefilling),
+            Work::SampledLookup(choice) => {
+                choice.ordinary.iter().any(|&(i, _)| requests[i].prefilling)
+            }
             _ => false,
         };
         let executed = !matches!(prefill_work, Work::Idle);
@@ -1502,7 +1623,27 @@ impl ModelRuntime {
             }
             Work::SampledLookup(choice) => {
                 let owners = choice.ordinary.len() + choice.proposals.len();
+                let prefills: Vec<_> = choice
+                    .ordinary
+                    .iter()
+                    .copied()
+                    .filter(|&(i, _)| requests[i].prefilling)
+                    .collect();
+                let rows = choice.ordinary.iter().map(|&(_, n)| n).sum::<usize>()
+                    + choice
+                        .proposals
+                        .iter()
+                        .map(|(_, tokens)| tokens.len() + 1)
+                        .sum::<usize>();
+                let began = Instant::now();
                 self.execute_sampled_lookup(requests, choice, &mut output, &mut overlap)?;
+                if !prefills.is_empty() {
+                    let elapsed = began.elapsed().as_secs_f64();
+                    for (i, n) in prefills {
+                        requests[i].credit_s -= elapsed * n as f64 / rows.max(1) as f64;
+                        requests[i].last_prefill = Instant::now();
+                    }
+                }
                 self.scheduler_statistics.speculative_iterations += 1;
                 *self
                     .scheduler_statistics
@@ -1864,7 +2005,12 @@ impl ModelRuntime {
             let native = self
                 .native_prefill_chunk(requests, i, f64::INFINITY, false)
                 .ok_or("Missing native prefill progress")?;
-            if mixed && prefills.len() > 1 {
+            if mixed
+                && prefills.len() > 1
+                && prefills
+                    .iter()
+                    .all(|&j| Self::prefill_boundary(requests[j]) - requests[j].offset <= cap)
+            {
                 let mut joint = vec![];
                 self.pack_prefill(requests, &prefills, &mut joint, cap, f64::INFINITY)?;
                 if joint.len() > 1 && self.prefer_joint_prefill(requests, &joint, f64::INFINITY) {
@@ -1896,16 +2042,12 @@ impl ModelRuntime {
         });
         if mixed && !prefills.is_empty() {
             let mut joint = selected.clone();
-            self.pack_prefill(
-                requests,
-                &prefills,
-                &mut joint,
-                cap,
-                (decode_s + window_s.min(options.prefill_budget_ms / 1000.))
-                    .min(slack)
-                    .max(0.)
-                    * 1000.,
-            )?;
+            // Decoders advance inside the joint packet itself, so no extra
+            // post-prefill decode reserve is needed inside the TPOT budget.
+            let joint_budget_s = slack
+                .min((options.target_tpot_ms / 1000.).max(decode_s + window_s))
+                .max(0.);
+            self.pack_prefill(requests, &prefills, &mut joint, cap, joint_budget_s * 1000.)?;
             // A short prompt that fits alongside decode can start streaming
             // in this packet, without paying for a second target pass.
             let finishes_prompt = joint.iter().any(|&(i, n)| {
@@ -1921,6 +2063,14 @@ impl ModelRuntime {
                     }
                 }
                 joint.sort_unstable_by_key(|(i, _)| requests[*i].slot);
+                if let Some(choice) = self.select_sampled_lookup(
+                    requests,
+                    &joint,
+                    options.max_speculative_tokens,
+                    slack,
+                ) {
+                    return Ok(Work::SampledLookup(choice));
+                }
                 if let Some(speculative) =
                     self.select_mixed_speculation(requests, &joint, options, slack)
                 {
@@ -1962,21 +2112,24 @@ impl ModelRuntime {
         let mut measured = decoders.is_empty() || self.measured_iteration(requests, &decoders);
         let mut prefill_s = 0.;
         let mut has_native = false;
-        let mut loses_tile = false;
+        let mut total_joint_prefill = 0usize;
+        let mut max_native_prefill = 0usize;
         for &(i, n) in joint {
             if !requests[i].prefilling {
                 continue;
             }
+            total_joint_prefill += n;
             let Some(native) = self.native_prefill_chunk(requests, i, native_budget_s, false)
             else {
                 continue;
             };
             has_native = true;
-            loses_tile |= native > n;
+            max_native_prefill = max_native_prefill.max(native);
             let single = [(i, native)];
             measured &= self.measured_iteration(requests, &single);
             prefill_s += self.mean_iteration(requests, &single) * n as f64 / native as f64;
         }
+        let loses_tile = total_joint_prefill < max_native_prefill;
         if !has_native {
             return true;
         }
@@ -2134,16 +2287,43 @@ impl ModelRuntime {
         profile_mark("plan");
         self.scheduler_statistics.batch_plan_s += plan_at.elapsed().as_secs_f64();
         let key = Self::iteration_key(requests, selected);
-        self.execution.execute_batch_operation_with(
-            orinfer_model_sdk::packet::BatchOperation::Ordinary,
-            graph_key,
-            &plan,
-            decode_only,
-            selected
-                .iter()
-                .all(|&(i, _)| requests[i].limit - requests[i].generated >= 2),
-            overlap,
-        )?;
+        let pipeline_sampling = decode_only
+            && self
+                .manifest
+                .sampling
+                .as_ref()
+                .and_then(|s| s.batch.as_ref())
+                .is_some()
+            && selected.len() >= 2
+            && selected.iter().all(|&(i, _)| {
+                let req = &requests[i];
+                !req.prefilling
+                    && req.sampling.temperature > 0.
+                    && req.sampling.top_logprobs.is_none()
+                    && !req.decoder.constrained()
+            });
+        let allow_capture = selected
+            .iter()
+            .all(|&(i, _)| requests[i].limit - requests[i].generated >= 2);
+        if pipeline_sampling {
+            self.execution.execute_batch_operation_async_with(
+                orinfer_model_sdk::packet::BatchOperation::Ordinary,
+                graph_key,
+                &plan,
+                decode_only,
+                allow_capture,
+                overlap,
+            )?;
+        } else {
+            self.execution.execute_batch_operation_with(
+                orinfer_model_sdk::packet::BatchOperation::Ordinary,
+                graph_key,
+                &plan,
+                decode_only,
+                allow_capture,
+                overlap,
+            )?;
+        }
         profile_mark("execute");
         let commit_at = Instant::now();
         *self
@@ -2273,17 +2453,32 @@ impl ModelRuntime {
             };
             self.execution
                 .ensure_sequence_program_at(req.slot, &program, position, chunk)?;
+        }
+        let input_program = if self.manifest.row_execution.is_some() {
+            "batch_target"
+        } else {
+            "target"
+        };
+        let mut input_slots = Vec::with_capacity(selected.len());
+        let mut input_items: Vec<(&str, &[u32], &[u32])> = Vec::with_capacity(selected.len());
+        for &(i, chunk) in selected {
+            let req = &requests[i];
             let (tokens, history) = if req.prefilling {
                 (
                     &req.input[req.offset..req.offset + chunk],
-                    &req.input[..req.offset],
+                    &req.input[req.offset.saturating_sub(2)..req.offset],
                 )
             } else {
                 let last = req.history.len() - 1;
-                (&req.history[last..], &req.history[..last])
+                (
+                    &req.history[last..],
+                    &req.history[last.saturating_sub(2)..last],
+                )
             };
-            self.prepare_batch_target_inputs(req.slot, tokens, history)?;
+            input_slots.push(req.slot);
+            input_items.push((input_program, tokens, history));
         }
+        self.prepare_sequence_program_inputs_batch(&input_slots, &input_items)?;
         let table = self.manifest.state_pointer_table.as_ref().filter(|table| {
             segments.len() <= table.max_rows && segments.iter().any(|s| s.tokens == 1)
         });
@@ -2381,6 +2576,7 @@ impl ModelRuntime {
             }
             if let Some(&token) = sampled.get(&i) {
                 let req = &mut requests[i];
+                req.prompt_lookup.reset_streak();
                 self.commit_sampled_tokens(req, i, vec![token], output)?;
                 continue;
             }

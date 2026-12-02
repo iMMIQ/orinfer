@@ -15,7 +15,7 @@ from orinfer_build.packaging.publication import atomic_model, clone_model, load_
 from orinfer_build.common.files import write_json
 
 FUNCTIONS = {
-    "initialize": ("Counts", "Bias"),
+    "initialize": ("Counts", "Bias", "Control"),
     "history": ("History", "BiasIds", "BiasValues", "Control", "Counts", "Bias"),
     "scores": (
         "Logits",
@@ -30,8 +30,9 @@ FUNCTIONS = {
         "Invalid",
     ),
     "shortlist_bound": ("Maximum", "State", "Control", "Invalid", "Output"),
-    "shortlist_collect": ("Keys", "State", "Control", "Counts", "Output"),
+    "shortlist_collect": ("Logits", "Keys", "Maximum", "State", "Control", "Counts", "Output"),
     "shortlist_sample": (
+        "Logits",
         "Keys",
         "Scores",
         "State",
@@ -41,7 +42,17 @@ FUNCTIONS = {
         "Invalid",
         "Output",
     ),
-    "fallback_masses": ("Scores", "Keys", "State", "Invalid", "Parameters", "Mass", "Output"),
+    "fallback_masses": (
+        "Logits",
+        "Control",
+        "Scores",
+        "Keys",
+        "State",
+        "Invalid",
+        "Parameters",
+        "Mass",
+        "Output",
+    ),
     "radix_histogram": ("Keys", "Mass", "State", "Control", "Parameters", "Invalid", "Hist"),
     "radix_choose": ("Hist", "State", "Control", "Parameters", "Invalid", "Output"),
 }
@@ -157,7 +168,7 @@ def append(data, package, root, output):
                 name,
                 bindings,
                 1,
-                key=f"sampling-{vocab}-{context}-{function}",
+                key=f"sampling-v4-{vocab}-{context}-{function}",
                 symbolic=False,
                 kernel=built,
                 constants=constants,
@@ -188,7 +199,7 @@ def append(data, package, root, output):
                 name,
                 batched_bindings,
                 128,
-                key=f"sampling-rows-{vocab}-{context}-{function}",
+                key=f"sampling-rows-v4-{vocab}-{context}-{function}",
                 kernel=batched,
                 constants=constants,
             )

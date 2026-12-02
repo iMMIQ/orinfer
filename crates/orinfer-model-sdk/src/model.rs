@@ -348,18 +348,20 @@ pub fn validate_graph_branches(manifest: &Manifest, kernels: &[Kernel]) -> Resul
                     .get(name.as_str())
                     .ok_or("Missing fork/join endpoint")?;
             }
-            if branch.iter().any(|name| {
-                manifest
-                    .row_execution
-                    .as_ref()
-                    .and_then(|rows| rows.variants.get(name))
-                    .is_some_and(|variants| variants.iter().any(|v| v.kernels.len() != 1))
-            }) {
-                return Err("Parallel endpoints require one kernel per row choice".into());
-            }
             let [fork, start, end, join] = indices;
             if !(fork < start && start <= end && end + 1 == join) {
                 return Err("Invalid fork/join ordering".into());
+            }
+            // Fork, branch start, and join must always have >= 1 kernel; a distinct
+            // branch end (start < end) may be skipped when fused into branch start.
+            if [&branch[0], &branch[1], &branch[3]].iter().any(|name| {
+                manifest
+                    .row_execution
+                    .as_ref()
+                    .and_then(|rows| rows.variants.get(*name))
+                    .is_some_and(|variants| variants.iter().any(|v| v.kernels.is_empty()))
+            }) {
+                return Err("Parallel endpoints require at least one kernel per row choice".into());
             }
             let (main_reads, main_writes) = io(fork..start)?;
             let (side_reads, side_writes) = io(start..join)?;

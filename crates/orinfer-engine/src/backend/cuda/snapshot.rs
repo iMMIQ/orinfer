@@ -92,7 +92,7 @@ impl Executor {
                 state_ranges.insert(name, range);
             }
         }
-        let new_bytes = size(&state_ranges)?;
+        let new_bytes = state_alloc_bytes(size(&state_ranges)?);
         Ok(Plan {
             owner: self.session.owner,
             state: state_ranges,
@@ -103,16 +103,79 @@ impl Executor {
             new_bytes,
         })
     }
+    #[cfg(test)]
     pub(crate) fn snapshot(&mut self, plan: &Plan) -> Result<Option<Snapshot>> {
+        self.snapshot_recycling(plan, &mut Vec::new())
+    }
+    pub(crate) fn snapshot_recycling(
+        &mut self,
+        plan: &Plan,
+        evicted: &mut Vec<Snapshot>,
+    ) -> Result<Option<Snapshot>> {
         self.session.owner.require(plan.owner)?;
         if !plan.host_inherited.is_empty() {
             return Err("CPU checkpoint plan cannot be captured in device tier".into());
         }
-        self.sync()?;
-        self.collect_snapshots()?;
-        let Some(state) = self.save_ranges(plan.state.clone())? else {
+        let needed = size(&plan.state)?;
+        let mut reused: Option<(u64, usize)> = None;
+        let mut synced = false;
+        if needed > 0 && !evicted.is_empty() {
+            const MAX_SLACK: usize = 16 * 1024 * 1024;
+            let mut candidate: Option<(u64, usize)> = None;
+            'outer: for snap in evicted.iter() {
+                for p in &snap.state {
+                    if p.allocation.handle.is_some() {
+                        continue;
+                    }
+                    let b = p.allocation.bytes;
+                    if b < needed || b > needed.saturating_add(MAX_SLACK) {
+                        continue;
+                    }
+                    let own_refs = snap
+                        .state
+                        .iter()
+                        .chain(&snap.kv)
+                        .filter(|q| Rc::ptr_eq(&q.allocation, &p.allocation))
+                        .count();
+                    if Rc::strong_count(&p.allocation) == own_refs + 1 {
+                        candidate = Some((p.allocation.address, b));
+                        break 'outer;
+                    }
+                }
+            }
+            evicted.clear();
+            if let Some((addr, bytes)) = candidate {
+                self.sync()?;
+                synced = true;
+                let mut allocs = self.session.snapshot_allocations.borrow_mut();
+                if let Some(pos) = allocs.iter().position(|a| {
+                    a.handle.is_none() && a.address == addr && Rc::strong_count(a) == 1
+                }) {
+                    allocs.swap_remove(pos);
+                    reused = Some((addr, bytes));
+                }
+            }
+        } else {
+            evicted.clear();
+        }
+        if !synced
+            && self
+                .session
+                .snapshot_allocations
+                .borrow()
+                .iter()
+                .any(|a| Rc::strong_count(a) == 1)
+        {
+            self.sync()?;
+            synced = true;
+        }
+        self.collect_snapshots_synced(synced)?;
+        let Some(state) = self.save_ranges_with_recycle(plan.state.clone(), reused)? else {
             return Ok(None);
         };
+        if !plan.shared.is_empty() && !synced {
+            self.sync()?;
+        }
         let Some(mut kv) = self.save_kv_ranges(&plan.shared)? else {
             drop(state);
             self.collect_snapshots()?;
@@ -125,7 +188,9 @@ impl Executor {
                 .cloned(),
         );
         let bytes = state.iter().chain(&kv).map(|p| p.range.bytes).sum();
-        self.sync()?;
+        // All D2D snapshot writes are stream-ordered on self.session.stream.
+        // Subsequent consumers on the same stream (restore, next kernels) observe
+        // them in order; host readbacks and frees synchronize explicitly.
         Ok(Some(Snapshot {
             owner: self.session.owner,
             bytes,
@@ -133,18 +198,66 @@ impl Executor {
             kv,
         }))
     }
-    fn save_ranges(&mut self, ranges: BTreeMap<String, Range>) -> Result<Option<Vec<Piece>>> {
-        self.allocate_ranges(ranges, true)
+    fn save_ranges_with_recycle(
+        &mut self,
+        ranges: BTreeMap<String, Range>,
+        reused: Option<(u64, usize)>,
+    ) -> Result<Option<Vec<Piece>>> {
+        let Some((address, alloc_bytes)) = reused else {
+            return self.allocate_ranges(ranges, true);
+        };
+        let used = size(&ranges)?;
+        let allocation = Rc::new(Allocation {
+            id: crate::backend::kv::allocation_id()?,
+            used,
+            native: None,
+            owner: self.session.owner,
+            address,
+            bytes: alloc_bytes,
+            handle: None,
+        });
+        self.session
+            .snapshot_allocations
+            .borrow_mut()
+            .push(Rc::clone(&allocation));
+        let (mut pieces, mut source) = (vec![], 0);
+        for (name, range) in ranges {
+            if range.bytes != 0 {
+                // SAFETY: Reused allocation was synchronized before adoption,
+                // has size >= used, and remains owned by self.session.buffers.
+                unsafe {
+                    check(
+                        sys::cuMemcpyDtoDAsync_v2(
+                            address + source as u64,
+                            self.pointers[&name] + range.offset as u64,
+                            range.bytes,
+                            self.session.stream,
+                        ),
+                        "save prefix extent",
+                    )?;
+                }
+                let count = range.bytes;
+                pieces.push(Piece {
+                    allocation: Rc::clone(&allocation),
+                    name,
+                    range,
+                    source,
+                });
+                source = (source + count + 255) & !255;
+            }
+        }
+        Ok(Some(pieces))
     }
     fn allocate_ranges(
         &mut self,
         ranges: BTreeMap<String, Range>,
         copy: bool,
     ) -> Result<Option<Vec<Piece>>> {
-        let bytes = size(&ranges)?;
-        if bytes == 0 {
+        let used = size(&ranges)?;
+        if used == 0 {
             return Ok(Some(vec![]));
         }
+        let bytes = if copy { state_alloc_bytes(used) } else { used };
         let (mut free, mut total, mut address) = (0, 0, 0);
         // SAFETY: Live context, checked extents. Ownership transfers to Session
         // before any fallible copy; its destructor also handles error paths.
@@ -165,7 +278,7 @@ impl Executor {
         self.session.buffers.push(address);
         let allocation = Rc::new(Allocation {
             id: crate::backend::kv::allocation_id()?,
-            used: bytes,
+            used,
             native: None,
             owner: self.session.owner,
             address,
@@ -407,13 +520,18 @@ impl Executor {
                 )?;
             }
         }
-        self.sync()
+        // All D2D restores are stream-ordered on self.session.stream; subsequent
+        // GPU kernels observe them in order, while host downloads sync explicitly.
+        Ok(())
     }
     pub(crate) fn release_snapshot(&mut self, snapshot: Snapshot) -> Result<()> {
         drop(snapshot);
         self.collect_snapshots()
     }
     pub(crate) fn collect_snapshots(&mut self) -> Result<()> {
+        self.collect_snapshots_synced(false)
+    }
+    fn collect_snapshots_synced(&mut self, already_synced: bool) -> Result<()> {
         if self
             .session
             .snapshot_allocations
@@ -423,7 +541,9 @@ impl Executor {
         {
             return Ok(());
         }
-        self.sync()?;
+        if !already_synced {
+            self.sync()?;
+        }
         let mut allocations = self.session.snapshot_allocations.borrow_mut();
         let mut i = 0;
         while i < allocations.len() {
@@ -464,6 +584,16 @@ impl Executor {
             allocations.swap_remove(i);
         }
         Ok(())
+    }
+}
+fn state_alloc_bytes(bytes: usize) -> usize {
+    // Round large state snapshots to 8 MiB buckets so evicted prefix slabs
+    // match incoming KV-tail variations and recycle in-place without nvmap churn.
+    const BUCKET: usize = 8 * 1024 * 1024;
+    if bytes >= 32 * 1024 * 1024 {
+        bytes.saturating_add(BUCKET - 1) & !(BUCKET - 1)
+    } else {
+        bytes
     }
 }
 fn can_alias(p: &Piece, granularity: usize) -> bool {

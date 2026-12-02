@@ -81,8 +81,8 @@ pub(super) fn register(m: &mut Manifest) -> Result<()> {
         .dynamic_batch_kernels
         .keys()
         .filter(|name| {
-            name.starts_with("flash_decode/")
-                && (name.contains("/rows/") || name.contains("/skip/"))
+            (name.starts_with("flash_decode/") || name.starts_with("draft_rows/"))
+                && (name.contains("/rows/") || name.contains("/skip/") || name.contains("/choice/"))
         })
         .map(|name| Operation::Kernel { name: name.clone() })
         .collect::<Vec<_>>();
@@ -171,7 +171,14 @@ pub(super) fn configure(m: &mut Manifest, kernels: &[crate::artifact::Kernel]) -
         rows.program_capacities.insert(program.clone(), capacity);
         rows.programs.insert(program);
     }
-    rows.variants.extend(variants);
+    for (slot, mut list) in variants {
+        let entry = rows.variants.entry(slot).or_default();
+        entry.append(&mut list);
+        entry.sort_by_key(|v| v.min_rows);
+        if entry.windows(2).any(|v| v[0].max_rows >= v[1].min_rows) {
+            return Err("Overlapping compiled decode row selections".into());
+        }
+    }
     // A single decoder is a supported packet; advertise it after mixed plans
     // are registered, since their independent head profiles start at two.
     m.batch_profiles.insert(0, 1);

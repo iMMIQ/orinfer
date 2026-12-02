@@ -12,6 +12,13 @@ from kernels.shared.rows import row_count
 
 from kernels.cuda.model.e8p_core import SOURCE, mma_pair, store_rows, low_plane, high_plane
 
+_DIRECT_SOURCE = (
+    SOURCE
+    + r"""
+__device__ __forceinline__ unsigned nib_prefill(unsigned c,unsigned b){unsigned pp=__popc(c&255u)&1u;unsigned sel=(c&0x33u)|((c&0xccu)<<6);return b^__byte_perm(0xeee00e00u,0u,sel)^(pp*0x1111111fu);}
+"""
+)
+
 
 @orin_jit
 def split_a8(rows, K, dynamic_rows=False):
@@ -53,7 +60,18 @@ def split_a8(rows, K, dynamic_rows=False):
     }
 )
 def e8p_exact_grouped(
-    rows, E, tiles, N, K, *, block_m=16, stages=2, dynamic_rows=False, warp_private=False
+    rows,
+    E,
+    tiles,
+    N,
+    K,
+    *,
+    block_m=16,
+    stages=2,
+    dynamic_rows=False,
+    warp_private=False,
+    direct_reg=False,
+    minimum_blocks=1,
 ):
     if (
         any(type(x) is not int or x <= 0 for x in (rows, E, tiles, N, K))
@@ -62,6 +80,10 @@ def e8p_exact_grouped(
         or type(block_m) is not int
         or block_m not in (8, 16)
         or type(warp_private) is not bool
+        or type(direct_reg) is not bool
+        or (direct_reg and block_m != 8)
+        or type(minimum_blocks) is not int
+        or not 1 <= minimum_blocks <= 16
         or type(stages) is not int
         or stages not in (2, 3, 4)
         or K // 64 < stages - 1
@@ -71,7 +93,7 @@ def e8p_exact_grouped(
     # NCU identifies excess shared wavefronts for strided stores. Swizzle
     # sixteen-byte row halves so ldmatrix and writes both use distinct banks.
     # The small decode tile benefits from weight swizzling only.
-    input_stride, input_mask = (32, 16) if BM == 16 else (48, 0)
+    input_stride, input_mask = (32, 16) if (BM == 16 or direct_reg) else (48, 0)
     rows = row_count(rows, dynamic_rows)
     launch_tiles = T.min(tiles, T.ceildiv(rows, BM) + T.min(E, rows)) if dynamic_rows else tiles
 
@@ -94,13 +116,15 @@ def e8p_exact_grouped(
         Out: T.Tensor((rows, N), T.float16),
     ):
         with T.Kernel(T.ceildiv(N, BN), launch_tiles, threads=128) as (bx, tile):
-            T.import_source(SOURCE)
+            T.import_source(_DIRECT_SOURCE if direct_reg else SOURCE)
+            if minimum_blocks > 1:
+                T.annotate_min_blocks_per_sm(minimum_blocks)
             tid = T.get_thread_binding()
             lane = tid % 32
             warp = tid // 32
             packed = T.alloc_shared((stages, BN, 8), T.uint16)
             inputs = T.alloc_shared((stages, 2, BM, input_stride), T.int8)
-            weights = T.alloc_shared((BN, 32), T.int8)
+            weights = None if direct_reg else T.alloc_shared((BN, 32), T.int8)
             book = T.alloc_shared((256,), T.uint32)
             lo = T.alloc_local((BM,), T.int32)
             hi = T.alloc_local((BM,), T.int32)
@@ -123,7 +147,7 @@ def e8p_exact_grouped(
                         8,
                         predicate=bx * BN + tid < N,
                     )
-                    if tid < BM * 2:
+                    if tid < (count * 2 if direct_reg else BM * 2):
                         T.ptx_cp_async(
                             T.access_ptr(
                                 inputs[
@@ -199,7 +223,7 @@ def e8p_exact_grouped(
                             8,
                             predicate=bx * BN + tid < N,
                         )
-                        if tid < BM * 2:
+                        if tid < (count * 2 if direct_reg else BM * 2):
                             T.ptx_cp_async(
                                 T.access_ptr(
                                     inputs[
@@ -245,72 +269,100 @@ def e8p_exact_grouped(
                                 predicate=offset + tid // 2 < rows,
                             )
                         T.ptx_commit_group()
-                    for i in T.unroll(4):
-                        n = warp * 32 + lane // 4 + i * 8 if warp_private else tid // 4 + i * 32
-                        both = T.call_pure_extern(
-                            "uint32",
-                            "nib_pair",
-                            T.access_ptr(packed[slot, n, (tid % 4) * 2], "r", 2),
-                        )
-                        c0 = both & T.uint32(65535)
-                        c1 = both >> 16
-                        d0 = T.call_pure_extern("uint32", "nib_fast", c0, book[c0 >> 8])
-                        d1 = T.call_pure_extern("uint32", "nib_fast", c1, book[c1 >> 8])
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "nib_store2",
-                                T.access_ptr(
-                                    weights[n, ((tid % 4) * 8) ^ (((n // 4) % 2) * 16)], "w", 8
-                                ),
-                                d0,
-                                d1,
-                            )
-                        )
-                    if warp_private:
-                        # Each warp decodes and reads only its own 32 columns.
-                        T.sync_warp()
-                    else:
-                        T.sync_threads()
-                    for stripe in T.unroll(BM // 8):
-                        m = lane % 8 + stripe * 8
+                    if direct_reg:
+                        m = lane % 8
                         col = (lane // 8 % 2) * 16
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "nib_ldm2",
-                                T.access_ptr(
-                                    inputs[slot, 0, m, col ^ (((m // 4) % 2) * input_mask)], "r", 16
-                                ),
-                                T.access_ptr(a[stripe * 2], "w", 2),
-                            )
-                        )
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "nib_ldm2",
-                                T.access_ptr(
-                                    inputs[slot, 1, m, col ^ (((m // 4) % 2) * input_mask)], "r", 16
-                                ),
-                                T.access_ptr(a[BM // 4 + stripe * 2], "w", 2),
-                            )
-                        )
-                    for nt in T.unroll(2):
-                        n = warp * 32 + nt * 16 + lane % 16
-                        col = (lane // 16) * 16
+                        addr = col ^ (((m // 4) % 2) * input_mask)
+                        planes = T.alloc_local((4,), T.uint32)
                         T.evaluate(
                             T.call_extern(
                                 "void",
                                 "nib_ldm4",
-                                T.access_ptr(weights[n, col ^ (((n // 4) % 2) * 16)], "r", 16),
-                                v.access_ptr("w"),
+                                T.access_ptr(inputs[slot, lane // 16, m, addr], "r", 16),
+                                T.access_ptr(planes[0], "w", 4),
                             )
                         )
+                        a[0], a[1], a[2], a[3] = planes[0], planes[1], planes[2], planes[3]
+                        for nt in T.unroll(2):
+                            for rr in T.unroll(4):
+                                n = warp * 32 + nt * 16 + lane // 4 + (rr % 2) * 8
+                                c_col = lane % 4 + (rr // 2) * 4
+                                code = T.cast(packed[slot, n, c_col], T.uint32)
+                                v[rr] = T.call_pure_extern(
+                                    "uint32", "nib_prefill", code, book[code >> 8]
+                                )
+                            multiply(lo, hi, v, a, nt, 0)
+                    else:
+                        for i in T.unroll(4):
+                            n = warp * 32 + lane // 4 + i * 8 if warp_private else tid // 4 + i * 32
+                            both = T.call_pure_extern(
+                                "uint32",
+                                "nib_pair",
+                                T.access_ptr(packed[slot, n, (tid % 4) * 2], "r", 2),
+                            )
+                            c0 = both & T.uint32(65535)
+                            c1 = both >> 16
+                            d0 = T.call_pure_extern("uint32", "nib_fast", c0, book[c0 >> 8])
+                            d1 = T.call_pure_extern("uint32", "nib_fast", c1, book[c1 >> 8])
+                            T.evaluate(
+                                T.call_extern(
+                                    "void",
+                                    "nib_store2",
+                                    T.access_ptr(
+                                        weights[n, ((tid % 4) * 8) ^ (((n // 4) % 2) * 16)], "w", 8
+                                    ),
+                                    d0,
+                                    d1,
+                                )
+                            )
+                        if warp_private:
+                            # Each warp decodes and reads only its own 32 columns.
+                            T.sync_warp()
+                        else:
+                            T.sync_threads()
                         for stripe in T.unroll(BM // 8):
-                            multiply(lo, hi, v, a, nt, stripe)
-                    # The next stage's CTA barrier also orders the input ring.
-                    if not warp_private:
-                        T.sync_threads()
+                            m = lane % 8 + stripe * 8
+                            col = (lane // 8 % 2) * 16
+                            T.evaluate(
+                                T.call_extern(
+                                    "void",
+                                    "nib_ldm2",
+                                    T.access_ptr(
+                                        inputs[slot, 0, m, col ^ (((m // 4) % 2) * input_mask)],
+                                        "r",
+                                        16,
+                                    ),
+                                    T.access_ptr(a[stripe * 2], "w", 2),
+                                )
+                            )
+                            T.evaluate(
+                                T.call_extern(
+                                    "void",
+                                    "nib_ldm2",
+                                    T.access_ptr(
+                                        inputs[slot, 1, m, col ^ (((m // 4) % 2) * input_mask)],
+                                        "r",
+                                        16,
+                                    ),
+                                    T.access_ptr(a[BM // 4 + stripe * 2], "w", 2),
+                                )
+                            )
+                        for nt in T.unroll(2):
+                            n = warp * 32 + nt * 16 + lane % 16
+                            col = (lane // 16) * 16
+                            T.evaluate(
+                                T.call_extern(
+                                    "void",
+                                    "nib_ldm4",
+                                    T.access_ptr(weights[n, col ^ (((n // 4) % 2) * 16)], "r", 16),
+                                    v.access_ptr("w"),
+                                )
+                            )
+                            for stripe in T.unroll(BM // 8):
+                                multiply(lo, hi, v, a, nt, stripe)
+                        # The next stage's CTA barrier also orders the input ring.
+                        if not warp_private:
+                            T.sync_threads()
                 store(lo, hi, Sum, WS, AS, Out, bx, warp, lane, count, expert, offset, offset)
 
     return exact_e8p_int4

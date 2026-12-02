@@ -49,12 +49,12 @@ DEFAULT_ROW_SPECS = {
     "17-31": (
         1024,
         True,
-        dict(algorithm="tensor_core", block_m=32, block_n=32, block_k=256, stages=2),
+        dict(algorithm="tensor_core", block_m=32, block_n=32, block_k=256, stages=1),
     ),
     "32-32": (
         32,
         False,
-        dict(algorithm="tensor_core", block_m=32, block_n=32, block_k=256, stages=2),
+        dict(algorithm="tensor_core", block_m=32, block_n=32, block_k=256, stages=1),
     ),
 }
 
@@ -401,7 +401,7 @@ def publish(data, package, manifest, compiler, *, weights_dir: Path, row_specs=N
             replaced[proj_name] = base_item
             new_launches[proj_name] = base_launch
 
-            for first, last, block_m in ((769, cap - 1, 128), (cap, cap, 64)):
+            for first, last, block_m in ((512, 1023, 64), (1024, cap, 128)):
                 base = f"{proj_name}/choice/{first}-{last}/1"
                 for idx, (bindings, key, build, symbolic) in enumerate(
                     (
@@ -419,7 +419,7 @@ def publish(data, package, manifest, compiler, *, weights_dir: Path, row_specs=N
                                 "TokenScale": pb["AS"],
                                 "Output": pb["Out"],
                             },
-                            f"q4-expanded-int8-{cap}-2560x6144-bm{block_m}",
+                            f"q4-expanded-int8-v3-{cap}-2560x6144-bm{block_m}-g4-t128",
                             partial(
                                 int8_projection.__wrapped__,
                                 cap,
@@ -428,7 +428,10 @@ def publish(data, package, manifest, compiler, *, weights_dir: Path, row_specs=N
                                 block_m=block_m,
                                 block_n=128,
                                 block_k=128,
+                                group_m=4,
                                 dynamic_rows=True,
+                                cache_scales=True,
+                                threads=128,
                             ),
                             True,
                         ),

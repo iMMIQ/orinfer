@@ -398,12 +398,15 @@ pub(crate) struct Profiles {
     timings: Curves,
     stages: BTreeMap<(usize, usize, bool), f64>,
     restore_s_per_byte: f64,
+    store_s: Option<f64>,
     dynamic: Option<DynamicPrefill>,
 }
 
 struct DynamicPrefill {
     capacity: usize,
     seconds_per_row: Option<f64>,
+    small_chunk: Option<(f64, f64)>,
+    large_chunk: Option<(f64, f64)>,
 }
 
 impl Profiles {
@@ -418,6 +421,7 @@ impl Profiles {
             timings: Default::default(),
             stages: BTreeMap::new(),
             restore_s_per_byte: 1. / 20e9,
+            store_s: None,
             dynamic: None,
         }
     }
@@ -426,6 +430,8 @@ impl Profiles {
         self.dynamic = Some(DynamicPrefill {
             capacity,
             seconds_per_row: None,
+            small_chunk: None,
+            large_chunk: None,
         });
         self
     }
@@ -461,6 +467,16 @@ impl Profiles {
                     .seconds_per_row
                     .map_or(sample, |old| old * (1. - weight) + sample * weight),
             );
+            let point = (chunk as f64, seconds);
+            if chunk <= 768 {
+                dynamic.small_chunk = Some(dynamic.small_chunk.map_or(point, |(c, s)| {
+                    (c * 0.8 + point.0 * 0.2, s * 0.8 + point.1 * 0.2)
+                }));
+            } else if chunk >= 1024 {
+                dynamic.large_chunk = Some(dynamic.large_chunk.map_or(point, |(c, s)| {
+                    (c * 0.8 + point.0 * 0.2, s * 0.8 + point.1 * 0.2)
+                }));
+            }
         }
         self.timings
             .sample(Self::work(chunk, context), Path::Direct)
@@ -538,6 +554,27 @@ impl Profiles {
         if bytes > 0 && seconds.is_finite() && seconds > 0. {
             self.restore_s_per_byte = self.restore_s_per_byte * 0.8 + seconds / bytes as f64 * 0.2;
         }
+    }
+    pub fn observe_store(&mut self, seconds: f64) {
+        if seconds.is_finite() && seconds > 0. {
+            self.store_s = Some(
+                self.store_s
+                    .map_or(seconds, |old| old * 0.8 + seconds * 0.2),
+            );
+        }
+    }
+    fn dynamic_split_extra(&self) -> f64 {
+        let Some(dynamic) = &self.dynamic else {
+            return 0.;
+        };
+        let intercept = match (dynamic.small_chunk, dynamic.large_chunk) {
+            (Some((c1, t1)), Some((c2, t2))) if c2 >= c1 + 512. && t2 > t1 => {
+                let slope = (t2 - t1) / (c2 - c1);
+                (t1 - slope * c1).max(0.)
+            }
+            _ => 0.,
+        };
+        intercept + self.store_s.unwrap_or(0.)
     }
     pub fn restore_cost(&self, bytes: usize) -> f64 {
         bytes as f64 * self.restore_s_per_byte
@@ -627,6 +664,16 @@ impl Profiles {
             // The boundary before <think> can be reused after template rendering.
             return true;
         }
+        if self.dynamic.is_some()
+            && !reused
+            && end.saturating_sub(start) >= 512
+            && prefix.saturating_sub(start) < 256
+            && end.saturating_sub(prefix) > 8
+        {
+            // Splitting a short unconfirmed prefix (<256 tok) out of a large dynamic
+            // chunk adds a full MoE weight pass plus checkpoint store cost.
+            return false;
+        }
         let mut trial = checkpoints.clone();
         trial.insert(prefix);
         let (mut previous, mut split) = (start, 0.);
@@ -643,9 +690,16 @@ impl Profiles {
         // large chunk. Periodic checkpoints are already chunk boundaries.
         // Account from the restored endpoint and include already admitted
         // boundaries, rather than evaluating each split against a cold run.
-        let extra = (split - baseline).max(0.);
+        let extra_base = (split - baseline).max(0.);
+        let extra = if self.dynamic.is_some() && extra_base > 0. {
+            extra_base.max(self.dynamic_split_extra())
+        } else {
+            extra_base
+        };
         let allowance = if end.saturating_sub(prefix) == 1 {
             (baseline * 0.1).min(0.05)
+        } else if self.dynamic.is_some() && !reused {
+            (baseline * 0.1).clamp(0.05, 0.12)
         } else {
             (baseline * 0.1).max(0.05)
         };

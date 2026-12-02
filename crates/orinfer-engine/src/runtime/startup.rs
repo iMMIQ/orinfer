@@ -34,6 +34,73 @@ pub(super) fn kernels(
                     }),
             );
         }
+        if let Some(spec) = &manifest.mtp
+            && spec.batch_commit
+            && (spec.batch_verification_tokens.contains(&4)
+                || spec.batch_verification_tokens.contains(&8))
+        {
+            for (op, lens) in [
+                (
+                    orinfer_model_sdk::packet::BatchOperation::MixedRows { prefills: 3 },
+                    vec![1usize, 1, 1, 4],
+                ),
+                (
+                    orinfer_model_sdk::packet::BatchOperation::MixedRows { prefills: 2 },
+                    vec![1usize, 1, 4, 4],
+                ),
+                (
+                    orinfer_model_sdk::packet::BatchOperation::MixedRows { prefills: 2 },
+                    vec![1usize, 1, 4, 8],
+                ),
+                (
+                    orinfer_model_sdk::packet::BatchOperation::MixedRows { prefills: 3 },
+                    vec![1usize, 1, 1, 8],
+                ),
+                (
+                    orinfer_model_sdk::packet::BatchOperation::MixedRows { prefills: 2 },
+                    vec![1usize, 1, 8, 8],
+                ),
+                (
+                    orinfer_model_sdk::packet::BatchOperation::Commit,
+                    vec![4usize],
+                ),
+                (
+                    orinfer_model_sdk::packet::BatchOperation::Commit,
+                    vec![8usize],
+                ),
+            ] {
+                let segments: Vec<_> = lens
+                    .iter()
+                    .enumerate()
+                    .map(
+                        |(slot, &tokens)| orinfer_model_sdk::architecture::BatchSegment {
+                            slot,
+                            tokens,
+                        },
+                    )
+                    .collect();
+                if let Ok((ops, _)) = adapter.batch_operation(&segments, op, true) {
+                    kernels.extend(ops.into_iter().filter_map(|op| match op.operation {
+                        crate::model::Operation::Kernel { name } => Some(name),
+                        _ => None,
+                    }));
+                }
+            }
+        }
+    }
+    if let Some(row_exec) = &manifest.row_execution {
+        let base_names: Vec<String> = kernels.iter().cloned().collect();
+        for name in &base_names {
+            if let Some(variants) = row_exec.variants.get(name) {
+                for &rows in &[4usize, 7, 10, 11, 14, 18, 64, 256, 640, 1200, 2048] {
+                    if let Some(variant) = variants.iter().find(|v| v.accepts(rows)) {
+                        for k in &variant.kernels {
+                            kernels.insert(k.clone());
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(kernels)
 }

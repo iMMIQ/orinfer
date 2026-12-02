@@ -195,7 +195,7 @@ class Pipeline:
 
     def run(self, *, shortlist=True):
         k = self.kernels
-        k["initialize"](self.counts, self.bias)
+        k["initialize"](self.counts, self.bias, self.control)
         k["history"](
             self.history, self.bias_ids, self.bias_values, self.control, self.counts, self.bias
         )
@@ -213,8 +213,17 @@ class Pipeline:
         )
         if shortlist:
             k["shortlist_bound"](self.maximum, self.state, self.control, self.invalid, self.output)
-            k["shortlist_collect"](self.keys, self.state, self.control, self.counts, self.output)
+            k["shortlist_collect"](
+                self.logits,
+                self.keys,
+                self.maximum,
+                self.state,
+                self.control,
+                self.counts,
+                self.output,
+            )
             k["shortlist_sample"](
+                self.logits,
                 self.keys,
                 self.scores,
                 self.state,
@@ -225,6 +234,8 @@ class Pipeline:
                 self.output,
             )
             k["fallback_masses"](
+                self.logits,
+                self.control,
                 self.scores,
                 self.keys,
                 self.state,
@@ -235,6 +246,8 @@ class Pipeline:
             )
         else:
             k["masses"](
+                self.logits,
+                self.control,
                 self.scores,
                 self.keys,
                 self.maximum,

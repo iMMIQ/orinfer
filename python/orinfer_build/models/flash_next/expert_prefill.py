@@ -102,12 +102,14 @@ def _dispatch_choices(data, package, compiler, preceding, projection, kernels, d
 
 
 def publish(data, package, manifest, compiler):
-    from kernels.cuda.model import e8p_prefill, moe
+    from kernels.cuda.model import e8p_prefill, moe, rotation_a8
 
-    # SM87 gate/up benefits from smaller output tiles and fixed short-tail
-    # loops. Real prefill routing favors the wider row tile from 1200 rows.
+    # SM87 gate/up uses BM=32 BN=128 + minimum_blocks=2 on 512..1999 and folded BM=64 BN=128 +
+    # minimum_blocks=2 on 2000..4096 (-7.7ms @ 2048 skewed, -32.5ms @ 4096 zipf, bit-exact);
+    # down retains e8p_down_kcached(n_mult=5, minimum_blocks=2) across 512..4096.
     first, block_m = 1200, 32
-    merge_from, base_tile = 640, 16
+    fold_from = 2000
+    merge_from, base_tile = 64, 16
     text = package["config_signature"]["text"]
     experts, top = text["num_experts"], text["num_experts_per_tok"]
     kernels = {k["name"]: k for k in package["kernels"]}
@@ -119,6 +121,8 @@ def publish(data, package, manifest, compiler):
             continue
         capacity = tile_capacity(rows, experts, top, block_m)
         suffix = f"/choice/{first}-{rows}/1/k0"
+        mid_wide = f"/choice/{first}-{fold_from - 1}/1/k0"
+        fold_wide = f"/choice/{fold_from}-{rows}/1/k0"
         merged = f"/choice/{merge_from}-{first - 1}/1/k0"
         groups = {}
         for op in manifest["programs"][plan["prefill_program"]]:
@@ -132,13 +136,33 @@ def publish(data, package, manifest, compiler):
             if len(projections) != 2:
                 raise ValueError("Expected paired Flash prefill expert projections")
             preceding = operations[: operations.index(projections[0])]
-            prefix, tiles = None, None
+            prefix, tiles, hist = None, None, None
             for old in preceding:
                 pointers = compiler.pointers(old)
                 if set(pointers) == {"Counts", "RowOffsets", "TileOffsets", "TileCount"}:
                     prefix = old, pointers
                 if set(pointers) == {"Counts", "TileOffsets", "TileExpert", "TileRow"}:
                     tiles = old, pointers
+                if set(pointers) == {"IDs", "Partial", "Slots"} and old["grid"][1:] == [experts, 1]:
+                    hist = old, pointers
+            if hist is not None:
+                hist_kernel, hist_args = hist
+                hchoice = f"{hist_kernel['name']}/choice/256-{rows}/1/k0"
+                added[hchoice], launches[hchoice] = compiler.emit(
+                    hist_kernel,
+                    hchoice,
+                    hist_args,
+                    rows,
+                    build=partial(
+                        moe.expert_histogram_local_smem.__wrapped__,
+                        rows,
+                        experts,
+                        top,
+                        1024,
+                        dynamic_rows=True,
+                    ),
+                    key=f"flash-hist-smem-det-{rows}-{experts}-{top}-1024",
+                )
             dispatch, dispatch_launches, replaced = _dispatch_choices(
                 data, package, compiler, preceding, projections[0], kernels, dynamic, rows
             )
@@ -164,11 +188,21 @@ def publish(data, package, manifest, compiler):
 
             def emit(old, pointers, build, key, multiplier=1, *, selection=suffix, extra=()):
                 name = old["name"] + selection
-                previous = {old["name"] + f"/choice/{start}-{rows}/1/k0" for start in (1280, 2048)}
+                previous = (
+                    {
+                        old["name"] + f"/choice/{start}-{rows}/1/k0"
+                        for start in (1200, 1280, 2000, 2048)
+                    }
+                    | {
+                        old["name"] + f"/choice/{start}-{first - 1}/1/k0"
+                        for start in (64, 256, 512, 640)
+                    }
+                    | {old["name"] + f"/choice/{first}-{fold_from - 1}/1/k0"}
+                )
                 choices = {n for n in kernels if n.startswith(old["name"] + "/choice/")}
                 if choices - ({name} | previous | {old["name"] + choice for choice in extra}):
                     raise ValueError("Overlapping Flash prefill expert choices")
-                obsolete.update(choices & previous)
+                obsolete.update((choices & previous) - ({name} | {old["name"] + c for c in extra}))
                 if old["name"] in dynamic and dynamic[old["name"]]["capacity"] != rows:
                     raise ValueError("Unexpected Flash prefill expert capacity")
                 added[name], launches[name] = compiler.emit(
@@ -198,6 +232,12 @@ def publish(data, package, manifest, compiler):
                 ),
                 f"flash-routing-tiles-{rows}-{experts}-{top}-{block_m}",
             )
+            base_capacity = tile_capacity(rows, experts, top, base_tile)
+            if any(
+                compiler.buffers[tile_args[role]["name"]]["shape"][0] < base_capacity
+                for role in ("TileExpert", "TileRow")
+            ):
+                raise ValueError("Paired expert projection exceeds its routing workspace")
             for projection, gate_up in zip(projections, (True, False), strict=True):
                 pointers = compiler.pointers(projection)
                 for consumer, source in (
@@ -214,38 +254,50 @@ def publish(data, package, manifest, compiler):
                 if bank["dtype"] != "u16" or count != experts or words != 8:
                     raise ValueError("Expected a compressed K64 Q2 expert bank")
                 k = blocks * 64
-                emit(
-                    projection,
-                    pointers,
-                    lambda: e8p_prefill.e8p_prefill_grouped.__wrapped__(
-                        rows * top,
-                        experts,
-                        capacity,
-                        n,
-                        k,
-                        dynamic_rows=True,
-                        block_m=block_m,
-                        block_n=64 if gate_up else 128,
-                        specialize_tails=gate_up,
-                    ),
-                    f"expert-wide-{'gate-up-ldm4' if gate_up else 'down'}-{rows}-{experts}-{top}-{n}-{k}",
-                    multiplier=top,
-                    extra=(merged,) if gate_up else (),
-                )
                 if gate_up:
-                    # The base router and down projection retain 16-row
-                    # tiles in this interval. Gate/up consumes pairs from
-                    # the same offsets and writes the original routed rows.
-                    base_capacity = tile_capacity(rows, experts, top, base_tile)
-                    if any(
-                        compiler.buffers[tile_args[role]["name"]]["shape"][0] < base_capacity
-                        for role in ("TileExpert", "TileRow")
-                    ):
-                        raise ValueError("Paired gate/up exceeds its routing workspace")
                     emit(
                         projection,
                         pointers,
-                        lambda: e8p_prefill.e8p_prefill_grouped.__wrapped__(
+                        lambda n=n, k=k: e8p_prefill.e8p_prefill_grouped.__wrapped__(
+                            rows * top,
+                            experts,
+                            capacity,
+                            n,
+                            k,
+                            dynamic_rows=True,
+                            block_m=block_m,
+                            block_n=128,
+                            minimum_blocks=2,
+                            specialize_tails=True,
+                        ),
+                        f"expert-wide-gate-up-ldm4-bn128-mb2-v1-{rows}-{experts}-{top}-{n}-{k}",
+                        multiplier=top,
+                        selection=mid_wide,
+                        extra=(merged, fold_wide),
+                    )
+                    emit(
+                        projection,
+                        pointers,
+                        lambda n=n, k=k: e8p_prefill.e8p_prefill_fold64.__wrapped__(
+                            rows * top,
+                            experts,
+                            capacity,
+                            n,
+                            k,
+                            dynamic_rows=True,
+                            merge_routed_tiles=True,
+                            minimum_blocks=2,
+                            block_n=128,
+                        ),
+                        f"expert-wide-gate-up-fold64-bn128-mb2-v1-{rows}-{experts}-{top}-{n}-{k}",
+                        multiplier=top,
+                        selection=fold_wide,
+                        extra=(merged, mid_wide),
+                    )
+                    emit(
+                        projection,
+                        pointers,
+                        lambda n=n, k=k: e8p_prefill.e8p_prefill_grouped.__wrapped__(
                             rows * top,
                             experts,
                             base_capacity,
@@ -253,14 +305,83 @@ def publish(data, package, manifest, compiler):
                             k,
                             dynamic_rows=True,
                             block_m=block_m,
-                            block_n=64,
+                            block_n=128,
+                            minimum_blocks=2,
                             specialize_tails=True,
                             merge_routed_tiles=True,
                         ),
-                        f"expert-gate-up-paired-{rows}-{experts}-{top}-{n}-{k}",
+                        f"expert-gate-up-paired-bn128-mb2-{rows}-{experts}-{top}-{n}-{k}",
+                        multiplier=top,
+                        selection=merged,
+                        extra=(mid_wide, fold_wide),
+                    )
+                else:
+                    emit(
+                        projection,
+                        pointers,
+                        lambda n=n, k=k: e8p_prefill.e8p_down_kcached.__wrapped__(
+                            rows * top,
+                            experts,
+                            capacity,
+                            n,
+                            k,
+                            n_mult=5,
+                            minimum_blocks=2,
+                            dynamic_rows=True,
+                            row_major=False,
+                            merge_routed_tiles=False,
+                        ),
+                        f"expert-wide-down-kc5-mb2-v1-{rows}-{experts}-{top}-{n}-{k}",
+                        multiplier=top,
+                        extra=(merged,),
+                    )
+                    emit(
+                        projection,
+                        pointers,
+                        lambda n=n, k=k: e8p_prefill.e8p_down_kcached.__wrapped__(
+                            rows * top,
+                            experts,
+                            base_capacity,
+                            n,
+                            k,
+                            n_mult=5,
+                            minimum_blocks=2,
+                            dynamic_rows=True,
+                            row_major=False,
+                            merge_routed_tiles=True,
+                        ),
+                        f"expert-down-paired-kc5-mb2-v1-{rows}-{experts}-{top}-{n}-{k}",
                         multiplier=top,
                         selection=merged,
                         extra=(suffix,),
+                    )
+            # Upgrade prefill K=640 SwiGLU rotate_pack_a8_kernel to uint2+2KB SMEM bit-exact warp FHT.
+            between = operations[
+                operations.index(projections[0]) + 1 : operations.index(projections[1])
+            ]
+            for op in between:
+                rchoice = f"{op['name']}/choice/64-{rows}/1/k0"
+                rot_old = kernels.get(rchoice)
+                if rot_old is None or rot_old["symbol"] != "rotate_pack_a8_kernel":
+                    continue
+                rptr = compiler.pointers(rot_old)
+                if set(rptr) == {"X", "Signs", "S", "Low", "High", "Sum"} and compiler.buffers[
+                    rptr["Signs"]["name"]
+                ]["shape"] == [640]:
+                    added[rchoice], launches[rchoice] = compiler.emit(
+                        rot_old,
+                        rchoice,
+                        rptr,
+                        rows,
+                        build=partial(
+                            rotation_a8.rotate_pack_swiglu_k640_warp.__wrapped__,
+                            rows * top,
+                            640,
+                            dynamic_rows=True,
+                            rows_per_cta=4,
+                        ),
+                        key=f"flash-rotate-pack-k640-warp-v2-{rows}-{top}",
+                        multiplier=top,
                     )
     if not added:
         raise ValueError("Missing wide Flash prefill expert bindings")

@@ -58,7 +58,8 @@ impl Adapter for Flash {
             }
             packet::BatchOperation::Draft
             | packet::BatchOperation::Warm
-            | packet::BatchOperation::DraftHead => {
+            | packet::BatchOperation::DraftHead
+            | packet::BatchOperation::WarmHead => {
                 let plan = draft_batch::plan(&self.manifest, segments, operation, include_plan)?;
                 Ok((plan, vec![]))
             }
@@ -151,6 +152,55 @@ impl Adapter for Flash {
         )?;
         self.inputs.prepare_for(program, tokens, history, capacity)
     }
+    fn prepare_batch(
+        &self,
+        items: &[(&str, &[u32], &[u32])],
+    ) -> Result<Vec<Vec<(String, Vec<u8>)>>> {
+        if items.len() <= 1 {
+            return items
+                .iter()
+                .map(|&(program, tokens, history)| self.prepare(program, tokens, history))
+                .collect();
+        }
+        let has_segments = self
+            .manifest
+            .batch_layout
+            .as_ref()
+            .is_some_and(|l| l.segment_tokens > 0);
+        let verification = self
+            .manifest
+            .mtp
+            .as_ref()
+            .map_or(&[][..], |s| s.verification_plans.as_slice());
+        let mut resolved = Vec::with_capacity(items.len());
+        let mut all_target = true;
+        for &(program, tokens, history) in items {
+            if program == "batch_target" && tokens.len() > 1 && has_segments {
+                resolved.push((tokens, history, 4096));
+            } else {
+                let (kind, cap) = inputs::layout(
+                    &self.manifest.prefill_plans,
+                    verification,
+                    program,
+                    tokens.len(),
+                )?;
+                if kind == "target" {
+                    resolved.push((tokens, history, cap));
+                } else {
+                    all_target = false;
+                    break;
+                }
+            }
+        }
+        if all_target {
+            self.inputs.prepare_batch_target(&resolved)
+        } else {
+            items
+                .iter()
+                .map(|&(program, tokens, history)| self.prepare(program, tokens, history))
+                .collect()
+        }
+    }
     fn batch(&self, segments: &[BatchSegment], include_plan: bool) -> Result<packet::BatchPlan> {
         Ok((
             if include_plan {
@@ -229,7 +279,7 @@ pub(crate) fn create(mut request: CreateRequest) -> Result<crate::registry::Buil
             .metadata
             .batch_layout
             .as_ref()
-            .is_none_or(|l| l.segment_tokens != 512)
+            .is_none_or(|l| !matches!(l.segment_tokens, 512 | 1024))
         || (request.metadata.mtp.is_some() && !draft_rows::present(&request.metadata))
     {
         return Err("Flash requires shared target/draft rows and dynamic causal state".into());
@@ -315,13 +365,18 @@ pub(crate) fn create(mut request: CreateRequest) -> Result<crate::registry::Buil
             growth
                 .buffers
                 .retain(|name| !kv.prefill_workspace.contains_key(name));
-            growth.buffers.push(plan::score_role(512, "Target"));
+            growth
+                .buffers
+                .push(plan::score_role(layout.segment_tokens, "Target"));
             kv.growth.insert(program.clone(), growth);
             layout.preparation_programs.insert(tokens, program);
         }
     }
 
     if let Some(spec) = &mut request.metadata.mtp {
+        if spec.batch_warm && !spec.batch_draft_profiles.is_empty() {
+            spec.batch_warm_capacity = spec.batch_warm_capacity.max(64);
+        }
         spec.mixed_verification_tokens = if !spec.batch_verification_tokens.is_empty()
             && !request.metadata.prefill_batch_profiles.is_empty()
             && request
@@ -335,7 +390,7 @@ pub(crate) fn create(mut request: CreateRequest) -> Result<crate::registry::Buil
                 .as_ref()
                 .is_some_and(|layout| !layout.profiles.is_empty())
         {
-            vec![2]
+            spec.batch_verification_tokens.clone()
         } else {
             vec![]
         };

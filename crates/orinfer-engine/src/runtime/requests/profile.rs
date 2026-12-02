@@ -1065,10 +1065,19 @@ fn profile_joint_prefill_stages() {
     // Repeat the same causal positions. Production packets advance each owner
     // by its segment length; retaining that commit in a microbenchmark would
     // change the context and eventually exceed the prepared KV mappings.
+    let end_alias = model
+        .manifest
+        .packet_table()
+        .and_then(|table| table.kernels.get("flash_recurrent/end/k0"))
+        .cloned();
     let mut plan = model.batch_plans.batch_plan(&segments).unwrap();
     plan.retain(|call| {
         !matches!(&call.operation,
-        crate::model::Operation::Kernel { name } if name == "qwen_rows/end/advance")
+        crate::model::Operation::Kernel { name }
+            if name == "qwen_rows/end/advance"
+                || name == "flash_decode/end/k0"
+                || name == "flash_recurrent/end/k0"
+                || end_alias.as_deref() == Some(name.as_str()))
     });
     let mut result = json!({"audio_ms":audio_ms,"prepare_ms":prepare_ms,
         "segments":segments.iter().map(|s|json!({"slot":s.slot,"tokens":s.tokens})).collect::<Vec<_>>(),"operations":plan,
@@ -1077,23 +1086,25 @@ fn profile_joint_prefill_stages() {
         profile_native_ncu(&mut model, &plan);
     } else {
         let hot = model.execution.profile_invocations_hot(&plan, 8).unwrap();
-        // Bound external-event nodes per diagnostic graph; the Jetson driver
-        // cannot replay thousands of external events in one graph reliably.
-        let mut trials = vec![vec![]; 3];
-        for chunk in plan.chunks(256) {
-            let times = model.execution.profile_graph_operations(chunk).unwrap();
-            for (trial, values) in trials.iter_mut().zip(times) {
-                trial.extend(values);
-            }
-        }
         result["hot_graph_median_ms"] = json!(median(
             &hot[1..].iter().map(|&v| f64::from(v)).collect::<Vec<_>>()
         ));
-        result["operation_median_ms"] = json!(
-            (0..plan.len())
-                .map(|i| median(&trials.iter().map(|t| f64::from(t[i])).collect::<Vec<_>>()))
-                .collect::<Vec<_>>()
-        );
+        if fixture["hot_only"].as_bool() != Some(true) {
+            // Bound external-event nodes per diagnostic graph; the Jetson driver
+            // cannot replay thousands of external events in one graph reliably.
+            let mut trials = vec![vec![]; 3];
+            for chunk in plan.chunks(256) {
+                let times = model.execution.profile_graph_operations(chunk).unwrap();
+                for (trial, values) in trials.iter_mut().zip(times) {
+                    trial.extend(values);
+                }
+            }
+            result["operation_median_ms"] = json!(
+                (0..plan.len())
+                    .map(|i| median(&trials.iter().map(|t| f64::from(t[i])).collect::<Vec<_>>()))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
     for request in &mut requests {
         model.finish_request(request, false).unwrap();

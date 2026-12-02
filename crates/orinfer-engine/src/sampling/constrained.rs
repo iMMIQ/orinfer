@@ -302,6 +302,52 @@ pub fn verify(
     verify_validated(proposals, logits, history, options, decoder, step, vocab)
 }
 
+pub(crate) fn verify_distributions(
+    proposals: &[crate::mtp::Proposal],
+    targets: &[Distribution],
+    options: &Options,
+    decoder: &mut Decoder,
+    step: usize,
+) -> Result<Vec<u32>> {
+    if targets.len() < proposals.len() + 1 {
+        return Err("Incomplete GPU verification distributions".into());
+    }
+    let mut committed = Vec::with_capacity(proposals.len() + 1);
+    for (i, p) in targets.iter().take(proposals.len() + 1).enumerate() {
+        let (token, rejected) = if let Some(q) = proposals.get(i) {
+            let qx = q.distribution.probability(q.token);
+            if qx <= 0.0 {
+                return Err("Proposal outside constrained draft distribution".into());
+            }
+            if counter_uniform(options.seed, 0x4d54_5002, (step + i) as u64)
+                < (p.probability(q.token) / qx).min(1.0)
+            {
+                (q.token, false)
+            } else {
+                (
+                    p.residual(&q.distribution)?.draw(counter_uniform(
+                        options.seed,
+                        0x4d54_5003,
+                        (step + i) as u64,
+                    ))?,
+                    true,
+                )
+            }
+        } else {
+            (
+                p.draw(counter_uniform(options.seed, 0, (step + i) as u64))?,
+                false,
+            )
+        };
+        decoder.consume(token)?;
+        committed.push(token);
+        if rejected || decoder.finished() {
+            break;
+        }
+    }
+    Ok(committed)
+}
+
 pub(crate) fn verify_validated(
     proposals: &[crate::mtp::Proposal],
     logits: &[f32],

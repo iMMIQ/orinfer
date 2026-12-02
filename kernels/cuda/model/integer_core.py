@@ -275,8 +275,8 @@ def tensor_core(
 def dp4a(m, n, k, bm, bn, *, codec="w8", source="", dual=False, packed_k=0):
     if codec not in ("w8", "q4", "e8p_q4"):
         raise ValueError("Unsupported integer weight codec")
-    if dual and codec != "w8":
-        raise ValueError("The dual DP4A ABI requires two W8 operands")
+    if dual and codec not in ("w8", "q4"):
+        raise ValueError("The dual DP4A ABI requires W8 or Q4 operands")
 
     @T.macro
     def project(A, W, U, WS, US, AS, Out, by, bx):
@@ -296,11 +296,22 @@ def dp4a(m, n, k, bm, bn, *, codec="w8", source="", dual=False, packed_k=0):
                 }
             )
             T.clear(up)
-        else:
+        if not dual or codec == "q4":
             weight = T.alloc_fragment((bn, 32), T.int32 if codec == "w8" else T.uint32)
             T.annotate_layout(
                 {
                     weight: tilelang.Fragment(
+                        (bn, 32),
+                        forward_thread_fn=lambda j, l: (j % 4) * 32 + l,
+                        forward_index_fn=lambda j, l: j // 4,
+                    )
+                }
+            )
+        if dual and codec == "q4":
+            up_weight = T.alloc_fragment((bn, 32), T.uint32)
+            T.annotate_layout(
+                {
+                    up_weight: tilelang.Fragment(
                         (bn, 32),
                         forward_thread_fn=lambda j, l: (j % 4) * 32 + l,
                         forward_index_fn=lambda j, l: j // 4,
@@ -321,9 +332,11 @@ def dp4a(m, n, k, bm, bn, *, codec="w8", source="", dual=False, packed_k=0):
         )
         T.clear(acc)
         for kg in T.serial(k // 128):
-            if not dual:
+            if not dual or codec == "q4":
                 for j, l in T.Parallel(bn, 32):
                     weight[j, l] = 0
+                    if dual and codec == "q4":
+                        up_weight[j, l] = 0
                     if bx * bn + j < n:
                         if codec == "w8":
                             weight[j, l] = W[bx * bn + j, kg * 32 + l]
@@ -331,6 +344,12 @@ def dp4a(m, n, k, bm, bn, *, codec="w8", source="", dual=False, packed_k=0):
                             weight[j, l] = T.call_pure_extern(
                                 "uint32", "q4_decode", T.cast(W[bx * bn + j, kg * 32 + l], T.uint32)
                             )
+                            if dual:
+                                up_weight[j, l] = T.call_pure_extern(
+                                    "uint32",
+                                    "q4_decode",
+                                    T.cast(U[bx * bn + j, kg * 32 + l], T.uint32),
+                                )
                         else:
                             vector = kg * 16 + l // 2
                             code = (
@@ -355,14 +374,18 @@ def dp4a(m, n, k, bm, bn, *, codec="w8", source="", dual=False, packed_k=0):
                                 "int32",
                                 "orinfer_dp4a",
                                 A[by * bm + i, kg * 32 + l],
-                                W[bx * bn + j, kg * 32 + l],
+                                T.cast(weight[j, l], T.int32)
+                                if codec == "q4"
+                                else W[bx * bn + j, kg * 32 + l],
                                 acc[i, j, l],
                             )
                             up[i, j, l] = T.call_pure_extern(
                                 "int32",
                                 "orinfer_dp4a",
                                 A[by * bm + i, kg * 32 + l],
-                                U[bx * bn + j, kg * 32 + l],
+                                T.cast(up_weight[j, l], T.int32)
+                                if codec == "q4"
+                                else U[bx * bn + j, kg * 32 + l],
                                 up[i, j, l],
                             )
                     else:

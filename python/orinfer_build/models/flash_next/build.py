@@ -149,6 +149,7 @@ def rebuild(args):
         or args.q4_prefill_only
         or args.decode_rows_only
         or args.q4_out_proj_only
+        or args.q4_shexp_only
     ):
         from orinfer_build.compiler.cuda.common import configure
         from orinfer_build.packaging.compact import compact_package
@@ -159,9 +160,16 @@ def rebuild(args):
 
             publish = partial(publish_gdn, data)
         elif args.decode_rows_only:
-            from orinfer_build.models.flash_next.decode_rows import publish
+            from functools import partial
+            from orinfer_build.models.flash_next.decode_rows import publish as publish_decode_rows
+
+            publish = partial(publish_decode_rows, data=data)
         elif args.q4_out_proj_only:
             from orinfer_build.models.flash_next.q4_out_proj import publish as publish_q4_out_proj
+
+            publish = None
+        elif args.q4_shexp_only:
+            from orinfer_build.models.flash_next.q4_shexp import publish as publish_q4_shexp
 
             publish = None
         elif args.qsa_attention_only:
@@ -176,7 +184,7 @@ def rebuild(args):
             from functools import partial
             from orinfer_build.models.flash_next.hc_prefill import publish as publish_hc_prefill
 
-            publish = partial(publish_hc_prefill, scopes=data["buffer_scopes"])
+            publish = partial(publish_hc_prefill, scopes=data["buffer_scopes"], data=data)
         elif args.q4_prefill_only:
             from functools import partial
             from orinfer_build.tuning.auxiliary_tuning import publish_q4_prefill
@@ -196,6 +204,10 @@ def rebuild(args):
             compiler = Compiler(origin, root, args.output, buffers)
             if args.q4_out_proj_only:
                 bindings = publish_q4_out_proj(
+                    data, package, manifest, compiler, weights_dir=staging / "cache/weights"
+                )
+            elif args.q4_shexp_only:
+                bindings = publish_q4_shexp(
                     data, package, manifest, compiler, weights_dir=staging / "cache/weights"
                 )
             else:
@@ -534,6 +546,11 @@ def main():
         action="store_true",
         help="Convert ssm_out (36L) and attn_output (12L) from W8 to single-resident row-Q4",
     )
+    auxiliary.add_argument(
+        "--q4-shexp-only",
+        action="store_true",
+        help="Convert shared expert gate/up/down (48L) from W8 to single-resident row-Q4",
+    )
     p.add_argument(
         "--prefill-only",
         action="store_true",
@@ -571,6 +588,7 @@ def main():
         or args.q4_prefill_only
         or args.decode_rows_only
         or args.q4_out_proj_only
+        or args.q4_shexp_only
     ) and (
         args.plan_only
         or args.prefill_only

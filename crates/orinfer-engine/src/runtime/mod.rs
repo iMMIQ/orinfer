@@ -49,10 +49,12 @@ pub(crate) struct ModelRuntime {
     mtp_seconds_per_draft: f64,
     dynamic_speculation: requests::speculation::control::Controller,
     prompt_lookup: bool,
+    concurrent_sampled_lookup_rounds: usize,
     sampled_lookup_costs: std::collections::BTreeMap<(usize, usize), crate::scheduler::Timing>,
     startup_costs: std::collections::BTreeMap<(usize, usize, bool), crate::scheduler::Estimate>,
     batch_plans: crate::batch_plan::BatchPlanCache,
     request_hidden_ring: Option<String>,
+    buffer_uploads: std::collections::HashMap<String, usize>,
     idle_admission_since: Option<Instant>,
     last_cache_trim: Option<(Instant, requests::CacheTrimSnapshot)>,
 }
@@ -121,6 +123,15 @@ impl ModelRuntime {
         {
             prefill_costs = prefill_costs.with_dynamic_capacity(capacity);
         }
+        let mut buffer_uploads = std::collections::HashMap::new();
+        for buffer in &prepared.plan.buffers {
+            if buffer.access != crate::artifact::Access::Read
+                && buffer.data.is_none()
+                && let Ok(bytes) = buffer.bytes()
+            {
+                buffer_uploads.insert(buffer.name.clone(), bytes);
+            }
+        }
         Ok(Self {
             frontend_assets: prepared.frontend_assets,
             manifest: prepared.plan,
@@ -150,6 +161,7 @@ impl ModelRuntime {
             mtp_seconds_per_draft: 0.055,
             dynamic_speculation: Default::default(),
             prompt_lookup: options.prompt_lookup,
+            concurrent_sampled_lookup_rounds: 0,
             sampled_lookup_costs: Default::default(),
             startup_costs: Default::default(),
             batch_plans: crate::batch_plan::BatchPlanCache::new(
@@ -157,6 +169,7 @@ impl ModelRuntime {
                 indirect_packets,
             ),
             request_hidden_ring,
+            buffer_uploads,
             idle_admission_since: None,
             last_cache_trim: None,
         })
@@ -193,18 +206,23 @@ impl ModelRuntime {
         };
         self.prepare_program_inputs(program, tokens, history)
     }
-    fn prepare_batch_target_inputs(
+    fn prepare_sequence_program_inputs_batch(
         &mut self,
-        slot: usize,
-        tokens: &[u32],
-        history: &[u32],
+        slots: &[usize],
+        items: &[(&str, &[u32], &[u32])],
     ) -> Result<()> {
-        let program = if self.manifest.row_execution.is_some() {
-            "batch_target"
-        } else {
-            "target"
-        };
-        self.prepare_sequence_program_inputs(slot, program, tokens, history)
+        let uploads = &self.buffer_uploads;
+        let execution = &mut self.execution;
+        self.batch_plans
+            .prepare_batch_inputs(items, |idx, name, bytes| {
+                let Some(&limit) = uploads.get(name) else {
+                    return Err("Unknown or read-only model input upload".into());
+                };
+                if bytes.len() > limit {
+                    return Err("Invalid model input upload extent/access".into());
+                }
+                execution.upload_sequence_bytes(slots[idx], name, bytes)
+            })
     }
     fn prepare_sequence_program_inputs(
         &mut self,
@@ -213,37 +231,27 @@ impl ModelRuntime {
         tokens: &[u32],
         history: &[u32],
     ) -> Result<()> {
-        let manifest = &self.manifest;
+        let uploads = &self.buffer_uploads;
         let execution = &mut self.execution;
         self.batch_plans
             .prepare_inputs(program, tokens, history, |name, bytes| {
-                let buffer = manifest
-                    .buffers
-                    .iter()
-                    .find(|b| b.name == name)
-                    .ok_or("Unknown model input upload")?;
-                if buffer.access == crate::artifact::Access::Read
-                    || buffer.data.is_some()
-                    || bytes.len() > buffer.bytes()?
-                {
+                let Some(&limit) = uploads.get(name) else {
+                    return Err("Unknown or read-only model input upload".into());
+                };
+                if bytes.len() > limit {
                     return Err("Invalid model input upload extent/access".into());
                 }
                 execution.upload_sequence_bytes(slot, name, bytes)
             })
     }
     fn prepare_program_inputs(&self, program: &str, tokens: &[u32], history: &[u32]) -> Result<()> {
+        let uploads = &self.buffer_uploads;
         self.batch_plans
             .prepare_inputs(program, tokens, history, |name, bytes| {
-                let buffer = self
-                    .manifest
-                    .buffers
-                    .iter()
-                    .find(|b| b.name == name)
-                    .ok_or("Unknown model input upload")?;
-                if buffer.access == crate::artifact::Access::Read
-                    || buffer.data.is_some()
-                    || bytes.len() > buffer.bytes()?
-                {
+                let Some(&limit) = uploads.get(name) else {
+                    return Err("Unknown or read-only model input upload".into());
+                };
+                if bytes.len() > limit {
                     return Err("Invalid model input upload extent/access".into());
                 }
                 self.upload_bytes(name, bytes)
