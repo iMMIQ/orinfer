@@ -148,29 +148,6 @@ def scalar_bf16_projection(
 
 
 @orin_jit
-def hc_initialize(M: int, H: int = 2560, streams: int = 4, dynamic_rows: bool = False):
-    """Broadcast token embeddings into every independent residual stream."""
-    if any(type(v) is not int or v <= 0 for v in (M, H, streams)):
-        raise ValueError("Invalid residual dimensions")
-
-    count = M
-    M = row_count(M, dynamic_rows)
-
-    @T.prim_func
-    def main(
-        Embedding: T.Tensor((M, H), T.float16), Residual: T.Tensor((M, streams, H), T.float16)
-    ):
-        with T.Kernel(M, streams, T.ceildiv(H, 256), threads=128) as (row, branch, block):
-            for j in T.Parallel(256):
-                if block * 256 + j < H:
-                    Residual[row, branch, block * 256 + j] = T.if_then_else(
-                        row < count, Embedding[row, block * 256 + j], 0
-                    )
-
-    return main
-
-
-@orin_jit
 def residual_add(M: int, C: int, dynamic_rows: bool = False):
     """FP16 residual update, with one owner per element; Output may alias X."""
     if any(type(v) is not int or v <= 0 for v in (M, C)):

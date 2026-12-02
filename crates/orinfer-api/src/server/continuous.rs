@@ -367,6 +367,198 @@ impl<'a> Active<'a> {
             self.retain_image_memory = false;
         }
     }
+    fn poll_delivery(
+        &mut self,
+        is_shutdown: bool,
+        media_barrier: bool,
+        codec: &ChatCodec,
+        model_id: &str,
+        output_pipeline: &mut pipeline::Statistics,
+    ) {
+        let a_finished = self.finished();
+        match &mut self.delivery {
+            Delivery::Inline(output) => {
+                if !output.mailbox.flush() || output.mailbox.failed || is_shutdown {
+                    output.ending = Some(Ending::Cancelled);
+                }
+                if media_barrier || a_finished {
+                    output.drain(false, codec, model_id, output_pipeline);
+                }
+            }
+            Delivery::Async(handle) => {
+                if handle.raw_tx.is_closed() || is_shutdown {
+                    handle.ending = Some(Ending::Cancelled);
+                }
+            }
+        }
+    }
+    fn finish_delivery(
+        self,
+        finish_error: Option<String>,
+        codec: &ChatCodec,
+        model_id: &str,
+        activity: &Arc<Activity>,
+        completed: &mut VecDeque<Mailbox>,
+        runtime: Option<&tokio::runtime::Handle>,
+    ) {
+        let Active {
+            request, delivery, ..
+        } = self;
+        match delivery {
+            Delivery::Inline(mut output) => {
+                if let Some(error) = finish_error {
+                    output.ending = Some(Ending::Failed(error));
+                }
+                if let Err(error) = output.finish(&request, codec, model_id) {
+                    activity
+                        .http_counters
+                        .failed
+                        .fetch_add(1, Ordering::Relaxed);
+                    output.mailbox.send(ModelEvent::Failed(error));
+                } else if matches!(output.ending, Some(Ending::Cancelled)) {
+                    activity
+                        .http_counters
+                        .cancelled
+                        .fetch_add(1, Ordering::Relaxed);
+                } else if matches!(output.ending, Some(Ending::Failed(_))) {
+                    activity
+                        .http_counters
+                        .failed
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    activity
+                        .http_counters
+                        .completed
+                        .fetch_add(1, Ordering::Relaxed);
+                    if let Some(first_s) = output.first_token_s
+                        && let Ok(mut measurements) = activity.measurements.lock()
+                    {
+                        measurements.observe(
+                            super::metrics::Completed {
+                                queue_s: output.queue_s,
+                                first_s,
+                                last_s: output.last_token_s.unwrap_or(first_s),
+                                complete_s: output.mailbox.job.queued.elapsed().as_secs_f64(),
+                                prompt_tokens: output.prompt_tokens,
+                                output_tokens: output.count,
+                            },
+                            request.prefix_statistics(),
+                        );
+                    }
+                }
+                finish_mailbox(completed, output.mailbox, activity, runtime);
+            }
+            Delivery::Async(handle) => {
+                // Drop the GPU admission slot immediately upon inference completion.
+                drop(handle._slot);
+                let event = if let Some(error) = finish_error {
+                    Some(postprocess::RawEvent::Failed(error))
+                } else if let Some(error) = request.failure() {
+                    Some(postprocess::RawEvent::Failed(error.into()))
+                } else if let Some(Ending::Failed(error)) = handle.ending {
+                    Some(postprocess::RawEvent::Failed(error))
+                } else if matches!(handle.ending, Some(Ending::Cancelled)) {
+                    None
+                } else {
+                    let exhausted = handle.ending.is_none()
+                        && handle.count == handle.max_tokens
+                        && !request.constraint_finished();
+                    Some(postprocess::RawEvent::Finish {
+                        exhausted,
+                        prefix: request.prefix_statistics().clone(),
+                        speculation: request.speculation_statistics().clone(),
+                    })
+                };
+                if let Some(event) = event {
+                    match handle.raw_tx.try_send(event) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                        Err(mpsc::error::TrySendError::Full(event)) => {
+                            if let Some(rt) = runtime {
+                                let tx = handle.raw_tx;
+                                rt.spawn(async move {
+                                    let _ = tx.send(event).await;
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn deliver_tokens(
+        &mut self,
+        packet: pipeline::Tokens,
+        defer_output: bool,
+        codec: &ChatCodec,
+        model_id: &str,
+        output_pipeline: &mut pipeline::Statistics,
+    ) {
+        let finished = self.request.is_finished();
+        match &mut self.delivery {
+            Delivery::Inline(response) => {
+                response.deliver(
+                    packet,
+                    defer_output && !finished,
+                    codec,
+                    model_id,
+                    output_pipeline,
+                );
+            }
+            Delivery::Async(handle) => {
+                if handle.ending.is_some() {
+                    return;
+                }
+                let mut hit_eos = false;
+                for &token in &packet.tokens {
+                    handle.count += 1;
+                    if codec.eos.contains(&token) && !handle.ignore_eos {
+                        hit_eos = true;
+                        break;
+                    }
+                }
+                if hit_eos {
+                    handle.ending = Some(Ending::Eos);
+                }
+                match handle
+                    .raw_tx
+                    .try_send(postprocess::RawEvent::Tokens(packet))
+                {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        handle.ending = Some(Ending::Cancelled);
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        handle.ending = Some(Ending::Failed("Client output buffer is full".into()));
+                    }
+                }
+            }
+        }
+    }
+    fn fail_delivery(&mut self, error: String) {
+        match &mut self.delivery {
+            Delivery::Inline(r) => r.ending = Some(Ending::Failed(error)),
+            Delivery::Async(h) => h.ending = Some(Ending::Failed(error)),
+        }
+    }
+    fn abort_delivery(self) {
+        match self.delivery {
+            Delivery::Inline(mut output) => {
+                // Shutdown discards outstanding presentation work; no pending packet
+                // may keep an owner alive or emit after its terminal error.
+                output.pending = None;
+                let _ = output
+                    .mailbox
+                    .job
+                    .events
+                    .try_send(ModelEvent::Unavailable("GPU worker stopped".into()));
+            }
+            Delivery::Async(handle) => {
+                let _ = handle.raw_tx.try_send(postprocess::RawEvent::Unavailable(
+                    "GPU worker stopped".into(),
+                ));
+            }
+        }
+    }
 }
 impl<'a> Response<'a> {
     #[cfg(test)]
@@ -661,7 +853,7 @@ impl<'a> Response<'a> {
 
 pub(super) fn worker(
     model: &mut Model,
-    mut jobs: mpsc::Receiver<Job>,
+    jobs: mpsc::Receiver<Job>,
     ctx: WorkerContext,
     shutdown: &AtomicBool,
     options: scheduler::Options,
@@ -672,174 +864,183 @@ pub(super) fn worker(
         activity,
         runtime,
     } = ctx;
-    let lifecycle = &activity.lifecycle;
-    let mut waiting: Vec<Job> = vec![];
-    let mut active: Vec<Active<'_>> = vec![];
-    let mut completed: VecDeque<Mailbox> = VecDeque::new();
-    let mut memory_guard: Option<String> = None;
-    let latency = options.policy == scheduler::Policy::Latency;
-    let mut output_lengths = scheduler::OutputLengths::default();
-    let defer_output = std::env::var("ORINFER_ASYNC_OUTPUT").as_deref() != Ok("0");
-    let mut output_pipeline = pipeline::Statistics::default();
-    let mut admission_stats = AdmissionStatistics::default();
-    let mut admission_dirty = false;
-    let mut scratch_costs: Vec<scheduler::Waiting> = Vec::new();
-    let mut last_stats_publish = Instant::now();
-    let mut last_published_active = 0usize;
-    let mut cold_defer_skip: Option<(usize, usize, usize, u64)> = None;
-    loop {
-        if shutdown.load(Ordering::Relaxed) || !lifecycle.is_ready() {
-            break;
+    let mut worker = Worker::new(
+        model,
+        jobs,
+        &codec,
+        &model_id,
+        &activity,
+        runtime.as_ref(),
+        shutdown,
+        options,
+    );
+    worker.run();
+    worker.shutdown();
+}
+
+struct Worker<'m, 'a> {
+    model: &'m mut Model,
+    jobs: mpsc::Receiver<Job>,
+    codec: &'a Arc<ChatCodec>,
+    model_id: &'a Arc<str>,
+    activity: &'a Arc<Activity>,
+    runtime: Option<&'a tokio::runtime::Handle>,
+    shutdown: &'a AtomicBool,
+    options: scheduler::Options,
+    latency: bool,
+    defer_output: bool,
+    waiting: Vec<Job>,
+    active: Vec<Active<'a>>,
+    completed: VecDeque<Mailbox>,
+    memory_guard: Option<String>,
+    output_lengths: scheduler::OutputLengths,
+    output_pipeline: pipeline::Statistics,
+    admission_stats: AdmissionStatistics,
+    admission_dirty: bool,
+    scratch_costs: Vec<scheduler::Waiting>,
+    last_stats_publish: Instant,
+    last_published_active: usize,
+    cold_defer_skip: Option<(usize, usize, usize, u64)>,
+}
+
+impl<'m, 'a> Worker<'m, 'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        model: &'m mut Model,
+        jobs: mpsc::Receiver<Job>,
+        codec: &'a Arc<ChatCodec>,
+        model_id: &'a Arc<str>,
+        activity: &'a Arc<Activity>,
+        runtime: Option<&'a tokio::runtime::Handle>,
+        shutdown: &'a AtomicBool,
+        options: scheduler::Options,
+    ) -> Self {
+        let latency = options.policy == scheduler::Policy::Latency;
+        let defer_output = std::env::var("ORINFER_ASYNC_OUTPUT").as_deref() != Ok("0");
+        Self {
+            model,
+            jobs,
+            codec,
+            model_id,
+            activity,
+            runtime,
+            shutdown,
+            options,
+            latency,
+            defer_output,
+            waiting: vec![],
+            active: vec![],
+            completed: VecDeque::new(),
+            memory_guard: None,
+            output_lengths: scheduler::OutputLengths::default(),
+            output_pipeline: pipeline::Statistics::default(),
+            admission_stats: AdmissionStatistics::default(),
+            admission_dirty: false,
+            scratch_costs: Vec::new(),
+            last_stats_publish: Instant::now(),
+            last_published_active: 0,
+            cold_defer_skip: None,
         }
-        completed.retain_mut(|box_| box_.flush() && !box_.pending.is_empty());
-        receive_waiting(&mut waiting, &mut jobs, Some(&activity));
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.shutdown.load(Ordering::Relaxed) || !self.activity.lifecycle.is_ready()
+    }
+
+    fn run(&mut self) {
+        loop {
+            if self.is_stopped() {
+                break;
+            }
+            let media_barrier = self.poll_and_reap();
+            if self.is_stopped() {
+                break;
+            }
+            self.admit_waiting(media_barrier);
+            if !self.activity.lifecycle.is_ready() {
+                break;
+            }
+            if !self.active.is_empty() {
+                self.step_active();
+            } else if self.waiting.is_empty() && self.completed.is_empty() {
+                self.publish_stats(true);
+                let Some(job) = self.jobs.blocking_recv() else {
+                    break;
+                };
+                self.waiting.push(job);
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    fn poll_and_reap(&mut self) -> bool {
+        self.completed
+            .retain_mut(|box_| box_.flush() && !box_.pending.is_empty());
+        receive_waiting(&mut self.waiting, &mut self.jobs, Some(self.activity));
         // Do not force synchronous output drains on every iteration solely
         // because deferred cold prompts sit in `waiting`; only drain ahead of
         // actual admission (inside the admission loop) or for finished/media
         // requests so steady-state token decoding stays overlapped in maintenance.
-        let media_barrier = active.iter().any(|a| {
+        let media_barrier = self.active.iter().any(|a| {
             a.finished()
                 || a.request.has_pending_host_images()
                 || (a.request.is_prefilling() && a.has_audios())
         });
-        for a in &mut active {
-            let is_shutdown = shutdown.load(Ordering::Relaxed);
-            let a_finished = a.finished();
-            match &mut a.delivery {
-                Delivery::Inline(output) => {
-                    if !output.mailbox.flush() || output.mailbox.failed || is_shutdown {
-                        output.ending = Some(Ending::Cancelled);
-                    }
-                    if media_barrier || a_finished {
-                        output.drain(false, &codec, &model_id, &mut output_pipeline);
-                    }
-                }
-                Delivery::Async(handle) => {
-                    if handle.raw_tx.is_closed() || is_shutdown {
-                        handle.ending = Some(Ending::Cancelled);
-                    }
-                }
-            }
+        for a in &mut self.active {
+            let is_shutdown = self.shutdown.load(Ordering::Relaxed);
+            a.poll_delivery(
+                is_shutdown,
+                media_barrier,
+                self.codec,
+                self.model_id,
+                &mut self.output_pipeline,
+            );
         }
         let mut index = 0;
-        while index < active.len() {
-            if active[index].finished() {
-                let mut a = active.remove(index);
-                let prompt_tokens = a.prompt_tokens();
-                let count = a.count();
-                if !latency && a.ending().is_some_and(Ending::cacheable) {
-                    output_lengths.observe(prompt_tokens, count);
-                }
-                let cache = a.ending().is_none_or(Ending::cacheable)
-                    && count == a.request.generated_tokens()
-                    && a.request.failure().is_none();
-                let mut finish_error = None;
-                if lifecycle.is_ready()
-                    && let Err(error) = model.finish_request(&mut a.request, cache)
-                {
-                    let failure = orinfer_engine::error::EngineError::take(error.clone(), true);
-                    lifecycle.fail(failure);
-                    finish_error = Some(error);
-                }
-                match a.delivery {
-                    Delivery::Inline(mut output) => {
-                        if let Some(error) = finish_error {
-                            output.ending = Some(Ending::Failed(error));
-                        }
-                        if let Err(error) = output.finish(&a.request, &codec, &model_id) {
-                            activity
-                                .http_counters
-                                .failed
-                                .fetch_add(1, Ordering::Relaxed);
-                            output.mailbox.send(ModelEvent::Failed(error));
-                        } else if matches!(output.ending, Some(Ending::Cancelled)) {
-                            activity
-                                .http_counters
-                                .cancelled
-                                .fetch_add(1, Ordering::Relaxed);
-                        } else if matches!(output.ending, Some(Ending::Failed(_))) {
-                            activity
-                                .http_counters
-                                .failed
-                                .fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            activity
-                                .http_counters
-                                .completed
-                                .fetch_add(1, Ordering::Relaxed);
-                            if let Some(first_s) = output.first_token_s
-                                && let Ok(mut measurements) = activity.measurements.lock()
-                            {
-                                measurements.observe(
-                                    super::metrics::Completed {
-                                        queue_s: output.queue_s,
-                                        first_s,
-                                        last_s: output.last_token_s.unwrap_or(first_s),
-                                        complete_s: output
-                                            .mailbox
-                                            .job
-                                            .queued
-                                            .elapsed()
-                                            .as_secs_f64(),
-                                        prompt_tokens: output.prompt_tokens,
-                                        output_tokens: output.count,
-                                    },
-                                    a.request.prefix_statistics(),
-                                );
-                            }
-                        }
-                        finish_mailbox(&mut completed, output.mailbox, &activity, runtime.as_ref());
-                    }
-                    Delivery::Async(handle) => {
-                        // Drop the GPU admission slot immediately upon inference completion.
-                        drop(handle._slot);
-                        let event = if let Some(error) = finish_error {
-                            Some(postprocess::RawEvent::Failed(error))
-                        } else if let Some(error) = a.request.failure() {
-                            Some(postprocess::RawEvent::Failed(error.into()))
-                        } else if let Some(Ending::Failed(error)) = handle.ending {
-                            Some(postprocess::RawEvent::Failed(error))
-                        } else if matches!(handle.ending, Some(Ending::Cancelled)) {
-                            None
-                        } else {
-                            let exhausted = handle.ending.is_none()
-                                && handle.count == handle.max_tokens
-                                && !a.request.constraint_finished();
-                            Some(postprocess::RawEvent::Finish {
-                                exhausted,
-                                prefix: a.request.prefix_statistics().clone(),
-                                speculation: a.request.speculation_statistics().clone(),
-                            })
-                        };
-                        if let Some(event) = event {
-                            match handle.raw_tx.try_send(event) {
-                                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
-                                Err(mpsc::error::TrySendError::Full(event)) => {
-                                    if let Some(rt) = &runtime {
-                                        let tx = handle.raw_tx;
-                                        rt.spawn(async move {
-                                            let _ = tx.send(event).await;
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
+        while index < self.active.len() {
+            if !self.active[index].finished() {
                 index += 1;
+                continue;
             }
+            let mut a = self.active.remove(index);
+            let prompt_tokens = a.prompt_tokens();
+            let count = a.count();
+            if !self.latency && a.ending().is_some_and(Ending::cacheable) {
+                self.output_lengths.observe(prompt_tokens, count);
+            }
+            let cache = a.ending().is_none_or(Ending::cacheable)
+                && count == a.request.generated_tokens()
+                && a.request.failure().is_none();
+            let mut finish_error = None;
+            if self.activity.lifecycle.is_ready()
+                && let Err(error) = self.model.finish_request(&mut a.request, cache)
+            {
+                let failure = orinfer_engine::error::EngineError::take(error.clone(), true);
+                self.activity.lifecycle.fail(failure);
+                finish_error = Some(error);
+            }
+            a.finish_delivery(
+                finish_error,
+                self.codec,
+                self.model_id,
+                self.activity,
+                &mut self.completed,
+                self.runtime,
+            );
         }
-        if shutdown.load(Ordering::Relaxed) || !lifecycle.is_ready() {
-            break;
-        }
+        media_barrier
+    }
+
+    fn admit_waiting(&mut self, media_barrier: bool) {
         let admission = Instant::now();
-        let has_decoders = active.iter().any(|a| !a.request.is_prefilling());
-        if memory_guard
+        let has_decoders = self.active.iter().any(|a| !a.request.is_prefilling());
+        if self
+            .memory_guard
             .as_ref()
-            .is_some_and(|id| !waiting.iter().any(|job| &job.id == id))
+            .is_some_and(|id| !self.waiting.iter().any(|job| &job.id == id))
         {
-            memory_guard = None;
+            self.memory_guard = None;
         }
         let mut prefix_waits = 0;
         let mut deadline_yields = 0;
@@ -847,370 +1048,152 @@ pub(super) fn worker(
         let mut cached_count = 0;
         let mut cold_deferrals = 0;
         let mut drained_for_admission = media_barrier;
-        let cold_prompt_capacity = if latency {
-            model.latency_prefill_capacity()
+        let cold_prompt_capacity = if self.latency {
+            self.model.latency_prefill_capacity()
         } else {
-            model.prefill_packet_capacity()
+            self.model.prefill_packet_capacity()
         };
-        let active_prefilling = active.iter().filter(|a| a.request.is_prefilling()).count();
-        let oldest_wait_bucket = waiting
+        let active_prefilling = self
+            .active
+            .iter()
+            .filter(|a| a.request.is_prefilling())
+            .count();
+        let oldest_wait_bucket = self
+            .waiting
             .iter()
             .map(|job| (job.queued.elapsed().as_millis() / 500) as u64)
             .max()
             .unwrap_or(0);
         let skip_key = (
-            waiting.len(),
-            active.len(),
+            self.waiting.len(),
+            self.active.len(),
             active_prefilling,
             oldest_wait_bucket,
         );
-        let skip_admission = memory_guard.is_none() && cold_defer_skip == Some(skip_key);
+        let skip_admission = self.memory_guard.is_none() && self.cold_defer_skip == Some(skip_key);
         if !skip_admission {
-            cold_defer_skip = None;
+            self.cold_defer_skip = None;
         }
         while !skip_admission
-            && lifecycle.is_ready()
-            && active.len() < options.max_active
-            && !waiting.is_empty()
+            && self.activity.lifecycle.is_ready()
+            && self.active.len() < self.options.max_active
+            && !self.waiting.is_empty()
         {
-            let pending_prefill: usize = active
+            let pending_prefill: usize = self
+                .active
                 .iter()
                 .filter(|a| a.request.is_prefilling())
                 .map(|a| a.request.remaining_prefill_tokens())
                 .sum();
-            let slack = active
+            let slack = self
+                .active
                 .iter()
-                .filter_map(|a| a.request.decode_slack_s(options.target_tpot_ms))
+                .filter_map(|a| a.request.decode_slack_s(self.options.target_tpot_ms))
                 .fold(f64::INFINITY, f64::min);
-            if latency
+            if self.latency
                 && has_decoders
                 && (slack <= 0.
                     || admission.elapsed().as_secs_f64()
-                        >= (options.target_tpot_ms / 1000. * 0.25).min(0.1))
+                        >= (self.options.target_tpot_ms / 1000. * 0.25).min(0.1))
             {
                 deadline_yields += 1;
                 break;
             }
-            let costs: Vec<_> = waiting
-                .iter_mut()
-                .map(|job| {
-                    if job.hint.is_none() {
-                        job.hint = model
-                            .request_hint(
-                                &job.prepared.input,
-                                &job.prepared.images,
-                                &job.prepared.audios,
-                            )
-                            .ok();
-                    }
-                    let mut cost = job
-                        .hint
-                        .as_ref()
-                        .and_then(|hint| model.estimated_hint_cost(hint).ok())
-                        .unwrap_or(scheduler::Waiting {
-                            age_s: 0.,
-                            remaining_s: f64::MAX,
-                            restore_s: 0.,
-                            startup_s: 0.,
-                            remaining_tokens: 0,
-                        });
-                    cost.age_s = job.queued.elapsed().as_secs_f64();
-                    cost
-                })
-                .collect();
+            let costs = self.waiting_costs();
+            let mut untried = self.candidate_order(&costs, cold_prompt_capacity);
             let mut admitted = false;
             let mut cached_text = false;
             let mut deferred_images = 0;
-            let mut untried: Vec<_> = if latency {
-                (0..waiting.len()).collect()
-            } else {
-                let mut remaining: Vec<_> = active
-                    .iter()
-                    .map(|a| {
-                        (output_lengths.estimate(a.prompt_tokens(), a.max_tokens())
-                            - a.count() as f64)
-                            .max(1.)
-                    })
-                    .collect();
-                remaining.sort_unstable_by(f64::total_cmp);
-                let cohort = remaining.get(remaining.len() / 2).copied();
-                let expected: Vec<_> = waiting
-                    .iter()
-                    .map(|job| {
-                        output_lengths.estimate(job.prepared.input.len(), job.prepared.max_tokens)
-                    })
-                    .collect();
-                // Pop the highest priority candidate without rescanning and
-                // allocating a new cost vector for every rejected admission.
-                let mut order = scheduler::rank_throughput_waiting(&costs, &expected, cohort);
-                order.reverse();
-                order
-            };
-            untried.retain(|&i| {
-                memory_guard.as_ref().is_none_or(|id| {
-                    id == &waiting[i].id
-                        || (latency && costs[i].remaining_tokens <= cold_prompt_capacity)
-                })
-            });
             while !untried.is_empty() {
-                let i = if latency {
-                    scratch_costs.clear();
-                    scratch_costs.extend(untried.iter().map(|&idx| costs[idx]));
-                    let relative =
-                        scheduler::select_waiting(&scratch_costs).expect("nonempty candidates");
-                    untried.remove(relative)
-                } else {
-                    untried.pop().expect("nonempty candidates")
-                };
+                let i = self.pop_candidate(&mut untried, &costs);
                 // Keep cold residency aligned with one executable packet.
                 // Later requests stay in the CPU queue while this packet is
                 // prepared, rather than paying allocation/media startup first.
                 // Cached requests can still join the active decode cohort.
-                if !latency
+                if !self.latency
                     && costs[i].remaining_tokens > 0
                     && pending_prefill >= cold_prompt_capacity
                 {
                     cold_deferrals += 1;
                     continue;
                 }
-                // Large cold prompts need bounded residency so giant prompts do
-                // not exhaust HBM with future_bytes reservations or head-of-line
-                // block short continuations. Short prompts (<= 4x packet capacity)
-                // always admit immediately; among large prompts, strictly shorter
-                // prompts may preempt up to 4 active large prefills.
-                let large_prompt_threshold = cold_prompt_capacity.saturating_mul(4);
-                if latency && costs[i].remaining_tokens > large_prompt_threshold {
-                    let mut active_large = 0usize;
-                    let mut active_decoders = 0usize;
-                    let mut min_active_large = usize::MAX;
-                    for a in &active {
-                        if a.request.is_prefilling() {
-                            let rem = a.request.remaining_prefill_tokens();
-                            if rem > large_prompt_threshold {
-                                active_large += 1;
-                                min_active_large = min_active_large.min(rem);
-                            }
-                        } else {
-                            active_decoders += 1;
-                        }
-                    }
-                    // When the active decode cohort is under-populated, allow
-                    // more concurrent large prefills (still strictly bounded by
-                    // HBM admission checks below) so decode concurrency does
-                    // not collapse while requests wait in the queue.
-                    let base_large_cap = if active_decoders < 10 { 5 } else { 3 };
-                    let preempt_large_cap = if active_decoders < 10 { 7 } else { 5 };
-                    let allow = if costs[i].age_s >= 30. {
-                        true
-                    } else if costs[i].age_s >= 12. {
-                        active_large < preempt_large_cap
-                    } else {
-                        active_large < base_large_cap
-                            || (active_large < preempt_large_cap
-                                && costs[i].remaining_tokens < min_active_large)
-                    };
-                    if !allow {
-                        cold_deferrals += 1;
-                        continue;
-                    }
+                if !self.can_admit_large_prompt(&costs[i], cold_prompt_capacity) {
+                    cold_deferrals += 1;
+                    continue;
                 }
-                if costs[i].age_s < 30.
-                    && costs[i].remaining_tokens > 0
-                    && model.prefix_cache_enabled()
-                    && let Some(hint) = &waiting[i].hint
-                {
-                    let mut shared = false;
-                    for a in &mut active {
-                        if model
-                            .share_prefill_checkpoint(&mut a.request, hint)
-                            .unwrap_or(false)
-                        {
-                            shared = true;
-                            break;
-                        }
-                    }
-                    if shared {
-                        prefix_waits += 1;
-                        continue;
-                    }
+                if self.try_share_prefix(i, &costs[i]) {
+                    prefix_waits += 1;
+                    continue;
                 }
-                if latency && has_decoders && costs[i].age_s < 30. {
+                if self.latency && has_decoders && costs[i].age_s < 30. {
                     if costs[i].startup_s + costs[i].restore_s > slack {
                         deadline_yields += 1;
                         continue;
                     }
-                    let active_refs: Vec<_> = active.iter().map(|a| &a.request).collect();
-                    if !model.decode_admission_allowed(
+                    let active_refs: Vec<_> = self.active.iter().map(|a| &a.request).collect();
+                    if !self.model.decode_admission_allowed(
                         &active_refs,
-                        waiting[i].prepared.input.len(),
-                        &options,
+                        self.waiting[i].prepared.input.len(),
+                        &self.options,
                     ) {
                         cold_deferrals += 1;
                         continue;
                     }
                 }
                 let probe = AdmissionInput {
-                    input_tokens: &waiting[i].prepared.input,
-                    images: &waiting[i].prepared.images,
-                    audios: &waiting[i].prepared.audios,
-                    max_new_tokens: waiting[i].prepared.max_tokens,
-                    sampling: &waiting[i].prepared.sampling,
-                    hint: waiting[i].hint.as_ref(),
+                    input_tokens: &self.waiting[i].prepared.input,
+                    images: &self.waiting[i].prepared.images,
+                    audios: &self.waiting[i].prepared.audios,
+                    max_new_tokens: self.waiting[i].prepared.max_tokens,
+                    sampling: &self.waiting[i].prepared.sampling,
+                    hint: self.waiting[i].hint.as_ref(),
                 };
-                match model.can_admit_borrowed(&probe, &options) {
+                match self.model.can_admit_borrowed(&probe, &self.options) {
                     Ok(true) => {
                         // Drain any deferred output deltas once before the first
                         // actual prefix restore/owner startup in this round.
                         if !drained_for_admission {
-                            for a in &mut active {
+                            for a in &mut self.active {
                                 if let Delivery::Inline(output) = &mut a.delivery {
-                                    output.drain(false, &codec, &model_id, &mut output_pipeline);
+                                    output.drain(
+                                        false,
+                                        self.codec,
+                                        self.model_id,
+                                        &mut self.output_pipeline,
+                                    );
                                 }
                             }
                             drained_for_admission = true;
                         }
-                        let mut job = waiting.remove(i);
-                        if memory_guard.as_ref() == Some(&job.id) {
-                            memory_guard = None;
-                        }
-                        let prompt_tokens = job.prepared.input.len();
-                        let input = GenerationInput {
-                            input_tokens: std::mem::take(&mut job.prepared.input),
-                            images: std::mem::take(&mut job.prepared.images),
-                            audios: std::mem::take(&mut job.prepared.audios),
-                            max_new_tokens: job.prepared.max_tokens,
-                            sampling: job.prepared.sampling.clone(),
-                            prefix_hints: std::mem::take(&mut job.prepared.prefix_hints),
-                        };
-                        let has_images = !input.images.is_empty();
-                        let has_audios = !input.audios.is_empty();
-                        let text_only = !has_images && !has_audios;
-                        match model.start_request(input, || {
-                            job.events.is_closed() || shutdown.load(Ordering::Relaxed)
-                        }) {
-                            Ok(mut request) => {
-                                deferred_images = if has_images {
-                                    model.deferred_image_capacity(&costs[i])
-                                } else {
-                                    0
-                                };
-                                if has_images
-                                    && !request.has_pending_host_images()
-                                    && let Some(memory) = &job._memory
-                                {
-                                    memory.release_images();
-                                }
-                                if let Some(shared) = job.shared_prefix {
-                                    request.retain_shared_prefixes_only(shared >= prompt_tokens);
-                                }
-                                if let Some(constraint) = job.prepared.constraint.take() {
-                                    request
-                                        .set_constraint(constraint)
-                                        .expect("Request has not generated tokens");
-                                }
-                                cached_text = text_only
-                                    && request.prefix_statistics().cached_tokens == prompt_tokens;
-                                let use_async = defer_output
-                                    && job.prepared.stops.is_empty()
-                                    && runtime.is_some();
-                                let a = if let (true, Some(rt)) = (use_async, runtime.as_ref()) {
-                                    Active::async_post(
-                                        request,
-                                        job,
-                                        PostRefs {
-                                            codec: &codec,
-                                            model_id: &model_id,
-                                            activity: &activity,
-                                        },
-                                        rt,
-                                        RequestMeta {
-                                            prompt_tokens,
-                                            has_images,
-                                            has_audios,
-                                        },
-                                    )
-                                } else {
-                                    let mut a = Active::inline(
-                                        request,
-                                        job,
-                                        &codec,
-                                        prompt_tokens,
-                                        has_images,
-                                    );
-                                    if let Delivery::Inline(output) = &mut a.delivery {
-                                        output.mailbox.role(&model_id);
-                                    }
-                                    a
-                                };
-                                active.push(a);
-                            }
-                            Err(error) => {
-                                let failure =
-                                    orinfer_engine::error::EngineError::take(error.clone(), false);
-                                let unavailable = failure.is_fatal()
-                                    || failure.kind == orinfer_engine::error::ErrorKind::Capacity;
-                                if failure.is_fatal() {
-                                    lifecycle.fail(failure);
-                                }
-                                let mut mailbox = Mailbox::new(job);
-                                mailbox.send(if unavailable {
-                                    ModelEvent::Unavailable(error)
-                                } else {
-                                    ModelEvent::Failed(error)
-                                });
-                                finish_mailbox(
-                                    &mut completed,
-                                    mailbox,
-                                    &activity,
-                                    runtime.as_ref(),
-                                );
-                            }
-                        }
+                        let job = self.remove_waiting(i);
+                        (cached_text, deferred_images) = self.start_admitted(job, &costs[i]);
                         admitted = true;
                         break;
                     }
                     Err(error) => {
-                        let failure =
-                            orinfer_engine::error::EngineError::take(error.clone(), false);
-                        let unavailable = failure.is_fatal()
-                            || failure.kind == orinfer_engine::error::ErrorKind::Capacity;
-                        if failure.is_fatal() {
-                            lifecycle.fail(failure);
-                        }
-                        let job = waiting.remove(i);
-                        if memory_guard.as_ref() == Some(&job.id) {
-                            memory_guard = None;
-                        }
-                        let mut mailbox = Mailbox::new(job);
-                        mailbox.send(if unavailable {
-                            ModelEvent::Unavailable(error)
-                        } else {
-                            ModelEvent::Failed(error)
-                        });
-                        finish_mailbox(&mut completed, mailbox, &activity, runtime.as_ref());
+                        let job = self.remove_waiting(i);
+                        self.fail_waiting_job(job, error, false);
                         admitted = true;
                         break;
                     }
                     Ok(false) => {
-                        if active.is_empty() {
+                        if self.active.is_empty() {
                             // Even on a completely idle device after cache reclamation,
                             // this request cannot fit. Fail it immediately instead of
                             // wedging the queue under memory_guard (especially with queue_ms=0).
-                            let job = waiting.remove(i);
-                            if memory_guard.as_ref() == Some(&job.id) {
-                                memory_guard = None;
-                            }
-                            let mut mailbox = Mailbox::new(job);
-                            mailbox.send(ModelEvent::Unavailable(
+                            let job = self.remove_waiting(i);
+                            self.fail_waiting_job(
+                                job,
                                 "Request exceeds available device memory".into(),
-                            ));
-                            finish_mailbox(&mut completed, mailbox, &activity, runtime.as_ref());
+                                true,
+                            );
                             admitted = true;
                             break;
                         }
                         if costs[i].age_s >= 30. {
-                            memory_guard.get_or_insert_with(|| waiting[i].id.clone());
-                            if latency {
+                            self.memory_guard
+                                .get_or_insert_with(|| self.waiting[i].id.clone());
+                            if self.latency {
                                 untried
                                     .retain(|&j| costs[j].remaining_tokens <= cold_prompt_capacity);
                                 continue;
@@ -1225,13 +1208,13 @@ pub(super) fn worker(
                 cached_count += usize::from(cached_text);
                 // HTTP arrivals continue while CUDA restores a prefix. Include
                 // already-arrived work in the cohort without a batching timer.
-                if !latency || cached_text || !has_decoders {
-                    receive_waiting(&mut waiting, &mut jobs, Some(&activity));
+                if !self.latency || cached_text || !has_decoders {
+                    receive_waiting(&mut self.waiting, &mut self.jobs, Some(self.activity));
                 }
             }
             if !admitted
                 || (deferred_images > 0 && admitted_count >= deferred_images)
-                || (latency
+                || (self.latency
                     && scheduler::admission_should_yield(
                         has_decoders,
                         admitted_count,
@@ -1251,211 +1234,420 @@ pub(super) fn worker(
             && cold_deferrals > 0
             && prefix_waits == 0
             && deadline_yields == 0
-            && memory_guard.is_none()
-            && !waiting.is_empty()
+            && self.memory_guard.is_none()
+            && !self.waiting.is_empty()
         {
-            cold_defer_skip = Some(skip_key);
+            self.cold_defer_skip = Some(skip_key);
         }
         if admitted_count > 0 {
             let seconds = admission.elapsed().as_secs_f64();
-            admission_stats.rounds += 1;
-            admission_stats.requests += admitted_count;
-            admission_stats.cached_text_requests += cached_count;
-            admission_stats.wall_s += seconds;
-            admission_stats.max_round_s = admission_stats.max_round_s.max(seconds);
-            *admission_stats.histogram.entry(admitted_count).or_default() += 1;
-            admission_dirty = true;
+            self.admission_stats.rounds += 1;
+            self.admission_stats.requests += admitted_count;
+            self.admission_stats.cached_text_requests += cached_count;
+            self.admission_stats.wall_s += seconds;
+            self.admission_stats.max_round_s = self.admission_stats.max_round_s.max(seconds);
+            *self
+                .admission_stats
+                .histogram
+                .entry(admitted_count)
+                .or_default() += 1;
+            self.admission_dirty = true;
         }
-        if cold_deferrals > 0 || prefix_waits > 0 || deadline_yields > 0 || memory_guard.is_some() {
-            admission_stats.cold_deferrals += cold_deferrals;
-            admission_stats.prefix_waits += prefix_waits;
-            admission_stats.deadline_yields += deadline_yields;
-            admission_stats.memory_drain_rounds += usize::from(memory_guard.is_some());
-            admission_dirty = true;
+        if cold_deferrals > 0
+            || prefix_waits > 0
+            || deadline_yields > 0
+            || self.memory_guard.is_some()
+        {
+            self.admission_stats.cold_deferrals += cold_deferrals;
+            self.admission_stats.prefix_waits += prefix_waits;
+            self.admission_stats.deadline_yields += deadline_yields;
+            self.admission_stats.memory_drain_rounds += usize::from(self.memory_guard.is_some());
+            self.admission_dirty = true;
         }
-        activity.active.store(active.len(), Ordering::Relaxed);
-        activity
+        self.activity
+            .active
+            .store(self.active.len(), Ordering::Relaxed);
+        self.activity
             .queued
-            .store(waiting.len() + jobs.len(), Ordering::Relaxed);
-        if !lifecycle.is_ready() {
-            break;
+            .store(self.waiting.len() + self.jobs.len(), Ordering::Relaxed);
+    }
+
+    fn waiting_costs(&mut self) -> Vec<scheduler::Waiting> {
+        self.waiting
+            .iter_mut()
+            .map(|job| {
+                if job.hint.is_none() {
+                    job.hint = self
+                        .model
+                        .request_hint(
+                            &job.prepared.input,
+                            &job.prepared.images,
+                            &job.prepared.audios,
+                        )
+                        .ok();
+                }
+                let mut cost = job
+                    .hint
+                    .as_ref()
+                    .and_then(|hint| self.model.estimated_hint_cost(hint).ok())
+                    .unwrap_or(scheduler::Waiting {
+                        age_s: 0.,
+                        remaining_s: f64::MAX,
+                        restore_s: 0.,
+                        startup_s: 0.,
+                        remaining_tokens: 0,
+                    });
+                cost.age_s = job.queued.elapsed().as_secs_f64();
+                cost
+            })
+            .collect()
+    }
+
+    fn candidate_order(
+        &self,
+        costs: &[scheduler::Waiting],
+        cold_prompt_capacity: usize,
+    ) -> Vec<usize> {
+        let mut untried: Vec<_> = if self.latency {
+            (0..self.waiting.len()).collect()
+        } else {
+            let mut remaining: Vec<_> = self
+                .active
+                .iter()
+                .map(|a| {
+                    (self
+                        .output_lengths
+                        .estimate(a.prompt_tokens(), a.max_tokens())
+                        - a.count() as f64)
+                        .max(1.)
+                })
+                .collect();
+            remaining.sort_unstable_by(f64::total_cmp);
+            let cohort = remaining.get(remaining.len() / 2).copied();
+            let expected: Vec<_> = self
+                .waiting
+                .iter()
+                .map(|job| {
+                    self.output_lengths
+                        .estimate(job.prepared.input.len(), job.prepared.max_tokens)
+                })
+                .collect();
+            // Pop the highest priority candidate without rescanning and
+            // allocating a new cost vector for every rejected admission.
+            let mut order = scheduler::rank_throughput_waiting(costs, &expected, cohort);
+            order.reverse();
+            order
+        };
+        untried.retain(|&i| {
+            self.memory_guard.as_ref().is_none_or(|id| {
+                id == &self.waiting[i].id
+                    || (self.latency && costs[i].remaining_tokens <= cold_prompt_capacity)
+            })
+        });
+        untried
+    }
+
+    fn pop_candidate(&mut self, untried: &mut Vec<usize>, costs: &[scheduler::Waiting]) -> usize {
+        if self.latency {
+            self.scratch_costs.clear();
+            self.scratch_costs
+                .extend(untried.iter().map(|&idx| costs[idx]));
+            let relative =
+                scheduler::select_waiting(&self.scratch_costs).expect("nonempty candidates");
+            untried.remove(relative)
+        } else {
+            untried.pop().expect("nonempty candidates")
         }
-        if !active.is_empty() {
-            let (mut requests, mut deliveries): (Vec<_>, Vec<_>) = active
-                .iter_mut()
-                .map(|a| (&mut a.request, &mut a.delivery))
-                .unzip();
-            // Engine state is already committed. Only the preceding packet's
-            // response work is delayed; the next forward consumes the exact
-            // accepted token/history and retains the usual device lifetimes.
-            let result = model.advance_requests_with(&mut requests, &options, || {
-                completed.retain_mut(|box_| box_.flush() && !box_.pending.is_empty());
-                receive_waiting(&mut waiting, &mut jobs, Some(&activity));
+    }
+
+    fn can_admit_large_prompt(
+        &self,
+        cost: &scheduler::Waiting,
+        cold_prompt_capacity: usize,
+    ) -> bool {
+        // Large cold prompts need bounded residency so giant prompts do
+        // not exhaust HBM with future_bytes reservations or head-of-line
+        // block short continuations. Short prompts (<= 4x packet capacity)
+        // always admit immediately; among large prompts, strictly shorter
+        // prompts may preempt up to 4 active large prefills.
+        let large_prompt_threshold = cold_prompt_capacity.saturating_mul(4);
+        if !self.latency || cost.remaining_tokens <= large_prompt_threshold {
+            return true;
+        }
+        let mut active_large = 0usize;
+        let mut active_decoders = 0usize;
+        let mut min_active_large = usize::MAX;
+        for a in &self.active {
+            if a.request.is_prefilling() {
+                let rem = a.request.remaining_prefill_tokens();
+                if rem > large_prompt_threshold {
+                    active_large += 1;
+                    min_active_large = min_active_large.min(rem);
+                }
+            } else {
+                active_decoders += 1;
+            }
+        }
+        // When the active decode cohort is under-populated, allow
+        // more concurrent large prefills (still strictly bounded by
+        // HBM admission checks below) so decode concurrency does
+        // not collapse while requests wait in the queue.
+        let base_large_cap = if active_decoders < 10 { 5 } else { 3 };
+        let preempt_large_cap = if active_decoders < 10 { 7 } else { 5 };
+        if cost.age_s >= 30. {
+            true
+        } else if cost.age_s >= 12. {
+            active_large < preempt_large_cap
+        } else {
+            active_large < base_large_cap
+                || (active_large < preempt_large_cap && cost.remaining_tokens < min_active_large)
+        }
+    }
+
+    fn try_share_prefix(&mut self, waiting_index: usize, cost: &scheduler::Waiting) -> bool {
+        if cost.age_s >= 30. || cost.remaining_tokens == 0 || !self.model.prefix_cache_enabled() {
+            return false;
+        }
+        let Some(hint) = &self.waiting[waiting_index].hint else {
+            return false;
+        };
+        for a in &mut self.active {
+            if self
+                .model
+                .share_prefill_checkpoint(&mut a.request, hint)
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn remove_waiting(&mut self, index: usize) -> Job {
+        let job = self.waiting.remove(index);
+        if self.memory_guard.as_ref() == Some(&job.id) {
+            self.memory_guard = None;
+        }
+        job
+    }
+
+    fn start_admitted(&mut self, mut job: Job, cost: &scheduler::Waiting) -> (bool, usize) {
+        let prompt_tokens = job.prepared.input.len();
+        let input = GenerationInput {
+            input_tokens: std::mem::take(&mut job.prepared.input),
+            images: std::mem::take(&mut job.prepared.images),
+            audios: std::mem::take(&mut job.prepared.audios),
+            max_new_tokens: job.prepared.max_tokens,
+            sampling: job.prepared.sampling.clone(),
+            prefix_hints: std::mem::take(&mut job.prepared.prefix_hints),
+        };
+        let has_images = !input.images.is_empty();
+        let has_audios = !input.audios.is_empty();
+        let text_only = !has_images && !has_audios;
+        let shutdown = self.shutdown;
+        match self.model.start_request(input, || {
+            job.events.is_closed() || shutdown.load(Ordering::Relaxed)
+        }) {
+            Ok(mut request) => {
+                let deferred_images = if has_images {
+                    self.model.deferred_image_capacity(cost)
+                } else {
+                    0
+                };
+                if has_images
+                    && !request.has_pending_host_images()
+                    && let Some(memory) = &job._memory
+                {
+                    memory.release_images();
+                }
+                if let Some(shared) = job.shared_prefix {
+                    request.retain_shared_prefixes_only(shared >= prompt_tokens);
+                }
+                if let Some(constraint) = job.prepared.constraint.take() {
+                    request
+                        .set_constraint(constraint)
+                        .expect("Request has not generated tokens");
+                }
+                let cached_text =
+                    text_only && request.prefix_statistics().cached_tokens == prompt_tokens;
+                let use_async =
+                    self.defer_output && job.prepared.stops.is_empty() && self.runtime.is_some();
+                let a = if let (true, Some(rt)) = (use_async, self.runtime) {
+                    Active::async_post(
+                        request,
+                        job,
+                        PostRefs {
+                            codec: self.codec,
+                            model_id: self.model_id,
+                            activity: self.activity,
+                        },
+                        rt,
+                        RequestMeta {
+                            prompt_tokens,
+                            has_images,
+                            has_audios,
+                        },
+                    )
+                } else {
+                    let mut a = Active::inline(request, job, self.codec, prompt_tokens, has_images);
+                    if let Delivery::Inline(output) = &mut a.delivery {
+                        output.mailbox.role(self.model_id);
+                    }
+                    a
+                };
+                self.active.push(a);
+                (cached_text, deferred_images)
+            }
+            Err(error) => {
+                self.fail_waiting_job(job, error, false);
+                (false, 0)
+            }
+        }
+    }
+
+    fn fail_waiting_job(&mut self, job: Job, error: String, force_unavailable: bool) {
+        let unavailable = if force_unavailable {
+            true
+        } else {
+            let failure = orinfer_engine::error::EngineError::take(error.clone(), false);
+            let unavailable =
+                failure.is_fatal() || failure.kind == orinfer_engine::error::ErrorKind::Capacity;
+            if failure.is_fatal() {
+                self.activity.lifecycle.fail(failure);
+            }
+            unavailable
+        };
+        let mut mailbox = Mailbox::new(job);
+        mailbox.send(if unavailable {
+            ModelEvent::Unavailable(error)
+        } else {
+            ModelEvent::Failed(error)
+        });
+        finish_mailbox(&mut self.completed, mailbox, self.activity, self.runtime);
+    }
+
+    fn step_active(&mut self) {
+        let (mut requests, mut deliveries): (Vec<_>, Vec<_>) = self
+            .active
+            .iter_mut()
+            .map(|a| (&mut a.request, &mut a.delivery))
+            .unzip();
+        // Engine state is already committed. Only the preceding packet's
+        // response work is delayed; the next forward consumes the exact
+        // accepted token/history and retains the usual device lifetimes.
+        let result = self
+            .model
+            .advance_requests_with(&mut requests, &self.options, || {
+                self.completed
+                    .retain_mut(|box_| box_.flush() && !box_.pending.is_empty());
+                receive_waiting(&mut self.waiting, &mut self.jobs, Some(self.activity));
                 for delivery in &mut deliveries {
                     if let Delivery::Inline(response) = delivery {
-                        response.drain(true, &codec, &model_id, &mut output_pipeline);
+                        response.drain(true, self.codec, self.model_id, &mut self.output_pipeline);
                         response.mailbox.flush();
                     }
                 }
             });
-            drop(requests);
-            // Empty/cached packets and failures before submission need not run
-            // maintenance. Drain once here as well, before publishing new data.
-            for delivery in &mut deliveries {
-                if let Delivery::Inline(response) = delivery {
-                    response.drain(false, &codec, &model_id, &mut output_pipeline);
+        drop(requests);
+        // Empty/cached packets and failures before submission need not run
+        // maintenance. Drain once here as well, before publishing new data.
+        for delivery in &mut deliveries {
+            if let Delivery::Inline(response) = delivery {
+                response.drain(false, self.codec, self.model_id, &mut self.output_pipeline);
+            }
+        }
+        drop(deliveries);
+        match result {
+            Ok(outputs) => {
+                for a in &mut self.active {
+                    a.release_images_if_encoded();
+                }
+                for output in outputs {
+                    let a = &mut self.active[output.request];
+                    let packet = pipeline::Tokens {
+                        tokens: output.tokens,
+                        scores: a.request.take_logprobs(),
+                    };
+                    a.deliver_tokens(
+                        packet,
+                        self.defer_output,
+                        self.codec,
+                        self.model_id,
+                        &mut self.output_pipeline,
+                    );
                 }
             }
-            drop(deliveries);
-            match result {
-                Ok(outputs) => {
-                    for a in &mut active {
-                        a.release_images_if_encoded();
-                    }
-                    for output in outputs {
-                        let a = &mut active[output.request];
-                        let packet = pipeline::Tokens {
-                            tokens: output.tokens,
-                            scores: a.request.take_logprobs(),
-                        };
-                        match &mut a.delivery {
-                            Delivery::Inline(response) => {
-                                response.deliver(
-                                    packet,
-                                    defer_output && !a.request.is_finished(),
-                                    &codec,
-                                    &model_id,
-                                    &mut output_pipeline,
-                                );
-                            }
-                            Delivery::Async(handle) => {
-                                if handle.ending.is_some() {
-                                    continue;
-                                }
-                                let mut hit_eos = false;
-                                for &token in &packet.tokens {
-                                    handle.count += 1;
-                                    if codec.eos.contains(&token) && !handle.ignore_eos {
-                                        hit_eos = true;
-                                        break;
-                                    }
-                                }
-                                if hit_eos {
-                                    handle.ending = Some(Ending::Eos);
-                                }
-                                match handle
-                                    .raw_tx
-                                    .try_send(postprocess::RawEvent::Tokens(packet))
-                                {
-                                    Ok(()) => {}
-                                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                                        handle.ending = Some(Ending::Cancelled);
-                                    }
-                                    Err(mpsc::error::TrySendError::Full(_)) => {
-                                        handle.ending = Some(Ending::Failed(
-                                            "Client output buffer is full".into(),
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(error) => {
-                    lifecycle.fail(orinfer_engine::error::EngineError::take(
+            Err(error) => {
+                self.activity
+                    .lifecycle
+                    .fail(orinfer_engine::error::EngineError::take(
                         error.clone(),
                         true,
                     ));
-                    for a in &mut active {
-                        match &mut a.delivery {
-                            Delivery::Inline(r) => r.ending = Some(Ending::Failed(error.clone())),
-                            Delivery::Async(h) => h.ending = Some(Ending::Failed(error.clone())),
-                        }
-                    }
+                for a in &mut self.active {
+                    a.fail_delivery(error.clone());
                 }
             }
-            if active.len() != last_published_active
-                || last_stats_publish.elapsed() >= Duration::from_millis(100)
-            {
-                let after = model.scheduler_statistics();
-                if let Ok(mut statistics) = activity.statistics.lock() {
-                    *statistics = after;
-                }
-                if let Ok(mut statistics) = activity.output_pipeline.lock() {
-                    *statistics = output_pipeline.clone();
-                }
-                if admission_dirty && let Ok(mut statistics) = activity.admission.lock() {
-                    *statistics = admission_stats.clone();
-                    admission_dirty = false;
-                }
-                last_stats_publish = Instant::now();
-                last_published_active = active.len();
-            }
-        } else if waiting.is_empty() && completed.is_empty() {
-            let after = model.scheduler_statistics();
-            if let Ok(mut statistics) = activity.statistics.lock() {
-                *statistics = after;
-            }
-            if let Ok(mut statistics) = activity.output_pipeline.lock() {
-                *statistics = output_pipeline.clone();
-            }
-            if admission_dirty && let Ok(mut statistics) = activity.admission.lock() {
-                *statistics = admission_stats.clone();
-                admission_dirty = false;
-            }
-            last_stats_publish = Instant::now();
-            last_published_active = 0;
-            let Some(job) = jobs.blocking_recv() else {
-                break;
-            };
-            waiting.push(job);
-        } else {
-            std::thread::sleep(std::time::Duration::from_millis(2));
         }
+        self.publish_stats(false);
     }
-    jobs.close();
-    for job in waiting
-        .drain(..)
-        .chain(std::iter::from_fn(|| jobs.try_recv().ok()))
-    {
-        let _ = job
-            .events
-            .try_send(ModelEvent::Unavailable("GPU worker stopped".into()));
-    }
-    for mut a in active.drain(..) {
-        if lifecycle.name() != "failed"
-            && let Err(error) = model.finish_request(&mut a.request, false)
+
+    fn publish_stats(&mut self, force: bool) {
+        if !force
+            && self.active.len() == self.last_published_active
+            && self.last_stats_publish.elapsed() < Duration::from_millis(100)
         {
-            lifecycle.fail(orinfer_engine::error::EngineError::take(error, true));
+            return;
         }
-        match a.delivery {
-            Delivery::Inline(mut output) => {
-                // Shutdown discards outstanding presentation work; no pending packet
-                // may keep an owner alive or emit after its terminal error.
-                output.pending = None;
-                let _ = output
-                    .mailbox
-                    .job
-                    .events
-                    .try_send(ModelEvent::Unavailable("GPU worker stopped".into()));
-            }
-            Delivery::Async(handle) => {
-                let _ = handle.raw_tx.try_send(postprocess::RawEvent::Unavailable(
-                    "GPU worker stopped".into(),
-                ));
-            }
+        let after = self.model.scheduler_statistics();
+        if let Ok(mut statistics) = self.activity.statistics.lock() {
+            *statistics = after;
         }
+        if let Ok(mut statistics) = self.activity.output_pipeline.lock() {
+            *statistics = self.output_pipeline.clone();
+        }
+        if self.admission_dirty
+            && let Ok(mut statistics) = self.activity.admission.lock()
+        {
+            *statistics = self.admission_stats.clone();
+            self.admission_dirty = false;
+        }
+        self.last_stats_publish = Instant::now();
+        self.last_published_active = self.active.len();
     }
-    for mailbox in &mut completed {
-        mailbox.flush();
-    }
-    activity.active.store(0, Ordering::Relaxed);
-    activity.queued.store(0, Ordering::Relaxed);
-    if let Ok(stats) = serde_json::to_string(&model.scheduler_statistics()) {
-        eprintln!("SCHEDULER {stats}");
-    }
-    if let Ok(stats) = serde_json::to_string(&output_pipeline) {
-        eprintln!("OUTPUT_PIPELINE {stats}");
+
+    fn shutdown(&mut self) {
+        self.jobs.close();
+        for job in self
+            .waiting
+            .drain(..)
+            .chain(std::iter::from_fn(|| self.jobs.try_recv().ok()))
+        {
+            let _ = job
+                .events
+                .try_send(ModelEvent::Unavailable("GPU worker stopped".into()));
+        }
+        for mut a in self.active.drain(..) {
+            if self.activity.lifecycle.name() != "failed"
+                && let Err(error) = self.model.finish_request(&mut a.request, false)
+            {
+                self.activity
+                    .lifecycle
+                    .fail(orinfer_engine::error::EngineError::take(error, true));
+            }
+            a.abort_delivery();
+        }
+        for mailbox in &mut self.completed {
+            mailbox.flush();
+        }
+        self.activity.active.store(0, Ordering::Relaxed);
+        self.activity.queued.store(0, Ordering::Relaxed);
+        if let Ok(stats) = serde_json::to_string(&self.model.scheduler_statistics()) {
+            eprintln!("SCHEDULER {stats}");
+        }
+        if let Ok(stats) = serde_json::to_string(&self.output_pipeline) {
+            eprintln!("OUTPUT_PIPELINE {stats}");
+        }
     }
 }
 

@@ -51,12 +51,23 @@ def events(response):
         raise ValueError("Unterminated SSE event")
 
 
-def request(
-    base_url, body, barrier=None, *, on_content=None, collect_arrivals=False, timeout_s=1800
-):
+def auth_headers():
     headers = {"Content-Type": "application/json"}
     if os.getenv("ORINFER_API_KEY"):
         headers["Authorization"] = "Bearer " + os.environ["ORINFER_API_KEY"]
+    return headers
+
+
+def health_snapshot(base_url, timeout_s=5):
+    url = base_url.rstrip("/").removesuffix("/v1") + "/health"
+    with urllib.request.urlopen(url, timeout=timeout_s) as response:
+        return json.load(response)
+
+
+def request(
+    base_url, body, barrier=None, *, on_content=None, collect_arrivals=False, timeout_s=1800
+):
+    headers = auth_headers()
     payload = dict(body, stream=True, stream_options={"include_usage": True})
     req = urllib.request.Request(
         base_url.rstrip("/") + "/chat/completions",
@@ -190,18 +201,14 @@ def run_round(base_url, cases, count):
     barrier = threading.Barrier(count)
     stop = threading.Event()
     samples = []
-    url = base_url.rstrip("/").removesuffix("/v1") + "/health"
-
-    def health():
-        with urllib.request.urlopen(url, timeout=2) as response:
-            return json.load(response)
-
-    before = health()
+    before = health_snapshot(base_url, timeout_s=2)
 
     def monitor():
         while not stop.is_set():
             with contextlib.suppress(OSError, ValueError):
-                samples.append(dict(health(), observed_at_s=time.perf_counter()))
+                samples.append(
+                    dict(health_snapshot(base_url, timeout_s=2), observed_at_s=time.perf_counter())
+                )
             stop.wait(0.1)
 
     thread = threading.Thread(target=monitor, daemon=True)
@@ -218,7 +225,7 @@ def run_round(base_url, cases, count):
     finally:
         stop.set()
         thread.join(timeout=2)
-    after = health()
+    after = health_snapshot(base_url, timeout_s=2)
     output = sum(row["usage"]["completion_tokens"] for row in rows)
     prompt = sum(row["usage"]["prompt_tokens"] for row in rows)
     cached = sum(

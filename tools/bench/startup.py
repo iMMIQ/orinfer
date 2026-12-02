@@ -18,7 +18,7 @@ import subprocess
 import time
 import urllib.request
 
-from tools.bench.concurrency import events
+from tools.bench.concurrency import auth_headers, events
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -46,10 +46,8 @@ def stream(opener, base, body, started, timeout):
     request = urllib.request.Request(
         base + "/v1/chat/completions",
         data=json.dumps(dict(body, stream=True, stream_options={"include_usage": True})).encode(),
-        headers={"Content-Type": "application/json"},
+        headers=auth_headers(),
     )
-    if os.getenv("ORINFER_API_KEY"):
-        request.add_header("Authorization", "Bearer " + os.environ["ORINFER_API_KEY"])
     first, usage, finish, done = None, None, None, False
     content, reasoning = [], []
     with opener.open(request, timeout=timeout) as response:

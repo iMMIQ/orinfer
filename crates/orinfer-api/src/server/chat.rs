@@ -421,6 +421,151 @@ impl ChatCodec {
         preparation.checkpoint(0)?;
         request.resolve_template_options()?;
         let preserve_thinking_override = request.template_bool("preserve_thinking")?;
+        let validated = self.validate_request_options(&request, model)?;
+        let mut max_tokens = validated.max_tokens;
+        let sampling = self.resolve_sampling(&mut request, validated.thinking)?;
+        let stops = parse_stops(request.stop.take())?;
+        let (mut tools, compiled_schemas, choice) = self.resolve_tools(
+            std::mem::take(&mut request.tools),
+            request.tool_choice.take(),
+            compile_constraints,
+        )?;
+        let (mut messages, images, audios) = self.prepare_messages_and_media(
+            std::mem::take(&mut request.messages),
+            &request.image_processing,
+            vision,
+            preparation,
+        )?;
+        let parallel = request.parallel_tool_calls.unwrap_or(true);
+        let (grammar, native_tools) = super::grammar::recipe_for_validated(
+            self.tool_format,
+            validated.schema.as_ref(),
+            &tools,
+            &choice,
+            parallel,
+            validated.thinking,
+            compile_constraints,
+        )?;
+        if grammar.is_some() && !stops.is_empty() {
+            return Err("stop: Cannot interrupt constrained JSON or tool output".into());
+        }
+        let has_grammar = grammar.is_some();
+        let mut constraint = if compile_constraints {
+            grammar
+                .map(|g| {
+                    self.grammar.compile(
+                        g,
+                        if validated.schema.is_some() {
+                            "response_format"
+                        } else {
+                            "tools"
+                        },
+                    )
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        if has_grammar && !native_tools {
+            inject_fallback_grammar_instruction(&mut messages, validated.schema.as_ref(), &tools);
+        }
+        self.dialect.canonicalize_tools(&mut tools);
+        self.dialect
+            .inject_required_tool_instruction(&mut messages, &choice);
+        preparation.checkpoint(0)?;
+        let escaped_tools = self.escape_boundary_inputs(
+            &mut messages,
+            &tools,
+            &mut request.chat_template_kwargs,
+            !images.is_empty(),
+        )?;
+        let render_tools = escaped_tools.as_deref().unwrap_or(&tools);
+        let (messages, tool_schemas) =
+            self.dialect
+                .prepare_template_inputs(messages, render_tools, self.boundary.as_ref())?;
+        let preserve_thinking = preserve_thinking_override
+            .unwrap_or_else(|| self.dialect.default_preserve_thinking(!tools.is_empty()));
+        let input = self.render_and_tokenize(
+            &messages,
+            render_tools,
+            &tool_schemas,
+            &request,
+            &validated,
+            preserve_thinking,
+            !native_tools && has_grammar && !tools.is_empty(),
+            &images,
+            &audios,
+            vision,
+            context_limit,
+            normalize_started,
+            preparation,
+        )?;
+        if !validated.explicit_limit {
+            max_tokens = max_tokens.min(context_limit.saturating_sub(input.len()));
+        }
+        if input.is_empty()
+            || max_tokens == 0
+            || input
+                .len()
+                .checked_add(max_tokens)
+                .is_none_or(|n| n > context_limit)
+        {
+            return Err(format!(
+                "max_completion_tokens: Request exceeds the context window of {context_limit} tokens: {} prompt tokens + {max_tokens} output tokens",
+                input.len()
+            ));
+        }
+        validate_cache_hints(&request)?;
+        // One local worker needs no affinity routing. Exact token/media identity
+        // still governs reuse; retention hints cannot reserve memory or prevent
+        // eviction. Neither field changes the prompt or sampling identity.
+        let constrained_tools = has_grammar;
+        constraint = self.wrap_thinking_budget(
+            constraint,
+            request.thinking_token_budget,
+            validated.thinking,
+            max_tokens,
+            compile_constraints,
+        )?;
+        let include_usage = request
+            .stream_options
+            .as_ref()
+            .is_some_and(|v| v.include_usage);
+        let prefix_hints =
+            self.collect_prefix_hints(&input, &messages, validated.thinking, preserve_thinking);
+        let _ = request.user; // Attribution only; it does not alter sampling identity.
+        Ok(Prepared {
+            tool_format: self.dialect.output_tool_format(
+                native_tools,
+                has_grammar,
+                !tools.is_empty(),
+            ),
+            input,
+            prefix_hints,
+            images,
+            audios,
+            max_tokens,
+            ignore_eos: request.ignore_eos,
+            sampling,
+            tools,
+            tool_schemas: compiled_schemas,
+            tool_choice: choice,
+            parallel,
+            stops,
+            thinking: validated.thinking,
+            structured: validated.schema.is_some(),
+            constrained_tools,
+            stream: request.stream,
+            include_usage,
+            constraint,
+        })
+    }
+
+    fn validate_request_options(
+        &self,
+        request: &ChatRequest,
+        model: &str,
+    ) -> Result<ValidatedRequest> {
         if request.model != model {
             return Err(format!(
                 "model: Unknown model {}; expected {model}",
@@ -473,7 +618,7 @@ impl ChatCodec {
         }
         let explicit_limit =
             request.max_completion_tokens.is_some() || request.max_tokens.is_some();
-        let mut max_tokens = self.max_tokens(&request);
+        let max_tokens = self.max_tokens(request);
         if max_tokens == 0 {
             return Err("max_completion_tokens: Output-token limit must be positive".into());
         }
@@ -493,7 +638,17 @@ impl ChatCodec {
         {
             return Err("enable_thinking: Conflicts with reasoning_effort=none".into());
         }
-        let thinking = self.thinking(&request);
+        let thinking = self.thinking(request);
+        Ok(ValidatedRequest {
+            schema,
+            explicit_limit,
+            max_tokens,
+            effort,
+            thinking,
+        })
+    }
+
+    fn resolve_sampling(&self, request: &mut ChatRequest, thinking: bool) -> Result<Options> {
         let sampling_defaults = self.defaults.sampling(thinking);
         let sampling = Options {
             temperature: request.temperature.unwrap_or(sampling_defaults.temperature),
@@ -523,7 +678,7 @@ impl ChatCodec {
                     u64::from_ne_bytes(bytes)
                 }
             },
-            logit_bias: request.logit_bias.unwrap_or_default(),
+            logit_bias: request.logit_bias.take().unwrap_or_default(),
             top_logprobs: request
                 .logprobs
                 .unwrap_or(false)
@@ -540,27 +695,20 @@ impl ChatCodec {
                 .token_bytes(0)
                 .map_err(|e| format!("logprobs: {e}"))?;
         }
-        let stops = match request.stop {
-            None | Some(Value::Null) => vec![],
-            Some(Value::String(s)) => vec![s],
-            Some(Value::Array(v)) => v
-                .into_iter()
-                .map(|v| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| "stop must contain strings".into())
-                })
-                .collect::<Result<_>>()?,
-            _ => return Err("stop must be a string or array".into()),
-        };
-        if stops.len() > 4 || stops.iter().any(String::is_empty) {
-            return Err("stop allows at most four nonempty strings".into());
-        }
+        Ok(sampling)
+    }
+
+    fn resolve_tools(
+        &self,
+        raw_tools: Vec<Value>,
+        tool_choice: Option<Value>,
+        compile_constraints: bool,
+    ) -> Result<(Vec<Value>, Option<super::output::CompiledSchemas>, Value)> {
         let mut names = BTreeSet::new();
-        if request.tools.len() > 128 {
+        if raw_tools.len() > 128 {
             return Err("tools: At most 128 functions".into());
         }
-        for (index, tool) in request.tools.iter().enumerate() {
+        for (index, tool) in raw_tools.iter().enumerate() {
             let function = &tool["function"];
             let name = function["name"].as_str().ok_or("Tool name missing")?;
             if tool["type"] != "function" || !valid_name(name) || !names.insert(name.to_owned()) {
@@ -578,33 +726,32 @@ impl ChatCodec {
                 return Err(format!("tools[{index}].function.strict: Expected boolean"));
             }
         }
-        let compiled_schemas = if !compile_constraints || request.tools.is_empty() {
+        let compiled_schemas = if !compile_constraints || raw_tools.is_empty() {
             None
         } else {
-            Some(self.grammar.compile_tool_schemas(&request.tools)?)
+            Some(self.grammar.compile_tool_schemas(&raw_tools)?)
         };
-        let choice = request.tool_choice.unwrap_or(if request.tools.is_empty() {
+        let choice = tool_choice.unwrap_or(if raw_tools.is_empty() {
             json!("none")
         } else {
             json!("auto")
         });
-        let mut tools = match choice.as_str() {
+        let tools = match choice.as_str() {
             Some("none") => vec![],
-            Some("auto") => request.tools,
-            Some("required") if !request.tools.is_empty() => request.tools,
+            Some("auto") => raw_tools,
+            Some("required") if !raw_tools.is_empty() => raw_tools,
             None if choice["type"] == "function" => {
                 let name = choice["function"]["name"]
                     .as_str()
                     .ok_or("Forced tool name missing")?;
                 if self.dialect.forced_tool_keeps_full_catalog() {
-                    if !request.tools.iter().any(|v| v["function"]["name"] == name) {
+                    if !raw_tools.iter().any(|v| v["function"]["name"] == name) {
                         return Err("Forced tool was not declared".into());
                     }
-                    request.tools
+                    raw_tools
                 } else {
                     vec![
-                        request
-                            .tools
+                        raw_tools
                             .into_iter()
                             .find(|v| v["function"]["name"] == name)
                             .ok_or("Forced tool was not declared")?,
@@ -613,16 +760,30 @@ impl ChatCodec {
             }
             _ => return Err("Invalid tool_choice".into()),
         };
-        self.dialect.preprocess_messages(&mut request.messages)?;
+        Ok((tools, compiled_schemas, choice))
+    }
+
+    fn prepare_messages_and_media(
+        &self,
+        mut raw_messages: Vec<Value>,
+        image_processing: &super::image::ImageProcessing,
+        vision: Option<&orinfer_engine::vision::VisionSpec>,
+        preparation: &mut super::preparation::Context,
+    ) -> Result<(
+        Vec<Value>,
+        Vec<orinfer_engine::vision::ImageInput>,
+        Vec<orinfer_engine::audio::AudioInput>,
+    )> {
+        self.dialect.preprocess_messages(&mut raw_messages)?;
         let (messages_with_audio, audios) =
-            super::audio::messages(request.messages, self.audio.as_ref(), preparation)?;
-        let (raw_messages, images) = super::image::messages_with_options(
+            super::audio::messages(raw_messages, self.audio.as_ref(), preparation)?;
+        let (messages_with_images, images) = super::image::messages_with_options(
             messages_with_audio,
             vision,
-            &request.image_processing,
+            image_processing,
             preparation,
         )?;
-        let mut messages = normalize_messages_for(raw_messages, self.tool_format)?;
+        let mut messages = normalize_messages_for(messages_with_images, self.tool_format)?;
         if self.audio.is_some() {
             for message in &mut messages {
                 if message["role"] == "user"
@@ -634,96 +795,68 @@ impl ChatCodec {
                 }
             }
         }
-        let parallel = request.parallel_tool_calls.unwrap_or(true);
-        let (grammar, native_tools) = super::grammar::recipe_for_validated(
-            self.tool_format,
-            schema.as_ref(),
-            &tools,
-            &choice,
-            parallel,
-            thinking,
-            compile_constraints,
-        )?;
-        if grammar.is_some() && !stops.is_empty() {
-            return Err("stop: Cannot interrupt constrained JSON or tool output".into());
-        }
-        let has_grammar = grammar.is_some();
-        let mut constraint = if compile_constraints {
-            grammar
-                .map(|g| {
-                    self.grammar.compile(
-                        g,
-                        if schema.is_some() {
-                            "response_format"
-                        } else {
-                            "tools"
-                        },
-                    )
-                })
-                .transpose()?
-        } else {
-            None
+        Ok((messages, images, audios))
+    }
+
+    fn escape_boundary_inputs(
+        &self,
+        messages: &mut [Value],
+        tools: &[Value],
+        kwargs: &mut serde_json::Map<String, Value>,
+        has_images: bool,
+    ) -> Result<Option<Vec<Value>>> {
+        let Some(boundary) = &self.boundary else {
+            return Ok(None);
         };
-        if has_grammar && !native_tools {
-            let instruction = if tools.is_empty() {
-                format!(
-                    "Return only JSON conforming to this schema: {}",
-                    schema.as_ref().unwrap()
-                )
-            } else {
-                "When calling a tool, output <tool_call>{\"name\":\"FUNCTION_NAME\",\"arguments\":{...}}</tool_call>. Use valid JSON inside the tags.".into()
-            };
-            if messages[0]["role"] == "system" {
-                let existing = messages[0]["content"].as_str().unwrap_or("");
-                messages[0]["content"] = json!(format!("{instruction}\n\n{existing}"));
-            } else {
-                messages.insert(0, json!({"role":"system","content":instruction}));
-            }
+        for message in messages.iter_mut() {
+            boundary.escape_value(message);
         }
-        self.dialect.canonicalize_tools(&mut tools);
-        self.dialect
-            .inject_required_tool_instruction(&mut messages, &choice);
-        preparation.checkpoint(0)?;
-        let escaped_tools = if let Some(boundary) = &self.boundary {
-            for message in &mut messages {
-                boundary.escape_value(message);
-            }
-            let mut cloned = tools.clone();
-            for tool in &mut cloned {
-                boundary.escape_value(tool);
-            }
-            for value in request.chat_template_kwargs.values_mut() {
-                boundary.escape_value(value);
-            }
-            if !images.is_empty() {
-                let marker = boundary.control("<｜deepseek_image｜>")?;
-                for message in &mut messages {
-                    if let Some(text) = message["content"].as_str() {
-                        message["content"] = json!(text.replace("<｜deepseek_image｜>", &marker));
-                    }
+        let mut cloned = tools.to_vec();
+        for tool in &mut cloned {
+            boundary.escape_value(tool);
+        }
+        for value in kwargs.values_mut() {
+            boundary.escape_value(value);
+        }
+        if has_images {
+            let marker = boundary.control("<｜deepseek_image｜>")?;
+            for message in messages.iter_mut() {
+                if let Some(text) = message["content"].as_str() {
+                    message["content"] = json!(text.replace("<｜deepseek_image｜>", &marker));
                 }
             }
-            Some(cloned)
-        } else {
-            None
-        };
-        let render_tools = escaped_tools.as_deref().unwrap_or(&tools);
-        let (messages, tool_schemas) =
-            self.dialect
-                .prepare_template_inputs(messages, render_tools, self.boundary.as_ref())?;
+        }
+        Ok(Some(cloned))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_and_tokenize(
+        &self,
+        messages: &[Value],
+        render_tools: &[Value],
+        tool_schemas: &[String],
+        request: &ChatRequest,
+        validated: &ValidatedRequest,
+        preserve_thinking: bool,
+        canonical_tools: bool,
+        images: &[orinfer_engine::vision::ImageInput],
+        audios: &[orinfer_engine::audio::AudioInput],
+        vision: Option<&orinfer_engine::vision::VisionSpec>,
+        context_limit: usize,
+        normalize_started: std::time::Instant,
+        preparation: &mut super::preparation::Context,
+    ) -> Result<Vec<u32>> {
         let deepseek_effort = match request.reasoning_effort.as_deref() {
             Some("minimal" | "low") => 50,
             Some("max" | "xhigh") => 100,
             _ => 75,
         };
-        let preserve_thinking = preserve_thinking_override
-            .unwrap_or_else(|| self.dialect.default_preserve_thinking(!tools.is_empty()));
         let controlled = context! {
-            messages => Serde(&messages), tools => Serde(render_tools), add_generation_prompt => true,
-            enable_thinking => thinking, thinking => thinking, reasoning_effort => effort,
-            preserve_thinking => preserve_thinking,
-            tool_schemas => Serde(&tool_schemas), deepseek_effort => deepseek_effort,
-            canonical_tools => !native_tools && has_grammar && !tools.is_empty(),
+            messages => Serde(messages), tools => Serde(render_tools), add_generation_prompt => true,
+            enable_thinking => validated.thinking, thinking => validated.thinking,
+            reasoning_effort => validated.effort, preserve_thinking => preserve_thinking,
+            tool_schemas => Serde(tool_schemas), deepseek_effort => deepseek_effort,
+            canonical_tools => canonical_tools,
         };
         preparation.timing.normalize_s += normalize_started.elapsed().as_secs_f64();
         let render_started = std::time::Instant::now();
@@ -734,13 +867,13 @@ impl ChatCodec {
             .render(context! { ..controlled, ..Serde(&request.chat_template_kwargs) })
             .map_err(|e| format!("Chat template: {e}"))?;
         preparation.checkpoint(0)?;
-        if let Some(language) = request.asr_language {
+        if let Some(language) = &request.asr_language {
             if self.audio.is_none() {
                 return Err("asr_language requires an ASR model".into());
             }
             rendered.push_str(&format!(
                 "language {}<asr_text>",
-                super::audio::language(&language)?
+                super::audio::language(language)?
             ));
         }
         preparation.timing.render_s += render_started.elapsed().as_secs_f64();
@@ -758,71 +891,53 @@ impl ChatCodec {
         };
         preparation.timing.tokenize_s += tokenize_started.elapsed().as_secs_f64();
         let input = if let Some(v) = vision {
-            v.expand(&input, &images, context_limit)?
+            v.expand(&input, images, context_limit)?
         } else {
             input
         };
-        let input = if let Some(audio) = &self.audio {
-            audio.expand(&input, &audios, context_limit)?
+        if let Some(audio) = &self.audio {
+            audio.expand(&input, audios, context_limit)
         } else {
-            input
+            Ok(input)
+        }
+    }
+
+    fn wrap_thinking_budget(
+        &self,
+        constraint: Option<Box<dyn orinfer_engine::sampling::Constraint>>,
+        budget: Option<usize>,
+        thinking: bool,
+        max_tokens: usize,
+        compile_constraints: bool,
+    ) -> Result<Option<Box<dyn orinfer_engine::sampling::Constraint>>> {
+        let (true, true, Some(budget)) = (compile_constraints, thinking, budget) else {
+            return Ok(constraint);
         };
-        if !explicit_limit {
-            max_tokens = max_tokens.min(context_limit.saturating_sub(input.len()));
+        if max_tokens < 2 {
+            return Err("max_completion_tokens: Thinking budget needs room for </think> and an answer token".into());
         }
-        if input.is_empty()
-            || max_tokens == 0
-            || input
-                .len()
-                .checked_add(max_tokens)
-                .is_none_or(|n| n > context_limit)
-        {
-            return Err(format!(
-                "max_completion_tokens: Request exceeds the context window of {context_limit} tokens: {} prompt tokens + {max_tokens} output tokens",
-                input.len()
-            ));
-        }
-        if let Some(key) = &request.prompt_cache_key
-            && (key.is_empty() || key.chars().count() > 64)
-        {
-            return Err("prompt_cache_key: Expected 1–64 characters".into());
-        }
-        if request
-            .prompt_cache_retention
-            .as_deref()
-            .is_some_and(|v| !["in-memory", "24h"].contains(&v))
-        {
-            return Err("prompt_cache_retention: Expected in-memory or 24h".into());
-        }
-        // One local worker needs no affinity routing. Exact token/media identity
-        // still governs reuse; retention hints cannot reserve memory or prevent
-        // eviction. Neither field changes the prompt or sampling identity.
-        let constrained_tools = has_grammar;
-        if compile_constraints
-            && thinking
-            && let Some(budget) = request.thinking_token_budget
-        {
-            if max_tokens < 2 {
-                return Err("max_completion_tokens: Thinking budget needs room for </think> and an answer token".into());
-            }
-            let close = self
-                .think_end_id
-                .ok_or("thinking_token_budget: Tokenizer has no </think> token")?;
-            constraint = Some(Box::new(
-                super::thinking::Budget::new(
-                    constraint,
-                    budget.min(max_tokens - 2),
-                    close,
-                    self.grammar.token_table()?,
-                    self.eos.iter().copied().collect(),
-                )
-                .with_token_boundaries(self.boundary.is_some()),
-            ));
-        }
-        let include_usage = request
-            .stream_options
-            .as_ref()
-            .is_some_and(|v| v.include_usage);
+        let close = self
+            .think_end_id
+            .ok_or("thinking_token_budget: Tokenizer has no </think> token")?;
+        Ok(Some(Box::new(
+            super::thinking::Budget::new(
+                constraint,
+                budget.min(max_tokens - 2),
+                close,
+                self.grammar.token_table()?,
+                self.eos.iter().copied().collect(),
+            )
+            .with_token_boundaries(self.boundary.is_some()),
+        )))
+    }
+
+    fn collect_prefix_hints(
+        &self,
+        input: &[u32],
+        messages: &[Value],
+        thinking: bool,
+        preserve_thinking: bool,
+    ) -> Vec<usize> {
         // Hint at actual template token boundaries; never alter or pad the prompt.
         let ends: Vec<_> = input
             .iter()
@@ -841,7 +956,7 @@ impl ChatCodec {
         }
         self.dialect.append_prefix_hints(
             &dialect::PrefixHintInput {
-                input: &input,
+                input,
                 ends: &ends,
                 thinking,
                 preserve_thinking,
@@ -853,33 +968,73 @@ impl ChatCodec {
         );
         prefix_hints.sort_unstable();
         prefix_hints.dedup();
-        let _ = request.user; // Attribution only; it does not alter sampling identity.
-        Ok(Prepared {
-            tool_format: self.dialect.output_tool_format(
-                native_tools,
-                has_grammar,
-                !tools.is_empty(),
-            ),
-            input,
-            prefix_hints,
-            images,
-            audios,
-            max_tokens,
-            ignore_eos: request.ignore_eos,
-            sampling,
-            tools,
-            tool_schemas: compiled_schemas,
-            tool_choice: choice,
-            parallel,
-            stops,
-            thinking,
-            structured: schema.is_some(),
-            constrained_tools,
-            stream: request.stream,
-            include_usage,
-            constraint,
-        })
+        prefix_hints
     }
+}
+
+struct ValidatedRequest {
+    schema: Option<Value>,
+    explicit_limit: bool,
+    max_tokens: usize,
+    effort: &'static str,
+    thinking: bool,
+}
+
+fn parse_stops(stop: Option<Value>) -> Result<Vec<String>> {
+    let stops = match stop {
+        None | Some(Value::Null) => vec![],
+        Some(Value::String(s)) => vec![s],
+        Some(Value::Array(v)) => v
+            .into_iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "stop must contain strings".into())
+            })
+            .collect::<Result<_>>()?,
+        _ => return Err("stop must be a string or array".into()),
+    };
+    if stops.len() > 4 || stops.iter().any(String::is_empty) {
+        return Err("stop allows at most four nonempty strings".into());
+    }
+    Ok(stops)
+}
+
+fn inject_fallback_grammar_instruction(
+    messages: &mut Vec<Value>,
+    schema: Option<&Value>,
+    tools: &[Value],
+) {
+    let instruction = if tools.is_empty() {
+        format!(
+            "Return only JSON conforming to this schema: {}",
+            schema.unwrap()
+        )
+    } else {
+        "When calling a tool, output <tool_call>{\"name\":\"FUNCTION_NAME\",\"arguments\":{...}}</tool_call>. Use valid JSON inside the tags.".into()
+    };
+    if messages[0]["role"] == "system" {
+        let existing = messages[0]["content"].as_str().unwrap_or("");
+        messages[0]["content"] = json!(format!("{instruction}\n\n{existing}"));
+    } else {
+        messages.insert(0, json!({"role":"system","content":instruction}));
+    }
+}
+
+fn validate_cache_hints(request: &ChatRequest) -> Result<()> {
+    if let Some(key) = &request.prompt_cache_key
+        && (key.is_empty() || key.chars().count() > 64)
+    {
+        return Err("prompt_cache_key: Expected 1–64 characters".into());
+    }
+    if request
+        .prompt_cache_retention
+        .as_deref()
+        .is_some_and(|v| !["in-memory", "24h"].contains(&v))
+    {
+        return Err("prompt_cache_retention: Expected in-memory or 24h".into());
+    }
+    Ok(())
 }
 struct PythonJsonFormatter;
 impl serde_json::ser::Formatter for PythonJsonFormatter {

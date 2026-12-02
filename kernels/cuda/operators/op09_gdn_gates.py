@@ -73,27 +73,3 @@ def _compile_gates(
                     Beta[idx // HEADS, idx % HEADS] = beta[j]
 
     return main
-
-
-def gdn_gates(
-    dtype="float16",
-    block=256,
-    threads=128,
-    parameter_mode="a_log",
-    packed_ab=False,
-    beta_round_fp16=False,
-):
-    """Compile/load one dynamic-M cubin, isolating TileLang's entry mapping."""
-    kernel = _compile_gates(dtype, block, threads, parameter_mode, packed_ab, beta_round_fp16)
-    kernel.adapter.kernels = dict(kernel.adapter.kernels)
-    return kernel
-
-
-def launch(kernel, a, b, parameter, dt_bias, g, beta, *, stream):
-    """Inputs contiguous; outputs disjoint FP32 [M,48].
-
-    For packed_ab=True, pass the same op07 [M,96] allocation as both a and b.
-    The compiled kernel reads a at offset 0 and b at offset 48 with stride 96;
-    read-only input aliasing is intentional and requires no repack/copy.
-    """
-    return kernel.adapter.func(a, b, parameter, dt_bias, g, beta, stream=stream)

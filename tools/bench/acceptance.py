@@ -12,9 +12,8 @@ from pathlib import Path
 import re
 import threading
 import time
-import urllib.request
 
-from tools.bench.concurrency import counter_delta, request
+from tools.bench.concurrency import counter_delta, health_snapshot, request
 
 
 def validate(spec):
@@ -47,11 +46,9 @@ def check(row, case):
 
 def run(base, spec, output):
     cases = validate(spec)
-    health_url = base.rstrip("/").removesuffix("/v1") + "/health"
 
     def health():
-        with urllib.request.urlopen(health_url, timeout=10) as response:
-            return json.load(response)
+        return health_snapshot(base, timeout_s=10)
 
     report = dict(
         status="running",

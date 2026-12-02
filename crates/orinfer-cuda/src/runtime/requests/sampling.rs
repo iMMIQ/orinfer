@@ -158,8 +158,7 @@ impl ModelRuntime {
                 self.manifest.vocab * 4,
                 &chunk_rows.iter().map(|r| r.source).collect::<Vec<_>>(),
             )?;
-            #[cfg(test)]
-            profile::mark("sampling_table");
+            profile_mark("sampling_table");
             for (row, input) in chunk_rows.iter().enumerate() {
                 for (name, bytes) in inputs(
                     input.history,
@@ -176,16 +175,14 @@ impl ModelRuntime {
                     )?;
                 }
             }
-            #[cfg(test)]
-            profile::mark("sampling_inputs");
+            profile_mark("sampling_inputs");
             self.execution.submit_program_rows_skipping(
                 &batch.program,
                 chunk_rows.len(),
                 sampling_rows_skip_prefix(chunk_rows),
                 ExecutionPhase::Decode,
             )?;
-            #[cfg(test)]
-            profile::mark("sampling_submit");
+            profile_mark("sampling_submit");
             if chunk_idx + 1 == total_chunks {
                 let (chunk_out, ctrls) = self.read_sampling_output_and_controls(
                     &batch.output,
@@ -198,8 +195,7 @@ impl ModelRuntime {
             } else {
                 output.extend(self.read_sampling_output(&batch.output, Some(chunk_rows.len()))?);
             }
-            #[cfg(test)]
-            profile::mark("sampling_readback");
+            profile_mark("sampling_readback");
             let mut stats = self.execution.batch_statistics();
             stats.sampling_packets += 1;
             stats.sampling_rows += chunk_rows.len();

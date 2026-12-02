@@ -13,6 +13,7 @@ doctest = false
 default = ["cuda", "ascend"]
 cuda = ["dep:orinfer-cuda"]
 ascend = ["dep:orinfer-ascend"]
+gpu-profile = ["orinfer-cuda?/gpu-profile"]
 
 [lints]
 workspace = true

@@ -6,11 +6,11 @@ use super::*;
 use crate::{architecture::BatchSegment, model::request::RequestCore, prefix::Media, scheduler};
 use std::collections::{BTreeMap, BTreeSet};
 mod prefill;
-#[cfg(test)]
+#[cfg(all(test, feature = "gpu-profile"))]
 mod profile;
-#[cfg(test)]
+#[cfg(all(test, feature = "gpu-profile"))]
 use profile::mark as profile_mark;
-#[cfg(not(test))]
+#[cfg(not(all(test, feature = "gpu-profile")))]
 #[inline]
 fn profile_mark(_: &str) {}
 mod prompt_lookup;

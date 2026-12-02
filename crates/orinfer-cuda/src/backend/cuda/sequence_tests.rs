@@ -15,6 +15,7 @@ impl Executor {
         }
         Ok(events)
     }
+    #[cfg(feature = "gpu-profile")]
     pub(crate) fn profile_hot_graph(
         &mut self,
         key: &[(usize, usize)],
@@ -43,6 +44,7 @@ impl Executor {
         };
         self.profile_graph_time(graph, repetitions)
     }
+    #[cfg(feature = "gpu-profile")]
     pub(crate) fn profile_invocations_hot(
         &mut self,
         operations: &[Invocation],
@@ -52,6 +54,7 @@ impl Executor {
         let graph = self.capture(operations)?;
         self.profile_graph_time(graph, repetitions)
     }
+    #[cfg(feature = "gpu-profile")]
     fn profile_graph_time(&mut self, graph: Handle, repetitions: usize) -> Result<Vec<f32>> {
         let events = self.profile_events(2)?;
         let mut times = vec![];
@@ -87,6 +90,7 @@ impl Executor {
     ) -> Result<Vec<Vec<f32>>> {
         self.profile_graph_operations_at_position(operations, None)
     }
+    #[cfg(feature = "gpu-profile")]
     pub(crate) fn profile_stream_operations_at_position(
         &mut self,
         operations: &[Invocation],

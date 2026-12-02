@@ -8,7 +8,7 @@ import math
 
 import tilelang.language as T
 
-from kernels.ascend.quantization import COMPONENT_SOURCES, quantize_bf16_row, row_quantizer
+from kernels.ascend.quantization import COMPONENT_SOURCES, row_quantizer
 from kernels.ascend.vector_math import div_127_fp32, div_fp32_rows, rsqrt_fp32
 
 
@@ -271,47 +271,6 @@ def swiglu(rows, width, limit=10.0):
                 T.copy(y, out[row : row + 1, :])
 
     return main
-
-
-def swiglu_quant(rows, width, limit=10.0):
-    """Fused SiLU-and-up gate with per-row INT8 quantization.
-
-    Bit-exact with the separate swiglu -> quantize pair: the gated FP32 row
-    rounds through BF16 exactly as the standalone kernels do.
-    """
-
-    @T.prim_func
-    def main(
-        gate: T.Tensor((rows, width), "bfloat16"),
-        up: T.Tensor((rows, width), "bfloat16"),
-        out: T.Tensor((rows, width), "int8"),
-        scales: T.Tensor((rows,), "float32"),
-    ):
-        with T.Kernel(T.ceildiv(rows, 2), is_npu=True) as (cid, vid):
-            gb = T.alloc_ub((1, width), "bfloat16")
-            ub = T.alloc_ub((1, width), "bfloat16")
-            g = T.alloc_ub((1, width), "float32")
-            u = T.alloc_ub((1, width), "float32")
-            exponential = T.alloc_ub((1, width), "float32")
-            y = T.alloc_ub((1, width), "bfloat16")
-            row = cid * 2 + vid
-            if row < rows:
-                T.copy(gate[row, :], gb)
-                T.copy(up[row, :], ub)
-                T.tile.cast(g, gb, "CAST_NONE", width)
-                T.tile.cast(u, ub, "CAST_NONE", width)
-                T.tile.min(g, g, limit)
-                T.tile.min(u, u, limit)
-                T.tile.max(u, u, -limit)
-                T.tile.mul(exponential, g, -1.0)
-                T.tile.exp(exponential, exponential)
-                T.tile.add(exponential, exponential, 1.0)
-                T.tile.div(g, g, exponential)
-                T.tile.mul(u, g, u)
-                T.tile.cast(y, u, "CAST_RINT", width)
-                quantize_bf16_row(y, out, scales, row, width)
-
-    return main.with_attr("orinfer.component_sources", COMPONENT_SOURCES)
 
 
 def mhc_split_sinkhorn(rows, iterations=20, eps=1e-6, vector_rows=True, tile_rows=1):

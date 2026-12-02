@@ -69,4 +69,4 @@ ORINFER_BATCH_FIXTURE=/abs/path/to/fixed-requests.json \
     -- --ignored --exact --nocapture --test-threads=1
 ```
 
-Other engine GPU validation/profiling tests in `orinfer-engine` include `benchmark_prefill_scheduling`, `validate_flash_decode_batches`, `validate_flash_heterogeneous_scheduling`, `validate_flash_long_generation_reuse`, `validate_batched_gpu_sampling_requests`, `validate_lazy_workspace_requests`, and `profile_vision_stages`.
+Other engine GPU validation tests in `orinfer-cuda` include `benchmark_prefill_scheduling`, `validate_flash_decode_batches`, `validate_flash_heterogeneous_scheduling`, `validate_flash_long_generation_reuse`, `validate_batched_gpu_sampling_requests`, and `validate_lazy_workspace_requests`. Opt-in NVTX/NCU profiling tests (e.g., `profile_vision_stages`, `profile_decode_chain`) require `--features gpu-profile`.

@@ -1,16 +1,13 @@
 """Exercise the declared image capacity and recovery after rejected requests."""
 
 import argparse
-import base64
 from concurrent.futures import ThreadPoolExecutor
-import io
 import json
-import os
 from pathlib import Path
 import time
-import urllib.error
-import urllib.request
 from PIL import Image
+
+from tools.vision.client import chat_post, image_part, text_part as text
 
 
 def main():
@@ -29,9 +26,6 @@ def main():
     assert spec["max_patches"] == 32768, (
         "This capacity fixture targets the default 32768-patch adapter"
     )
-    headers = {"Content-Type": "application/json"}
-    if os.getenv("ORINFER_API_KEY"):
-        headers["Authorization"] = "Bearer " + os.environ["ORINFER_API_KEY"]
     checks = []
 
     def save():
@@ -49,14 +43,7 @@ def main():
         )
         body.update(options)
         start = time.monotonic()
-        req = urllib.request.Request(
-            args.base_url + "/chat/completions", data=json.dumps(body).encode(), headers=headers
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=900) as response:
-                code, result = response.status, json.load(response)
-        except urllib.error.HTTPError as error:
-            code, result = error.code, json.load(error)
+        code, result = chat_post(args.base_url, body, timeout_s=900, allow_error=True)
         assert code == status, (name, code, result)
         if status != 200:
             assert result["error"]["type"] == "invalid_request_error", result
@@ -70,17 +57,7 @@ def main():
         return result
 
     def image(color, size):
-        buf = io.BytesIO()
-        Image.new("RGB", size, color).save(buf, format="PNG")
-        return {
-            "type": "image_url",
-            "image_url": {
-                "url": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
-            },
-        }
-
-    def text(value):
-        return {"type": "text", "text": value}
+        return image_part(Image.new("RGB", size, color))
 
     invalid = [
         ("invalid-base64", {"url": "data:image/png;base64,!!"}),
@@ -119,11 +96,7 @@ def main():
             seed=20261002,
             max_tokens=16,
         )
-        req = urllib.request.Request(
-            args.base_url + "/chat/completions", data=json.dumps(body).encode(), headers=headers
-        )
-        with urllib.request.urlopen(req, timeout=300) as response:
-            return json.load(response)
+        return chat_post(args.base_url, body, timeout_s=300)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         jobs = [(color, pool.submit(color_request, color)) for color in ("red", "blue")]

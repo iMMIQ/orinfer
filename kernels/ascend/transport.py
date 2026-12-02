@@ -225,64 +225,6 @@ def unpack_attn_shared(rows, kv_width=512, q_width=1280, ranks=8):
     return main
 
 
-def pack_pair_fp32(rows, width=512, ranks=8):
-    """Pack two local FP32 row tensors into one buffer for a single AllGather."""
-    if width < 16 or width % 16 or ranks < 1:
-        raise ValueError("Paired FP32 transport requires aligned width")
-    count = T.ceildiv(rows, ranks)
-
-    @T.prim_func
-    def main(
-        first: T.Tensor((count, width), "float32"),
-        second: T.Tensor((count, width), "float32"),
-        out: T.Tensor((count, width * 2), "float32"),
-    ):
-        with T.Kernel(20, is_npu=True) as (cid, vid):
-            a = T.alloc_ub((width,), "float32")
-            b = T.alloc_ub((width,), "float32")
-            aiv = cid * 2 + vid
-            if aiv < count:
-                for step in T.serial(T.ceildiv(count - aiv, 40)):
-                    row = aiv + step * 40
-                    T.copy(first[row, :], a)
-                    T.copy(second[row, :], b)
-                    T.pipe_barrier("ALL")
-                    T.copy(a, out[row, :width])
-                    T.copy(b, out[row, width:])
-                    T.pipe_barrier("ALL")
-
-    return main
-
-
-def unpack_pair_fp32(rows, width=512, ranks=8):
-    """Unpack two gathered FP32 row tensors from one combined buffer."""
-    if width < 16 or width % 16 or ranks < 1:
-        raise ValueError("Paired FP32 transport requires aligned width")
-    count = T.ceildiv(rows, ranks)
-
-    @T.prim_func
-    def main(
-        source: T.Tensor((ranks * count, width * 2), "float32"),
-        first: T.Tensor((rows, width), "float32"),
-        second: T.Tensor((rows, width), "float32"),
-    ):
-        with T.Kernel(20, is_npu=True) as (cid, vid):
-            a = T.alloc_ub((width,), "float32")
-            b = T.alloc_ub((width,), "float32")
-            aiv = cid * 2 + vid
-            if aiv < rows:
-                for step in T.serial(T.ceildiv(rows - aiv, 40)):
-                    row = aiv + step * 40
-                    T.copy(source[row, :width], a)
-                    T.copy(source[row, width:], b)
-                    T.pipe_barrier("ALL")
-                    T.copy(a, first[row, :])
-                    T.copy(b, second[row, :])
-                    T.pipe_barrier("ALL")
-
-    return main
-
-
 def pack_pair_bf16(rows, width=512, ranks=8):
     """Pack two local BF16 row tensors into one buffer for a single AllGather."""
     if width < 32 or width % 32 or ranks < 1:

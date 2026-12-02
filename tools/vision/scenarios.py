@@ -1,17 +1,16 @@
 """Image semantics, HTTP loading, chunk crossing, history and tool API checks."""
 
 import argparse
-import base64
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
-import os
 from pathlib import Path
 import threading
 import time
-import urllib.request
 from PIL import Image, ImageDraw, ImageFont
+
+from tools.vision.client import chat_post, image_part as part, text_part as text
 
 
 def main():
@@ -24,9 +23,6 @@ def main():
         raise FileExistsError(a.output)
     a.output.parent.mkdir(parents=True, exist_ok=True)
     results = []
-    headers = {"Content-Type": "application/json"}
-    if os.getenv("ORINFER_API_KEY"):
-        headers["Authorization"] = "Bearer " + os.environ["ORINFER_API_KEY"]
 
     def request(messages, **options):
         body = {
@@ -38,25 +34,7 @@ def main():
             **options,
         }
         t = time.monotonic()
-        r = urllib.request.Request(
-            a.base_url + "/chat/completions", data=json.dumps(body).encode(), headers=headers
-        )
-        with urllib.request.urlopen(r, timeout=300) as response:
-            out = json.load(response)
-        return out, time.monotonic() - t
-
-    def part(im):
-        buf = io.BytesIO()
-        im.save(buf, format="PNG")
-        return {
-            "type": "image_url",
-            "image_url": {
-                "url": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
-            },
-        }
-
-    def text(s):
-        return {"type": "text", "text": s}
+        return chat_post(a.base_url, body, timeout_s=300), time.monotonic() - t
 
     def check(name, out, elapsed, passed):
         record = {"case": name, "response": out, "elapsed_s": elapsed, "passed": passed}

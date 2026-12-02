@@ -1,14 +1,12 @@
 """Real image/multi-image Chat API checks; fixture and result files stay offline."""
 
 import argparse
-import base64
-import io
 import json
-import os
-import time
-import urllib.request
 from pathlib import Path
+import time
 from PIL import Image, ImageDraw
+
+from tools.vision.client import chat_post, image_part, iter_sse_chunks, text_part
 
 
 def main():
@@ -24,20 +22,11 @@ def main():
     def image(color):
         im = Image.new("RGB", (256, 256), "white")
         ImageDraw.Draw(im).rectangle((48, 48, 208, 208), fill=color)
-        buf = io.BytesIO()
-        im.save(buf, format="PNG")
-        return {
-            "type": "image_url",
-            "image_url": {
-                "url": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
-            },
-        }
+        return image_part(im)
 
     red = image("red")
     blue = image("blue")
-
-    def text(s):
-        return {"type": "text", "text": s}
+    text = text_part
 
     cases = [
         (
@@ -86,9 +75,6 @@ def main():
         ),
     ]
     results = []
-    headers = {"Content-Type": "application/json"}
-    if os.getenv("ORINFER_API_KEY"):
-        headers["Authorization"] = "Bearer " + os.environ["ORINFER_API_KEY"]
     for name, content, expected, stream in cases:
         body = {
             "model": a.model,
@@ -101,35 +87,23 @@ def main():
         if stream:
             body["stream_options"] = {"include_usage": True}
         start = time.monotonic()
-        req = urllib.request.Request(
-            a.base_url + "/chat/completions", data=json.dumps(body).encode(), headers=headers
-        )
-        with urllib.request.urlopen(req, timeout=300) as response:
-            if stream:
-                chunks = []
-                done = False
-                answer = ""
-                usage = None
-                for line in response:
-                    if not line.startswith(b"data: "):
-                        continue
-                    data = line[6:].decode().strip()
-                    if data == "[DONE]":
-                        done = True
-                        break
-                    item = json.loads(data)
-                    chunks.append(item)
-                    if item.get("error"):
-                        raise AssertionError(item)
-                    if item.get("usage"):
-                        usage = item["usage"]
-                    if item.get("choices"):
-                        answer += item["choices"][0]["delta"].get("content", "")
-                assert done and usage, (name, chunks)
-                result = {"chunks": chunks, "usage": usage}
-            else:
-                result = json.load(response)
-                answer = result["choices"][0]["message"]["content"]
+        if stream:
+            chunks = []
+            answer = ""
+            usage = None
+            for item in iter_sse_chunks(a.base_url, body, timeout_s=300):
+                chunks.append(item)
+                if item.get("error"):
+                    raise AssertionError(item)
+                if item.get("usage"):
+                    usage = item["usage"]
+                if item.get("choices"):
+                    answer += item["choices"][0]["delta"].get("content", "")
+            assert usage, (name, chunks)
+            result = {"chunks": chunks, "usage": usage}
+        else:
+            result = chat_post(a.base_url, body, timeout_s=300)
+            answer = result["choices"][0]["message"]["content"]
         lower = answer.lower()
         passed = (
             expected in lower

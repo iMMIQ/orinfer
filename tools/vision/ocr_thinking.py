@@ -1,12 +1,11 @@
 """Compare OCR with thinking off/on through the real Chat API."""
 
 import argparse
-import base64
 import json
-import os
 from pathlib import Path
 import time
-import urllib.request
+
+from tools.vision.client import image_bytes_part, iter_sse_chunks, text_part
 
 PROMPT = "Read the large text in this image. Output only the text."
 SEED = 20261002
@@ -29,15 +28,7 @@ def main():
         ".jpeg": "image/jpeg",
         ".webp": "image/webp",
     }[args.image.suffix.lower()]
-    image = {
-        "type": "image_url",
-        "image_url": {
-            "url": f"data:{mime};base64," + base64.b64encode(args.image.read_bytes()).decode()
-        },
-    }
-    headers = {"Content-Type": "application/json"}
-    if os.getenv("ORINFER_API_KEY"):
-        headers["Authorization"] = "Bearer " + os.environ["ORINFER_API_KEY"]
+    image = image_bytes_part(args.image.read_bytes(), mime=mime)
     report = {
         "image": str(args.image),
         "prompt": PROMPT,
@@ -50,7 +41,7 @@ def main():
     for thinking in (False, True):
         body = {
             "model": args.model,
-            "messages": [{"role": "user", "content": [{"type": "text", "text": PROMPT}, image]}],
+            "messages": [{"role": "user", "content": [text_part(PROMPT), image]}],
             "temperature": 0,
             "seed": SEED,
             "max_tokens": args.max_tokens,
@@ -71,38 +62,26 @@ def main():
             "first_content_s": None,
         }
         report["checks"].append(record)
-        request = urllib.request.Request(
-            args.base_url + "/chat/completions", data=json.dumps(body).encode(), headers=headers
-        )
         print(f"Thinking {thinking}, effort {args.reasoning_effort}", flush=True)
-        done = False
-        with urllib.request.urlopen(request, timeout=300) as response:
-            for line in response:
-                if not line.startswith(b"data: "):
-                    continue
-                payload = line[6:].decode().strip()
-                if payload == "[DONE]":
-                    done = True
-                    break
-                chunk = json.loads(payload)
-                if chunk.get("error"):
-                    raise RuntimeError(chunk["error"])
-                if chunk.get("usage"):
-                    record["usage"] = chunk["usage"]
-                for choice in chunk.get("choices", []):
-                    delta = choice["delta"]
-                    for field in ("content", "reasoning_content"):
-                        text = delta.get(field, "")
-                        if text:
-                            if record["first_delta_s"] is None:
-                                record["first_delta_s"] = time.monotonic() - start
-                            if field == "content" and record["first_content_s"] is None:
-                                record["first_content_s"] = time.monotonic() - start
-                            record[field] += text
-                    if choice.get("finish_reason"):
-                        record["finish_reason"] = choice["finish_reason"]
-                args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
-        assert done and record["usage"] is not None
+        for chunk in iter_sse_chunks(args.base_url, body, timeout_s=300):
+            if chunk.get("error"):
+                raise RuntimeError(chunk["error"])
+            if chunk.get("usage"):
+                record["usage"] = chunk["usage"]
+            for choice in chunk.get("choices", []):
+                delta = choice["delta"]
+                for field in ("content", "reasoning_content"):
+                    text = delta.get(field, "")
+                    if text:
+                        if record["first_delta_s"] is None:
+                            record["first_delta_s"] = time.monotonic() - start
+                        if field == "content" and record["first_content_s"] is None:
+                            record["first_content_s"] = time.monotonic() - start
+                        record[field] += text
+                if choice.get("finish_reason"):
+                    record["finish_reason"] = choice["finish_reason"]
+            args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        assert record["usage"] is not None
         record["elapsed_s"] = time.monotonic() - start
         args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
         print(json.dumps(record, ensure_ascii=False), flush=True)

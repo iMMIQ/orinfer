@@ -71,21 +71,3 @@ def capture(
                     Ring[(Position[0] - count + row) % ring, col] = Hidden[row, col]
 
     return kernel
-
-
-@orin_jit
-def last_hidden(rows: int, width: int, dynamic_rows: bool = False):
-
-    rows = count = row_count(rows, dynamic_rows)
-
-    @T.prim_func
-    def kernel(
-        Hidden: T.Tensor((rows, width), T.float16), Condition: T.Tensor((1, width), T.float16)
-    ):
-        with T.Kernel(T.ceildiv(width, 256), threads=128) as block:
-            for j in T.Parallel(256):
-                col = block * 256 + j
-                if col < width:
-                    Condition[0, col] = Hidden[count - 1, col]
-
-    return kernel

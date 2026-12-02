@@ -11,9 +11,8 @@ import json
 from pathlib import Path
 import threading
 import time
-import urllib.request
 
-from tools.bench.concurrency import counter_delta, percentile, request
+from tools.bench.concurrency import counter_delta, health_snapshot, percentile, request
 import contextlib
 
 
@@ -23,11 +22,8 @@ def overlapping_gaps(row, begin, end):
 
 
 def run_round(base_url, anchor, cold, count, trigger_chunks):
-    url = base_url.rstrip("/").removesuffix("/v1") + "/health"
-
     def health():
-        with urllib.request.urlopen(url, timeout=5) as response:
-            return json.load(response)
+        return health_snapshot(base_url, timeout_s=5)
 
     before = health()
     if before.get("active_requests") or before.get("queued_requests"):

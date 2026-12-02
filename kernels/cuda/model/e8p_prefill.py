@@ -1009,67 +1009,6 @@ def e8p_prefill_fold64(
     return exact_e8p_int4
 
 
-@orin_jit
-def dispatch_prefill_a8(M, K=2560, E=512, top_k=10, dynamic_rows=False):
-    if any(type(x) is not int or x <= 0 for x in (M, K, E, top_k)) or K % 128 or top_k > E:
-        raise ValueError("Invalid direct E8P dispatch geometry")
-    BM = 4
-    W = max(32, 1 << ((K // 8 - 1).bit_length()))
-    M = row_count(M, dynamic_rows)
-    slots = M * top_k
-
-    @T.prim_func
-    def dispatch_planes(
-        A: T.Tensor((M, K), T.int8),
-        Scale: T.Tensor((M, 1), T.float16),
-        IDs: T.Tensor((M, top_k), T.int32),
-        RelativeSlot: T.Tensor((M, top_k), T.int32),
-        RowOffsets: T.Tensor((E,), T.int32),
-        Low: T.Tensor((K // 64, slots, 8), T.uint32),
-        High: T.Tensor((K // 64, slots, 8), T.uint32),
-        Sum: T.Tensor((slots,), T.int32),
-        DS: T.Tensor((slots, 1), T.float16),
-        SlotMap: T.Tensor((M, top_k), T.int32),
-    ):
-        with T.Kernel(T.ceildiv(slots, BM), threads=BM * 32) as by:
-            T.import_source(SOURCE)
-            sums = T.alloc_fragment((BM, W), T.int32)
-            total = T.alloc_fragment((BM,), T.int32)
-            T.annotate_layout(
-                {
-                    sums: tilelang.Fragment(
-                        (BM, W),
-                        forward_thread_fn=lambda i, j: i * 32 + j % 32,
-                        forward_index_fn=lambda i, j: j // 32,
-                    )
-                }
-            )
-            for i, j in T.Parallel(BM, W):
-                assignment = by * BM + i
-                row = assignment // top_k
-                rank = assignment % top_k
-                sums[i, j] = 0
-                if assignment < slots and j < K // 8:
-                    slot = RowOffsets[IDs[row, rank]] + RelativeSlot[row, rank]
-                    x = T.ldg32(A[row, j * 8])
-                    y = T.ldg32(A[row, j * 8 + 4])
-                    Low[j // 8, slot, j % 8] = low_plane(x, y)
-                    High[j // 8, slot, j % 8] = high_plane(x, y)
-                    sums[i, j] = T.call_pure_extern("int32", "nib_sum", x, y)
-            T.reduce_sum(sums, total, dim=1)
-            for i in T.Parallel(BM):
-                assignment = by * BM + i
-                row = assignment // top_k
-                rank = assignment % top_k
-                if assignment < slots:
-                    slot = RowOffsets[IDs[row, rank]] + RelativeSlot[row, rank]
-                    Sum[slot] = total[i]
-                    DS[slot, 0] = Scale[row, 0]
-                    SlotMap[row, rank] = slot
-
-    return dispatch_planes
-
-
 def pack_expert_tokens(M, K, E, top_k):
     """Pack each live source token once and record the inverse dispatch map."""
     m = row_count(M, True)

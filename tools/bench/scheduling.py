@@ -11,9 +11,8 @@ import math
 from pathlib import Path
 import threading
 import time
-import urllib.request
 
-from tools.bench.concurrency import counter_delta, percentile, request
+from tools.bench.concurrency import counter_delta, health_snapshot, percentile, request
 
 
 def validate_trace(trace):
@@ -77,11 +76,9 @@ def summarize(rows, wall_s):
 
 def replay(base_url, trace):
     rows = validate_trace(trace)
-    health_url = base_url.rstrip("/").removesuffix("/v1") + "/health"
 
     def health():
-        with urllib.request.urlopen(health_url, timeout=5) as response:
-            return json.load(response)
+        return health_snapshot(base_url, timeout_s=5)
 
     before = health()
     gate = threading.Event()

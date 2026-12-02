@@ -14,11 +14,10 @@ from pathlib import Path
 import statistics
 import threading
 import time
-import urllib.request
 
 from tokenizers import Tokenizer
 
-from tools.bench.concurrency import percentile, request
+from tools.bench.concurrency import health_snapshot, percentile, request
 
 
 def repetition(ids):
@@ -104,7 +103,6 @@ def run(args):
     args.output.mkdir(parents=True, exist_ok=False)
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
     tokenizer.no_truncation()
-    health_url = args.base_url.rstrip("/").removesuffix("/v1") + "/health"
     rows, phases, health_errors = [], [], []
     lock = threading.Lock()
     stop = threading.Event()
@@ -113,8 +111,7 @@ def run(args):
         with (args.output / "health.jsonl").open("w") as file:
             while not stop.is_set():
                 try:
-                    with urllib.request.urlopen(health_url, timeout=5) as response:
-                        value = json.load(response)
+                    value = health_snapshot(args.base_url, timeout_s=5)
                     file.write(json.dumps(dict(epoch=time.time(), health=value)) + "\n")
                     file.flush()
                     if value.get("failure"):

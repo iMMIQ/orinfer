@@ -4,15 +4,12 @@ import argparse
 import json
 from pathlib import Path
 import statistics
-import urllib.request
 
-from tools.bench.concurrency import counter_delta, request
+from tools.bench.concurrency import counter_delta, health_snapshot, request
 
 
 def snapshot(base_url):
-    url = base_url.rstrip("/").removesuffix("/v1") + "/health"
-    with urllib.request.urlopen(url, timeout=5) as response:
-        return json.load(response)
+    return health_snapshot(base_url, timeout_s=5)
 
 
 def median_field(rows, field):
