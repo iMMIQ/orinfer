@@ -95,38 +95,60 @@ pub(super) async fn prepare(
     if depth == 0 {
         return Ok(());
     }
-    let mut items = Vec::with_capacity(count);
-    while let Some(record) = input.next()? {
-        let prepared = (|| {
-            let request = request(record.body?, &state.model, defaults)?;
-            // Planning never fetches media twice or retains image tensors.
-            if request.messages.iter().any(|m| !m["content"].is_string()) {
-                return Err("Media/structured content uses bounded streaming preparation".into());
-            }
-            if preparation::request_memory_mib(
-                &request,
-                state.context,
-                state.codec.max_tokens(&request),
-            ) as usize
-                > state.limits.memory_mib
-            {
-                return Err("Request exceeds preprocessing memory budget".into());
-            }
-            state.codec.prepare(
-                request,
-                &state.model,
-                state.context,
-                state.vision.as_ref(),
-                &mut preparation::Context::new(
-                    Arc::new(AtomicBool::new(false)),
-                    state.limits.memory_mib * (1 << 20),
-                ),
-            )
-        })();
-        items.push(match prepared {
-            Ok(prepared) => {
+    let concurrency = state.preparation.worker_count.max(1);
+    let mut items: Vec<Option<Item>> = std::iter::repeat_with(|| None).take(count).collect();
+    let defaults = Arc::new(defaults.clone());
+    let mut inflight = tokio::task::JoinSet::new();
+    let mut next_index = 0usize;
+    loop {
+        while inflight.len() < concurrency * 2
+            && let Some(record) = input.next()?
+        {
+            let idx = next_index;
+            next_index += 1;
+            let codec = Arc::clone(&state.codec);
+            let model = Arc::clone(&state.model);
+            let context = state.context;
+            let memory_mib = state.limits.memory_mib;
+            let defaults = Arc::clone(&defaults);
+            inflight.spawn_blocking(move || {
+                let prepared = (|| {
+                    let request = request(record.body?, &model, &defaults)?;
+                    // Planning never fetches media twice or retains image tensors.
+                    if request.messages.iter().any(|m| !m["content"].is_string()) {
+                        return Err(
+                            "Media/structured content uses bounded streaming preparation".into(),
+                        );
+                    }
+                    if preparation::request_memory_mib(
+                        &request,
+                        context,
+                        codec.max_tokens(&request),
+                    ) as usize
+                        > memory_mib
+                    {
+                        return Err("Request exceeds preprocessing memory budget".into());
+                    }
+                    codec.prepare_for_planning(
+                        request,
+                        &model,
+                        context,
+                        &mut preparation::Context::new(
+                            Arc::new(AtomicBool::new(false)),
+                            memory_mib * (1 << 20),
+                        ),
+                    )
+                })();
+                (idx, prepared)
+            });
+        }
+        let Some(joined) = inflight.join_next().await else {
+            break;
+        };
+        let (idx, prepared) = joined.map_err(|e| format!("Batch planning failed: {e}"))?;
+        items[idx] = Some(match prepared {
+            Ok((mut prefix, output_limit)) => {
                 report.planned_requests += 1;
-                let mut prefix = prepared.input;
                 let tokens = prefix.len();
                 prefix.truncate(depth);
                 prefix.shrink_to_fit();
@@ -134,7 +156,7 @@ pub(super) async fn prepare(
                 Item {
                     prefix,
                     tokens,
-                    output_limit: prepared.max_tokens,
+                    output_limit,
                 }
             }
             Err(_) => Item {
@@ -143,10 +165,17 @@ pub(super) async fn prepare(
                 output_limit: 0,
             },
         });
-        // Let cancellation run between records, even if individual templates
-        // or tokenization are expensive.
-        tokio::task::yield_now().await;
     }
+    let items: Vec<Item> = items
+        .into_iter()
+        .map(|item| {
+            item.unwrap_or(Item {
+                prefix: vec![],
+                tokens: 0,
+                output_limit: 0,
+            })
+        })
+        .collect();
     let (order, hints) = order(&items, share_prefix);
     input.reorder(
         order,

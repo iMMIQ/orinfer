@@ -27,6 +27,7 @@ async fn render_uses_real_preparation_with_auth_and_without_generation_capacity(
             serde_json::from_value(json!({"enable_thinking":true,"thinking_token_budget":512}))
                 .unwrap(),
         ),
+        default_max_completion_tokens: 65536,
         activity,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

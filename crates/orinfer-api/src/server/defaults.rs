@@ -37,6 +37,40 @@ pub(super) fn decode(
     Ok(request)
 }
 
+pub(super) fn decode_bytes(
+    bytes: &[u8],
+    defaults: &Map<String, Value>,
+    render: bool,
+) -> Result<ChatRequest, String> {
+    if defaults.is_empty() && !render {
+        let mut de = serde_json::Deserializer::from_slice(bytes);
+        let mut request: ChatRequest = serde_path_to_error::deserialize(&mut de).map_err(|e| {
+            let path = e.path().to_string();
+            if path == "." {
+                e.inner().to_string()
+            } else {
+                format!("{path}: {}", e.inner())
+            }
+        })?;
+        de.end().map_err(|e| e.to_string())?;
+        request.resolve_template_options()?;
+        return Ok(request);
+    }
+    let mut v: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if render {
+        match v.as_object_mut().and_then(|o| o.remove("return_mm_kwargs")) {
+            None | Some(Value::Null | Value::Bool(false)) => {}
+            _ => {
+                return Err(
+                    "return_mm_kwargs: Only false is supported; render returns token IDs without tensors"
+                        .into(),
+                );
+            }
+        }
+    }
+    decode(v, defaults)
+}
+
 pub(crate) fn merge(body: &mut Value, defaults: &Map<String, Value>) -> Result<(), String> {
     let request = body
         .as_object_mut()
@@ -281,5 +315,27 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.starts_with("temperature: "), "{error}");
+    }
+
+    #[test]
+    fn decode_bytes_fast_path_matches_value_decode_and_checks_trailing_bytes() {
+        let payload = br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"temperature":0.5,"stream":true}"#;
+        let fast = decode_bytes(payload, &Map::new(), false).unwrap();
+        let slow = decode(serde_json::from_slice(payload).unwrap(), &Map::new()).unwrap();
+        assert_eq!(fast.model, slow.model);
+        assert_eq!(fast.temperature, slow.temperature);
+        assert_eq!(fast.stream, slow.stream);
+        assert!(
+            decode_bytes(
+                br#"{"model":"m","messages":[]} trailing"#,
+                &Map::new(),
+                false
+            )
+            .is_err()
+        );
+        let with_render = br#"{"model":"m","messages":[],"return_mm_kwargs":false}"#;
+        assert!(decode_bytes(with_render, &Map::new(), true).is_ok());
+        let bad_render = br#"{"model":"m","messages":[],"return_mm_kwargs":true}"#;
+        assert!(decode_bytes(bad_render, &Map::new(), true).is_err());
     }
 }

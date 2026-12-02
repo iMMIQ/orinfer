@@ -35,9 +35,22 @@ impl Pool {
         statistics.timing.prepare_s += timing.prepare_s;
     }
     pub fn statistics(&self) -> serde_json::Value {
-        let statistics = self.statistics.lock().unwrap_or_else(|e| e.into_inner());
-        json!({"workers":self.worker_count,"requests":statistics.requests,"failures":statistics.failures,"timing":statistics.timing})
+        let snapshot = self.snapshot();
+        json!({"workers":self.worker_count,"requests":snapshot.requests,"failures":snapshot.failures,"timing":snapshot.timing})
     }
+    pub fn snapshot(&self) -> StatisticsSnapshot {
+        let statistics = self.statistics.lock().unwrap_or_else(|e| e.into_inner());
+        StatisticsSnapshot {
+            requests: statistics.requests,
+            failures: statistics.failures,
+            timing: statistics.timing.clone(),
+        }
+    }
+}
+pub(super) struct StatisticsSnapshot {
+    pub requests: usize,
+    pub failures: usize,
+    pub timing: Timing,
 }
 #[derive(Clone, Default, serde::Serialize)]
 pub(super) struct Timing {
@@ -69,6 +82,8 @@ impl Drop for Cancellation {
 pub(super) struct Context {
     pub timing: Timing,
     pub images: Option<Arc<super::image::cache::Cache>>,
+    pub prefetched_images: std::collections::HashMap<String, Result<Arc<Vec<u8>>>>,
+    pub raw_audios: Vec<Option<Vec<u8>>>,
     cancelled: Arc<AtomicBool>,
     budget: usize,
     retained: usize,
@@ -80,6 +95,8 @@ impl Context {
         Self {
             timing: Timing::default(),
             images: None,
+            prefetched_images: std::collections::HashMap::new(),
+            raw_audios: Vec::new(),
             cancelled,
             budget,
             retained: 0,
@@ -509,15 +526,25 @@ async fn ingress_inner(
     generation: bool,
 ) -> Response {
     if !authorized(&state, request.headers()) {
-        return error(StatusCode::UNAUTHORIZED, "Invalid API key");
+        return counted_error(&state, StatusCode::UNAUTHORIZED, "Invalid API key");
     }
     if !state.activity.lifecycle.is_ready() {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "GPU worker is not ready");
+        return counted_error(
+            &state,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GPU worker is not ready",
+        );
     }
     let slot = if generation {
         match Arc::clone(&state.slots).try_acquire_owned() {
             Ok(v) => Some(Arc::new(v)),
-            Err(_) => return error(StatusCode::TOO_MANY_REQUESTS, "Request queue is full"),
+            Err(_) => {
+                return counted_error(
+                    &state,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Request queue is full",
+                );
+            }
         }
     } else {
         None
@@ -525,7 +552,8 @@ async fn ingress_inner(
     let body = match Arc::clone(&state.preparation.bodies).acquire_owned().await {
         Ok(v) => v,
         Err(_) => {
-            return error(
+            return counted_error(
+                &state,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Body admission unavailable",
             );

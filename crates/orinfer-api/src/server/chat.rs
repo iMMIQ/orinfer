@@ -7,6 +7,7 @@ use tokenizers::Tokenizer;
 mod deepseek;
 #[cfg(test)]
 mod defaults_test;
+mod dialect;
 mod generation_defaults;
 mod template_options;
 use super::output::ToolFormat;
@@ -151,6 +152,7 @@ pub struct Prepared {
     pub ignore_eos: bool,
     pub sampling: Options,
     pub tools: Vec<Value>,
+    pub tool_schemas: Option<super::output::CompiledSchemas>,
     pub tool_choice: Value,
     pub parallel: bool,
     pub stops: Vec<String>,
@@ -164,6 +166,8 @@ pub struct Prepared {
 
 pub struct ChatCodec {
     pub boundary: Option<super::token_boundary::Boundary>,
+    region_tokenizer: Option<super::token_boundary::RegionTokenizer>,
+    dialect: &'static dyn dialect::Dialect,
     pub tool_format: ToolFormat,
     pub tools_supported: bool,
     pub audio: Option<orinfer_engine::audio::AudioSpec>,
@@ -172,22 +176,33 @@ pub struct ChatCodec {
     template: Environment<'static>,
     preserves_historical_thinking: bool,
     pub eos: BTreeSet<u32>,
+    pub think_start_id: Option<u32>,
+    pub think_end_id: Option<u32>,
+    pub newline_id: Option<u32>,
     defaults: generation_defaults::Defaults,
     pub grammar: super::grammar::Factory,
 }
 impl ChatCodec {
+    #[cfg(test)]
     pub fn load(directory: &Path) -> Result<Self> {
+        let descriptor = match std::fs::read(directory.join("cache/model.json")) {
+            Ok(raw) => Some(serde_json::from_slice(&raw).map_err(|e| e.to_string())?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        Self::load_with_descriptor(directory, descriptor)
+    }
+
+    pub fn load_with_descriptor(directory: &Path, descriptor: Option<Value>) -> Result<Self> {
         let mut assets = std::collections::BTreeMap::new();
         // These are deployment identities, verified by validate-model before serving.
         // Standalone tokenizer fixtures need no deployment descriptor.
-        let asset_hashes = match std::fs::read(directory.join("cache/model.json")) {
-            Ok(raw) => {
-                let descriptor: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-                serde_json::from_value(descriptor["frontend_assets"].clone())
-                    .map_err(|e| e.to_string())?
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
-            Err(e) => return Err(e.to_string()),
+        let descriptor = descriptor.unwrap_or(Value::Null);
+        let asset_hashes = if descriptor.is_null() {
+            Default::default()
+        } else {
+            serde_json::from_value(descriptor["frontend_assets"].clone())
+                .map_err(|e| e.to_string())?
         };
         for name in [
             "tokenizer.json",
@@ -241,11 +256,6 @@ impl ChatCodec {
             assets.remove("tokenizer.json").unwrap(),
             eos.iter().copied().collect(),
         );
-        let descriptor: Value = match std::fs::read(directory.join("cache/model.json")) {
-            Ok(raw) => serde_json::from_slice(&raw).map_err(|e| e.to_string())?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
-            Err(e) => return Err(e.to_string()),
-        };
         let audio: Option<orinfer_engine::audio::AudioSpec> = descriptor["metadata"]
             .get("audio")
             .filter(|v| !v.is_null())
@@ -281,8 +291,18 @@ impl ChatCodec {
             && tokenizer.token_to_id("<think>").is_some()
             && Self::probe_historical_thinking(&environment);
         let defaults = generation_defaults::Defaults::load(directory, &descriptor, &generation)?;
+        let think_start_id = tokenizer.token_to_id("<think>");
+        let think_end_id = tokenizer.token_to_id("</think>");
+        let newline_id = tokenizer.token_to_id("Ċ");
+        let region_tokenizer = boundary
+            .is_none()
+            .then(|| super::token_boundary::RegionTokenizer::try_new(&tokenizer))
+            .flatten();
+        let dialect = dialect::for_format(tool_format);
         Ok(Self {
             boundary,
+            region_tokenizer,
+            dialect,
             tool_format,
             tools_supported: tool_format == ToolFormat::DeepSeekV41
                 || descriptor["metadata"]["target"] != "ascend910b",
@@ -293,8 +313,33 @@ impl ChatCodec {
             template: environment,
             preserves_historical_thinking,
             eos,
+            think_start_id,
+            think_end_id,
+            newline_id,
             grammar,
         })
+    }
+    pub(super) fn tokenization_cache_statistics(&self) -> Option<Value> {
+        self.boundary
+            .as_ref()
+            .map(super::token_boundary::Boundary::cache_statistics)
+            .or_else(|| {
+                self.region_tokenizer
+                    .as_ref()
+                    .map(super::token_boundary::RegionTokenizer::cache_statistics)
+            })
+    }
+    pub(super) fn tokenization_cache_snapshot(
+        &self,
+    ) -> Option<super::token_boundary::CacheStatistics> {
+        self.boundary
+            .as_ref()
+            .map(super::token_boundary::Boundary::cache_snapshot)
+            .or_else(|| {
+                self.region_tokenizer
+                    .as_ref()
+                    .map(super::token_boundary::RegionTokenizer::cache_snapshot)
+            })
     }
     fn probe_historical_thinking(environment: &Environment<'_>) -> bool {
         let messages = json!([
@@ -340,11 +385,37 @@ impl ChatCodec {
 
     pub fn prepare(
         &self,
+        request: ChatRequest,
+        model: &str,
+        context_limit: usize,
+        vision: Option<&orinfer_engine::vision::VisionSpec>,
+        preparation: &mut super::preparation::Context,
+    ) -> Result<Prepared> {
+        self.prepare_inner(request, model, context_limit, vision, preparation, true)
+    }
+
+    /// Lightweight prompt preparation for offline batch planning: renders and
+    /// tokenizes identically to `prepare`, skipping grammar and schema compilation.
+    pub fn prepare_for_planning(
+        &self,
+        request: ChatRequest,
+        model: &str,
+        context_limit: usize,
+        preparation: &mut super::preparation::Context,
+    ) -> Result<(Vec<u32>, usize)> {
+        let prepared =
+            self.prepare_inner(request, model, context_limit, None, preparation, false)?;
+        Ok((prepared.input, prepared.max_tokens))
+    }
+
+    fn prepare_inner(
+        &self,
         mut request: ChatRequest,
         model: &str,
         context_limit: usize,
         vision: Option<&orinfer_engine::vision::VisionSpec>,
         preparation: &mut super::preparation::Context,
+        compile_constraints: bool,
     ) -> Result<Prepared> {
         let normalize_started = std::time::Instant::now();
         preparation.checkpoint(0)?;
@@ -500,12 +571,6 @@ impl ChatCodec {
                     "tools[{index}].function.parameters: Expected JSON schema object"
                 ));
             }
-            if !function["parameters"].is_null() {
-                super::grammar::validate_schema(
-                    &function["parameters"],
-                    &format!("tools[{index}].function.parameters"),
-                )?;
-            }
             if function
                 .get("strict")
                 .is_some_and(|s| !s.is_null() && !s.is_boolean())
@@ -513,6 +578,11 @@ impl ChatCodec {
                 return Err(format!("tools[{index}].function.strict: Expected boolean"));
             }
         }
+        let compiled_schemas = if !compile_constraints || request.tools.is_empty() {
+            None
+        } else {
+            Some(self.grammar.compile_tool_schemas(&request.tools)?)
+        };
         let choice = request.tool_choice.unwrap_or(if request.tools.is_empty() {
             json!("none")
         } else {
@@ -526,7 +596,7 @@ impl ChatCodec {
                 let name = choice["function"]["name"]
                     .as_str()
                     .ok_or("Forced tool name missing")?;
-                if self.tool_format == ToolFormat::DeepSeekV41 {
+                if self.dialect.forced_tool_keeps_full_catalog() {
                     if !request.tools.iter().any(|v| v["function"]["name"] == name) {
                         return Err("Forced tool was not declared".into());
                     }
@@ -543,9 +613,7 @@ impl ChatCodec {
             }
             _ => return Err("Invalid tool_choice".into()),
         };
-        if self.tool_format == ToolFormat::DeepSeekV41 {
-            deepseek::text_parts(&mut request.messages)?;
-        }
+        self.dialect.preprocess_messages(&mut request.messages)?;
         let (messages_with_audio, audios) =
             super::audio::messages(request.messages, self.audio.as_ref(), preparation)?;
         let (raw_messages, images) = super::image::messages_with_options(
@@ -567,30 +635,36 @@ impl ChatCodec {
             }
         }
         let parallel = request.parallel_tool_calls.unwrap_or(true);
-        let (grammar, native_tools) = super::grammar::recipe_for(
+        let (grammar, native_tools) = super::grammar::recipe_for_validated(
             self.tool_format,
             schema.as_ref(),
             &tools,
             &choice,
             parallel,
             thinking,
+            compile_constraints,
         )?;
         if grammar.is_some() && !stops.is_empty() {
             return Err("stop: Cannot interrupt constrained JSON or tool output".into());
         }
-        let mut constraint = grammar
-            .map(|g| {
-                self.grammar.compile(
-                    g,
-                    if schema.is_some() {
-                        "response_format"
-                    } else {
-                        "tools"
-                    },
-                )
-            })
-            .transpose()?;
-        if constraint.is_some() && !native_tools {
+        let has_grammar = grammar.is_some();
+        let mut constraint = if compile_constraints {
+            grammar
+                .map(|g| {
+                    self.grammar.compile(
+                        g,
+                        if schema.is_some() {
+                            "response_format"
+                        } else {
+                            "tools"
+                        },
+                    )
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        if has_grammar && !native_tools {
             let instruction = if tools.is_empty() {
                 format!(
                     "Return only JSON conforming to this schema: {}",
@@ -606,33 +680,16 @@ impl ChatCodec {
                 messages.insert(0, json!({"role":"system","content":instruction}));
             }
         }
-        if self.tool_format == ToolFormat::Qwen {
-            for tool in &mut tools {
-                canonical(tool);
-            }
-        }
-        if self.tool_format != ToolFormat::DeepSeekV41
-            && (choice == "required" || choice.is_object())
-        {
-            let instruction = if let Some(name) = choice["function"]["name"].as_str() {
-                format!("For this response you must call the function {name}.")
-            } else {
-                "For this response you must call at least one of the provided functions.".into()
-            };
-            if messages[0]["role"] == "system" {
-                let content = messages[0]["content"].as_str().unwrap_or("");
-                messages[0]["content"] = json!(format!("{content}\n\n{instruction}"));
-            } else {
-                messages.insert(0, json!({"role":"system", "content":instruction}));
-            }
-        }
+        self.dialect.canonicalize_tools(&mut tools);
+        self.dialect
+            .inject_required_tool_instruction(&mut messages, &choice);
         preparation.checkpoint(0)?;
-        let mut render_tools = tools.clone();
-        if let Some(boundary) = &self.boundary {
+        let escaped_tools = if let Some(boundary) = &self.boundary {
             for message in &mut messages {
                 boundary.escape_value(message);
             }
-            for tool in &mut render_tools {
+            let mut cloned = tools.clone();
+            for tool in &mut cloned {
                 boundary.escape_value(tool);
             }
             for value in request.chat_template_kwargs.values_mut() {
@@ -646,25 +703,27 @@ impl ChatCodec {
                     }
                 }
             }
-        }
-        let (messages, tool_schemas) = if self.tool_format == ToolFormat::DeepSeekV41 {
-            deepseek::prepare(messages, &render_tools, self.boundary.as_ref())?
+            Some(cloned)
         } else {
-            (messages, Vec::new())
+            None
         };
+        let render_tools = escaped_tools.as_deref().unwrap_or(&tools);
+        let (messages, tool_schemas) =
+            self.dialect
+                .prepare_template_inputs(messages, render_tools, self.boundary.as_ref())?;
         let deepseek_effort = match request.reasoning_effort.as_deref() {
             Some("minimal" | "low") => 50,
             Some("max" | "xhigh") => 100,
             _ => 75,
         };
         let preserve_thinking = preserve_thinking_override
-            .unwrap_or(self.tool_format != ToolFormat::DeepSeekV41 || !tools.is_empty());
+            .unwrap_or_else(|| self.dialect.default_preserve_thinking(!tools.is_empty()));
         let controlled = context! {
-            messages => Serde(&messages), tools => Serde(&render_tools), add_generation_prompt => true,
+            messages => Serde(&messages), tools => Serde(render_tools), add_generation_prompt => true,
             enable_thinking => thinking, thinking => thinking, reasoning_effort => effort,
             preserve_thinking => preserve_thinking,
             tool_schemas => Serde(&tool_schemas), deepseek_effort => deepseek_effort,
-            canonical_tools => !native_tools && constraint.is_some() && !tools.is_empty(),
+            canonical_tools => !native_tools && has_grammar && !tools.is_empty(),
         };
         preparation.timing.normalize_s += normalize_started.elapsed().as_secs_f64();
         let render_started = std::time::Instant::now();
@@ -688,9 +747,11 @@ impl ChatCodec {
         let tokenize_started = std::time::Instant::now();
         let input = if let Some(boundary) = &self.boundary {
             boundary.encode(&rendered)?
+        } else if let Some(region) = &self.region_tokenizer {
+            region.encode(&self.tokenizer, &rendered)?
         } else {
             self.tokenizer
-                .encode(rendered, false)
+                .encode_fast(rendered, false)
                 .map_err(|e| e.to_string())?
                 .get_ids()
                 .to_vec()
@@ -736,14 +797,16 @@ impl ChatCodec {
         // One local worker needs no affinity routing. Exact token/media identity
         // still governs reuse; retention hints cannot reserve memory or prevent
         // eviction. Neither field changes the prompt or sampling identity.
-        let constrained_tools = constraint.is_some();
-        if thinking && let Some(budget) = request.thinking_token_budget {
+        let constrained_tools = has_grammar;
+        if compile_constraints
+            && thinking
+            && let Some(budget) = request.thinking_token_budget
+        {
             if max_tokens < 2 {
                 return Err("max_completion_tokens: Thinking budget needs room for </think> and an answer token".into());
             }
             let close = self
-                .tokenizer
-                .token_to_id("</think>")
+                .think_end_id
                 .ok_or("thinking_token_budget: Tokenizer has no </think> token")?;
             constraint = Some(Box::new(
                 super::thinking::Budget::new(
@@ -776,39 +839,27 @@ impl ChatCodec {
         if ends.len() >= 2 {
             prefix_hints.push(ends[ends.len() - 2]);
         }
-        let trailing = ends
-            .last()
-            .copied()
-            .unwrap_or(0)
-            .max(input.len().saturating_sub(12));
-        if self.tool_format == ToolFormat::Qwen
-            && let Some(open) = self.tokenizer.token_to_id("<think>")
-            && let Some(position) = input[trailing..].iter().rposition(|&id| id == open)
-        {
-            let think_pos = trailing + position;
-            if !thinking || !preserve_thinking || !self.preserves_historical_thinking {
-                // History can omit reasoning or replace the empty generation stub.
-                prefix_hints.push(think_pos);
-            } else if think_pos + 2 == input.len()
-                && input.last().copied() == self.tokenizer.token_to_id("Ċ")
-            {
-                // BPE can merge the trailing newline with the start of reasoning.
-                prefix_hints.push(think_pos + 1);
-            }
-        }
+        self.dialect.append_prefix_hints(
+            &dialect::PrefixHintInput {
+                input: &input,
+                ends: &ends,
+                thinking,
+                preserve_thinking,
+                preserves_historical_thinking: self.preserves_historical_thinking,
+                think_start_id: self.think_start_id,
+                newline_id: self.newline_id,
+            },
+            &mut prefix_hints,
+        );
         prefix_hints.sort_unstable();
         prefix_hints.dedup();
         let _ = request.user; // Attribution only; it does not alter sampling identity.
         Ok(Prepared {
-            tool_format: if self.tool_format == ToolFormat::DeepSeekV41
-                && !native_tools
-                && constraint.is_some()
-                && !tools.is_empty()
-            {
-                ToolFormat::Qwen
-            } else {
-                self.tool_format
-            },
+            tool_format: self.dialect.output_tool_format(
+                native_tools,
+                has_grammar,
+                !tools.is_empty(),
+            ),
             input,
             prefix_hints,
             images,
@@ -817,6 +868,7 @@ impl ChatCodec {
             ignore_eos: request.ignore_eos,
             sampling,
             tools,
+            tool_schemas: compiled_schemas,
             tool_choice: choice,
             parallel,
             stops,

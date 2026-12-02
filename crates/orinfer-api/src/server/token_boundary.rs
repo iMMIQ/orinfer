@@ -1,8 +1,9 @@
 //! Preserve template control-token provenance through rendering and encoding.
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use tokenizers::{AddedVocabulary, Tokenizer};
 mod cache;
+pub(super) use cache::Statistics as CacheStatistics;
 #[cfg(test)]
 mod profile;
 
@@ -11,6 +12,7 @@ type Result<T> = std::result::Result<T, String>;
 pub(super) struct Boundary {
     plain: Tokenizer,
     tokens: BTreeMap<String, u32>,
+    token_ids: HashSet<u32>,
     prefix: String,
     output: BTreeMap<u32, &'static str>,
     cache: cache::Cache,
@@ -23,15 +25,18 @@ impl Boundary {
         let mut plain = tokenizer.clone();
         plain.with_added_vocabulary(AddedVocabulary::new());
         plain.with_padding(None);
+        let tokens: BTreeMap<String, u32> = tokenizer
+            .get_added_vocabulary()
+            .get_vocab()
+            .clone()
+            .into_iter()
+            .collect();
+        let token_ids: HashSet<u32> = tokens.values().copied().collect();
         Ok(Self {
             plain,
             cache: cache::Cache::new(64 << 20),
-            tokens: tokenizer
-                .get_added_vocabulary()
-                .get_vocab()
-                .clone()
-                .into_iter()
-                .collect(),
+            tokens,
+            token_ids,
             prefix: format!("__orinfer_control_{}_", hex::encode(nonce)),
             output: ["<think>", "</think>", "｜DSML｜"]
                 .into_iter()
@@ -50,6 +55,9 @@ impl Boundary {
     }
     pub fn cache_statistics(&self) -> serde_json::Value {
         serde_json::to_value(self.cache.statistics()).unwrap()
+    }
+    pub(super) fn cache_snapshot(&self) -> cache::Statistics {
+        self.cache.statistics()
     }
     pub fn control(&self, spelling: &str) -> Result<String> {
         let id = self
@@ -107,7 +115,7 @@ impl Boundary {
                 let id: u32 = handle
                     .parse()
                     .map_err(|_| "Invalid template control handle")?;
-                if !self.tokens.values().any(|&known| known == id) {
+                if !self.token_ids.contains(&id) {
                     return Err("Unknown template control handle".into());
                 }
                 regions.push(std::mem::take(&mut plain));
@@ -155,17 +163,148 @@ impl Boundary {
             .map_err(|e| e.to_string())?;
             for (index, value) in missing.into_iter().zip(values) {
                 let tokens: std::sync::Arc<[u32]> = value.get_ids().into();
-                self.cache.insert(
-                    std::mem::take(&mut regions[index]),
-                    std::sync::Arc::clone(&tokens),
-                );
+                self.cache
+                    .insert(&regions[index], std::sync::Arc::clone(&tokens));
                 encoded[index] = Some(tokens);
             }
         }
-        let mut ids = Vec::new();
+        let total = encoded
+            .iter()
+            .map(|r| r.as_ref().unwrap().len())
+            .sum::<usize>()
+            + controls.len();
+        let mut ids = Vec::with_capacity(total);
         for (index, region) in encoded.iter().enumerate() {
             ids.extend_from_slice(region.as_ref().unwrap());
             if let Some(&id) = controls.get(index) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+}
+
+/// Bit-exact turn-region tokenization cache for standard chat tokenizers (e.g., Qwen)
+/// that split rendered prompts at verified non-overlapping special turn delimiters.
+pub(super) struct RegionTokenizer {
+    delimiters: Vec<(String, u32)>,
+    cache: cache::Cache,
+}
+
+impl RegionTokenizer {
+    pub fn try_new(tokenizer: &Tokenizer) -> Option<Self> {
+        const CANDIDATES: &[&str] = &["<|im_start|>", "<|im_end|>"];
+        let decoder = tokenizer.get_added_tokens_decoder();
+        let all_spellings: Vec<&str> = decoder.values().map(|t| t.content.as_str()).collect();
+        let mut delimiters = Vec::new();
+        for &candidate in CANDIDATES {
+            let Some((&id, token)) = decoder.iter().find(|(_, token)| token.content == candidate)
+            else {
+                continue;
+            };
+            if !token.special || token.lstrip || token.rstrip || token.single_word {
+                continue;
+            }
+            let safe = all_spellings.iter().all(|&other| {
+                other == candidate || (!other.contains(candidate) && !candidate.contains(other))
+            });
+            if safe {
+                delimiters.push((candidate.to_owned(), id));
+            }
+        }
+        if delimiters.is_empty() {
+            return None;
+        }
+        Some(Self {
+            delimiters,
+            cache: cache::Cache::new(64 << 20),
+        })
+    }
+
+    pub fn cache_statistics(&self) -> serde_json::Value {
+        serde_json::to_value(self.cache.statistics()).unwrap()
+    }
+
+    pub(super) fn cache_snapshot(&self) -> cache::Statistics {
+        self.cache.statistics()
+    }
+
+    pub fn encode(&self, tokenizer: &Tokenizer, rendered: &str) -> Result<Vec<u32>> {
+        let mut regions = Vec::new();
+        let mut controls = Vec::new();
+        let mut rest = rendered;
+        while !rest.is_empty() {
+            let next = self
+                .delimiters
+                .iter()
+                .filter_map(|(delim, id)| {
+                    rest.find(delim.as_str()).map(|at| (at, delim.len(), *id))
+                })
+                .min_by_key(|&(at, _, _)| at);
+            let Some((at, len, id)) = next else {
+                regions.push(rest);
+                break;
+            };
+            regions.push(&rest[..at]);
+            controls.push(id);
+            rest = &rest[at + len..];
+        }
+        let mut encoded = regions
+            .iter()
+            .map(|text| {
+                if text.is_empty() {
+                    Some(std::sync::Arc::from([] as [u32; 0]))
+                } else {
+                    self.cache.get(text)
+                }
+            })
+            .collect::<Vec<_>>();
+        let missing: Vec<usize> = encoded
+            .iter()
+            .enumerate()
+            .filter_map(|(i, tokens)| tokens.is_none().then_some(i))
+            .collect();
+        if !missing.is_empty() {
+            let multiple_long = missing
+                .iter()
+                .filter(|&&i| regions[i].len() >= cache::MIN_BYTES)
+                .take(2)
+                .count()
+                > 1;
+            let values = if multiple_long {
+                tokenizer.encode_batch_fast(
+                    missing.iter().map(|&i| regions[i]).collect::<Vec<_>>(),
+                    false,
+                )
+            } else {
+                missing
+                    .iter()
+                    .map(|&i| tokenizer.encode_fast(regions[i], false))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+            }
+            .map_err(|e| e.to_string())?;
+            for (index, value) in missing.into_iter().zip(values) {
+                let tokens: std::sync::Arc<[u32]> = value.get_ids().into();
+                self.cache
+                    .insert(regions[index], std::sync::Arc::clone(&tokens));
+                encoded[index] = Some(tokens);
+            }
+        }
+        let total = encoded
+            .iter()
+            .map(|r| r.as_ref().unwrap().len())
+            .sum::<usize>()
+            + controls.len();
+        let mut ids = Vec::with_capacity(total);
+        for (index, region) in encoded.iter().enumerate() {
+            ids.extend_from_slice(region.as_ref().unwrap());
+            if let Some(&id) = controls.get(index) {
+                ids.push(id);
+            }
+        }
+        // Handle trailing delimiters when rendered ended on a delimiter with no trailing text.
+        if controls.len() > encoded.len() {
+            for &id in &controls[encoded.len()..] {
                 ids.push(id);
             }
         }
@@ -386,5 +525,77 @@ pub(super) mod tests {
         parser.finish(false, &json!("none"), true).unwrap();
         assert_eq!(parser.reasoning_content, thought);
         assert_eq!(parser.content, body);
+    }
+
+    #[test]
+    fn region_tokenizer_is_bit_exact_caches_long_turns_and_rejects_unsafe_delimiters() {
+        let mut t = tokenizer();
+        t.add_special_tokens(["<|im_start|>", "<|im_end|>"].map(|s| AddedToken::from(s, true)))
+            .unwrap();
+        let region = RegionTokenizer::try_new(&t).expect("qwen delimiters enabled");
+        let system = "You are a helpful coding assistant. ".repeat(60);
+        let turn1 = format!(
+            "<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\nHello 世界<|im_end|>\n<|im_start|>assistant\n<think>reason</think>Hi!<|im_end|>\n"
+        );
+        let turn2 =
+            format!("{turn1}<|im_start|>user\nFollow up<|im_end|>\n<|im_start|>assistant\n");
+        let expected1 = t.encode(turn1.as_str(), false).unwrap().get_ids().to_vec();
+        let expected2 = t.encode(turn2.as_str(), false).unwrap().get_ids().to_vec();
+        assert_eq!(region.encode(&t, &turn1).unwrap(), expected1);
+        assert_eq!(region.encode(&t, &turn2).unwrap(), expected2);
+        let stats = region.cache_snapshot();
+        assert!(stats.hits >= 1, "expected system turn cache hit: {stats:?}");
+        assert!(stats.reused_tokens > 0);
+
+        // Delimiter with lstrip=true must be excluded to preserve bit-exact tokenization.
+        let mut unsafe_tok = tokenizer();
+        let mut token = AddedToken::from("<|im_start|>", true);
+        token.lstrip = true;
+        unsafe_tok.add_special_tokens([token]).unwrap();
+        assert!(RegionTokenizer::try_new(&unsafe_tok).is_none());
+    }
+
+    #[test]
+    fn prepare_for_planning_matches_full_prepare_tokens_with_constraints() {
+        let codec = codec();
+        let req_json = json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "Call tool"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "read",
+                    "strict": true,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string", "minLength": 1}},
+                        "required": ["path"],
+                        "additionalProperties": false
+                    }
+                }
+            }],
+            "tool_choice": "required",
+            "thinking_token_budget": 16,
+            "max_tokens": 64
+        });
+        let full = codec
+            .prepare(
+                serde_json::from_value(req_json.clone()).unwrap(),
+                "test",
+                4096,
+                None,
+                &mut crate::server::preparation::Context::unbounded(),
+            )
+            .unwrap();
+        let (planned_tokens, planned_max) = codec
+            .prepare_for_planning(
+                serde_json::from_value(req_json).unwrap(),
+                "test",
+                4096,
+                &mut crate::server::preparation::Context::unbounded(),
+            )
+            .unwrap();
+        assert_eq!(planned_tokens, full.input);
+        assert_eq!(planned_max, full.max_tokens);
     }
 }

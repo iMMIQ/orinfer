@@ -91,20 +91,25 @@ impl Fixture {
             config,
             directory: root.clone(),
             executable,
-            records: Mutex::new(BTreeMap::from([(record.name.clone(), record)])),
-            runners: Mutex::new(BTreeMap::new()),
+            api_key: crate::http::api_key(),
+            records: RwLock::new(BTreeMap::from([(record.name.clone(), record)])),
+            registry_io: Mutex::new(()),
+            runners: RwLock::new(BTreeMap::new()),
             failures: Mutex::new(BTreeMap::new()),
             transition: Semaphore::new(1),
             requests: Arc::new(Semaphore::new(128)),
             body_memory: Arc::new(Semaphore::new(512)),
             budgets: Arc::new(SyncMutex::new(BudgetTotals::default())),
+            mem_cache: SyncMutex::new(None),
             gpu_owner: SyncMutex::new(None),
+            state_notify: Arc::new(Notify::new()),
+            http_counters: Arc::new(crate::http::HttpCounters::default()),
             stopping: AtomicBool::new(false),
         });
         Self { root, manager }
     }
     async fn alias(&self, name: &str, change: impl FnOnce(&mut ModelRecord)) {
-        let mut records = self.manager.records.lock().await;
+        let mut records = self.manager.records.write().await;
         let mut record = records["fixture:2b"].clone();
         record.name = name.into();
         change(&mut record);
@@ -121,7 +126,7 @@ impl Fixture {
         let runners: Vec<_> = self
             .manager
             .runners
-            .lock()
+            .read()
             .await
             .values()
             .cloned()
@@ -158,10 +163,10 @@ async fn concurrent_loads_share_worker_and_idle_cleanup_releases_ownership() {
     assert!(locked_file(&fixture.manager.config.gpu_lock).is_err());
     leases[0].0.keep_alive_s.store(0, Ordering::Relaxed);
     fixture.manager.sweep().await;
-    assert_eq!(fixture.manager.runners.lock().await.len(), 1);
+    assert_eq!(fixture.manager.runners.read().await.len(), 1);
     drop(leases);
     fixture.manager.sweep().await;
-    assert!(fixture.manager.runners.lock().await.is_empty());
+    assert!(fixture.manager.runners.read().await.is_empty());
     fixture.assert_gpu_released().await;
 }
 
@@ -174,7 +179,7 @@ async fn dead_worker_is_restarted_and_failed_startup_does_not_hold_gpu_lock() {
     let (replacement, _) = fixture.manager.acquire("fixture:2b").await.unwrap();
     assert_ne!(old, replacement.0.pid);
     fixture.manager.remove_runner(&lease.0).await.unwrap();
-    assert_eq!(fixture.manager.runners.lock().await.len(), 1);
+    assert_eq!(fixture.manager.runners.read().await.len(), 1);
     drop(lease);
     drop(replacement);
     fixture.manager.stop("fixture:2b", false).await.unwrap();
@@ -196,21 +201,21 @@ async fn cancellation_during_loading_does_not_orphan_a_worker() {
     fs::remove_file(fixture.root.join("hold_start")).unwrap();
     let deadline = Instant::now();
     loop {
-        if !fixture.manager.runners.lock().await.is_empty() {
+        if !fixture.manager.runners.read().await.is_empty() {
             break;
         }
         assert!(deadline.elapsed() < Duration::from_secs(5));
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     fixture.manager.stop("fixture:2b", false).await.unwrap();
-    assert!(fixture.manager.runners.lock().await.is_empty());
+    assert!(fixture.manager.runners.read().await.is_empty());
     fixture.assert_gpu_released().await;
 }
 
 #[test]
 fn registry_write_is_atomic_and_roundtrips_existing_profiles() {
     let fixture = Fixture::new();
-    let records = fixture.manager.records.blocking_lock().clone();
+    let records = fixture.manager.records.blocking_read().clone();
     registry::write(&fixture.root, &records).unwrap();
     assert_eq!(
         registry::read(&fixture.root).unwrap()["fixture:2b"].identity,
@@ -222,7 +227,7 @@ fn registry_write_is_atomic_and_roundtrips_existing_profiles() {
 #[test]
 fn request_budgets_are_global_and_released_on_cancellation() {
     let fixture = Fixture::new();
-    let mut record = fixture.manager.records.blocking_lock()["fixture:2b"].clone();
+    let mut record = fixture.manager.records.blocking_read()["fixture:2b"].clone();
     record.sequence_bytes = 1024;
     record.kv_bytes_per_token = 128;
     let budget = fixture

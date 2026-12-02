@@ -94,12 +94,9 @@ impl Measurements {
         queued: usize,
         statistics: &orinfer_engine::scheduler::Statistics,
     ) -> String {
-        let escaped = model
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\n', "\\n");
+        let escaped = crate::http::escape_prometheus_label(model);
         let label = format!("model=\"{escaped}\"");
-        let mut out = String::new();
+        let mut out = String::with_capacity(4096);
         for (histogram, name) in self.histograms.iter().zip([
             "queue",
             "prefill",
@@ -205,6 +202,10 @@ impl Measurements {
 }
 pub(super) async fn endpoint(State(state): State<Service>, headers: HeaderMap) -> Response {
     if !authorized(&state, &headers) {
+        state
+            .activity
+            .http_counters
+            .observe_status(StatusCode::UNAUTHORIZED);
         return error(StatusCode::UNAUTHORIZED, "Invalid API key");
     }
     let measurements = match state.activity.measurements.lock() {
@@ -217,12 +218,84 @@ pub(super) async fn endpoint(State(state): State<Service>, headers: HeaderMap) -
         .lock()
         .map(|value| value.clone())
         .unwrap_or_default();
-    let body = measurements.render(
+    let escaped = crate::http::escape_prometheus_label(&state.model);
+    let label = format!("model=\"{escaped}\"");
+    let mut body = measurements.render(
         &state.model,
         state.activity.active.load(Ordering::Relaxed),
         state.activity.queued.load(Ordering::Relaxed),
         &statistics,
     );
+    state.activity.http_counters.render(&mut body, &label);
+    let prep = state.preparation.snapshot();
+    for (name, value) in [
+        ("orinfer_preparation_requests_total", prep.requests as u64),
+        ("orinfer_preparation_failures_total", prep.failures as u64),
+    ] {
+        let _ = writeln!(body, "# TYPE {name} counter\n{name}{{{label}}} {value}");
+    }
+    for (name, value) in [
+        (
+            "orinfer_preparation_memory_wait_seconds_total",
+            prep.timing.memory_wait_s,
+        ),
+        (
+            "orinfer_preparation_worker_wait_seconds_total",
+            prep.timing.worker_wait_s,
+        ),
+        (
+            "orinfer_preparation_normalize_seconds_total",
+            prep.timing.normalize_s,
+        ),
+        (
+            "orinfer_preparation_render_seconds_total",
+            prep.timing.render_s,
+        ),
+        (
+            "orinfer_preparation_tokenize_seconds_total",
+            prep.timing.tokenize_s,
+        ),
+        (
+            "orinfer_preparation_total_seconds_total",
+            prep.timing.prepare_s,
+        ),
+    ] {
+        let _ = writeln!(body, "# TYPE {name} counter\n{name}{{{label}}} {value}");
+    }
+    let img = state.preparation.images.snapshot();
+    for (name, value) in [
+        ("orinfer_image_cache_resident_bytes", img.resident_bytes),
+        ("orinfer_image_cache_entries", img.entries),
+    ] {
+        let _ = writeln!(body, "# TYPE {name} gauge\n{name}{{{label}}} {value}");
+    }
+    for (name, value) in [
+        ("orinfer_image_cache_hits_total", img.hits),
+        ("orinfer_image_cache_misses_total", img.misses),
+        (
+            "orinfer_image_cache_reference_hits_total",
+            img.reference_hits,
+        ),
+        ("orinfer_image_cache_evictions_total", img.evictions),
+    ] {
+        let _ = writeln!(body, "# TYPE {name} counter\n{name}{{{label}}} {value}");
+    }
+    if let Some(tok) = state.codec.tokenization_cache_snapshot() {
+        for (name, value) in [
+            ("orinfer_token_cache_resident_bytes", tok.resident_bytes),
+            ("orinfer_token_cache_entries", tok.entries),
+        ] {
+            let _ = writeln!(body, "# TYPE {name} gauge\n{name}{{{label}}} {value}");
+        }
+        for (name, value) in [
+            ("orinfer_token_cache_hits_total", tok.hits),
+            ("orinfer_token_cache_misses_total", tok.misses),
+            ("orinfer_token_cache_reused_tokens_total", tok.reused_tokens),
+            ("orinfer_token_cache_evictions_total", tok.evictions),
+        ] {
+            let _ = writeln!(body, "# TYPE {name} counter\n{name}{{{label}}} {value}");
+        }
+    }
     (
         [(
             axum::http::header::CONTENT_TYPE,

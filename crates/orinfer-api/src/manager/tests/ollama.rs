@@ -171,7 +171,7 @@ async fn native_chat_and_generate_preserve_defaults_thinking_usage_and_streaming
         fixture
             .manager
             .runners
-            .lock()
+            .read()
             .await
             .values()
             .next()
@@ -207,7 +207,7 @@ async fn stream_defaults_to_ndjson_and_disconnect_releases_shared_resources() {
     let runner = fixture
         .manager
         .runners
-        .lock()
+        .read()
         .await
         .values()
         .next()
@@ -215,13 +215,13 @@ async fn stream_defaults_to_ndjson_and_disconnect_releases_shared_resources() {
         .clone();
     assert_eq!(runner.active.load(Ordering::Acquire), 1);
     fixture.manager.sweep().await;
-    assert!(!fixture.manager.runners.lock().await.is_empty());
+    assert!(!fixture.manager.runners.read().await.is_empty());
     drop(stream);
     eventually(|| fixture.manager.requests.available_permits() == 128).await;
     assert_eq!(fixture.manager.body_memory.available_permits(), 512);
     eventually(|| fixture.root.join("disconnected").exists()).await;
     fixture.manager.sweep().await;
-    assert!(fixture.manager.runners.lock().await.is_empty());
+    assert!(fixture.manager.runners.read().await.is_empty());
     fixture.assert_gpu_released().await;
 }
 
@@ -258,7 +258,7 @@ async fn preload_unload_and_explicit_unsupported_options_do_not_generate() {
         }
     }
     assert!(!fixture.root.join("requests.jsonl").exists());
-    assert!(fixture.manager.runners.lock().await.is_empty());
+    assert!(fixture.manager.runners.read().await.is_empty());
     for bad in [
         json!({"raw":true}),
         json!({"options":{"num_ctx":16}}),

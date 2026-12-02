@@ -24,6 +24,25 @@ fn line(reader: &mut impl BufRead, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[derive(serde::Deserialize)]
+struct LineId {
+    #[serde(default)]
+    custom_id: Option<String>,
+}
+
+/// Extract only `custom_id` while indexing a JSONL file without allocating a
+/// full `serde_json::Value` DOM for prompt bodies.
+fn scan_id(bytes: &[u8], line: usize) -> String {
+    if let Ok(parsed) = serde_json::from_slice::<LineId>(bytes)
+        && let Some(custom) = parsed.custom_id
+        && !custom.is_empty()
+        && custom.len() <= 256
+    {
+        return custom;
+    }
+    format!("line-{line}")
+}
+
 pub(super) struct Record {
     pub id: String,
     pub line: usize,
@@ -108,12 +127,12 @@ impl Input {
             if bytes.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let r = record(&bytes, n);
+            let id = scan_id(&bytes, n);
             locations.push((start, n));
-            if let Some(previous) = ids.insert(r.id.clone(), n) {
+            if let Some(previous) = ids.insert(id.clone(), n) {
                 return Err(format!(
                     "Duplicate custom_id {:?} at lines {previous} and {n}",
-                    r.id
+                    id
                 ));
             }
         }
@@ -285,20 +304,23 @@ impl Journal {
     pub fn done(&self, id: &str) -> bool {
         self.states.get(id).is_some_and(|s| *s != Outcome::Failed)
     }
-    fn entry(value: &Value) -> Result<(String, Outcome, Vec<u8>)> {
+    fn validate_header(value: &Value) -> Result<(String, Outcome)> {
         let id = value["custom_id"].as_str().ok_or("Result ID missing")?;
         let status = outcome(value)?;
-        let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+        Ok((id.to_owned(), status))
+    }
+    fn serialize_line(value: &Value) -> Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
         if bytes.len() as u64 >= RESULT_LIMIT {
             return Err("Result exceeds JSONL line limit".into());
         }
-        let mut bytes = bytes;
         bytes.push(b'\n');
-        Ok((id.to_owned(), status, bytes))
+        Ok(bytes)
     }
     #[cfg(test)]
     pub fn append(&mut self, value: &Value) -> Result<()> {
-        let (id, status, bytes) = Self::entry(value)?;
+        let (id, status) = Self::validate_header(value)?;
+        let bytes = Self::serialize_line(value)?;
         self.file.write_all(&bytes).map_err(|e| e.to_string())?;
         self.states.insert(id, status);
         Ok(())
@@ -310,11 +332,11 @@ impl Journal {
 }
 
 struct WriteEntry {
-    bytes: Vec<u8>,
+    value: Value,
     _memory: Option<Arc<crate::server::preparation::Lease>>,
 }
-/// One ordered writer overlaps serialization/durable I/O with further requests.
-/// Its bounded queue retains each response's memory charge until the write.
+/// One ordered writer overlaps JSON serialization and durable I/O with further
+/// GPU requests. Its bounded queue retains each response's memory charge until written.
 pub(super) struct Writer {
     sender: mpsc::Sender<WriteEntry>,
     handle: tokio::task::JoinHandle<Result<()>>,
@@ -326,7 +348,8 @@ impl Writer {
         let handle = tokio::task::spawn_blocking(move || {
             let mut synced = Instant::now();
             while let Some(entry) = receiver.blocking_recv() {
-                file.write_all(&entry.bytes).map_err(|e| e.to_string())?;
+                let bytes = Journal::serialize_line(&entry.value)?;
+                file.write_all(&bytes).map_err(|e| e.to_string())?;
                 if synced.elapsed().as_secs() >= 1 {
                     file.sync_data().map_err(|e| e.to_string())?;
                     synced = Instant::now();
@@ -341,10 +364,10 @@ impl Writer {
         Ok(Self { sender, handle })
     }
     pub async fn append(&self, journal: &mut Journal, completed: Completed) -> Result<()> {
-        let (id, status, bytes) = Journal::entry(&completed.value)?;
+        let (id, status) = Journal::validate_header(&completed.value)?;
         self.sender
             .send(WriteEntry {
-                bytes,
+                value: completed.value,
                 _memory: completed._memory,
             })
             .await

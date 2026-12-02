@@ -7,14 +7,42 @@ use llguidance::{
 };
 use orinfer_engine::sampling::Constraint;
 use serde_json::{Value, json};
-use std::sync::{Arc, OnceLock};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex, OnceLock},
+};
 
 type Result<T> = std::result::Result<T, String>;
+const MAX_CACHED_GRAMMARS: usize = 64;
+const MAX_CACHED_SCHEMAS: usize = 128;
+
+struct CachedMatcher {
+    matcher: Matcher,
+    used: u64,
+}
+#[derive(Default)]
+struct GrammarCache {
+    entries: HashMap<([u8; 32], String), CachedMatcher>,
+    clock: u64,
+}
+struct CachedSchema {
+    validator: Arc<jsonschema::ValidatorMap>,
+    used: u64,
+}
+#[derive(Default)]
+struct SchemaCache {
+    entries: HashMap<[u8; 32], CachedSchema>,
+    clock: u64,
+}
+
 pub struct Factory {
     raw: Vec<u8>,
     eos: Vec<u32>,
     bytes: OnceLock<Result<Arc<Vec<Vec<u8>>>>>,
     parser: OnceLock<Result<ParserFactory>>,
+    grammars: Mutex<GrammarCache>,
+    schemas: Mutex<SchemaCache>,
 }
 impl Factory {
     pub fn new(raw: Vec<u8>, eos: Vec<u32>) -> Self {
@@ -23,9 +51,11 @@ impl Factory {
             eos,
             bytes: OnceLock::new(),
             parser: OnceLock::new(),
+            grammars: Mutex::new(GrammarCache::default()),
+            schemas: Mutex::new(SchemaCache::default()),
         }
     }
-    pub fn token_table(&self) -> Result<Arc<Vec<Vec<u8>>>> {
+    fn token_table_ref(&self) -> Result<&[Vec<u8>]> {
         self.bytes
             .get_or_init(|| {
                 let raw = serde_json::from_slice(&self.raw).map_err(|e| e.to_string())?;
@@ -33,17 +63,28 @@ impl Factory {
                     llguidance::token_bytes_from_tokenizer_json(&raw).map_err(|e| e.to_string())?;
                 Ok(Arc::new(tokens))
             })
+            .as_deref()
+            .map(Vec::as_slice)
+            .map_err(Clone::clone)
+    }
+    pub fn token_table(&self) -> Result<Arc<Vec<Vec<u8>>>> {
+        let _ = self.token_table_ref()?;
+        self.bytes
+            .get()
+            .expect("initialized")
             .as_ref()
             .cloned()
             .map_err(Clone::clone)
     }
-    pub fn token_bytes(&self, id: u32) -> Result<Vec<u8>> {
-        let tokens = self.token_table()?;
+    pub fn token_bytes_slice(&self, id: u32) -> Result<&[u8]> {
+        let tokens = self.token_table_ref()?;
         let bytes = tokens.get(id as usize).ok_or("Token outside tokenizer")?;
         Ok(bytes
             .strip_prefix(&[TokTrie::SPECIAL_TOKEN_MARKER])
-            .unwrap_or(bytes)
-            .to_vec())
+            .unwrap_or(bytes))
+    }
+    pub fn token_bytes(&self, id: u32) -> Result<Vec<u8>> {
+        Ok(self.token_bytes_slice(id)?.to_vec())
     }
     fn factory(&self) -> Result<&ParserFactory> {
         self.parser
@@ -62,18 +103,127 @@ impl Factory {
             .map_err(Clone::clone)
     }
     pub fn compile(&self, grammar: String, param: &str) -> Result<Box<dyn Constraint>> {
-        compile(self.factory()?, grammar, &self.eos, param)
+        let digest: [u8; 32] = Sha256::digest(grammar.as_bytes()).into();
+        let key = (digest, grammar);
+        {
+            let mut cache = self.grammars.lock().unwrap_or_else(|e| e.into_inner());
+            cache.clock = cache.clock.saturating_add(1);
+            let clock = cache.clock;
+            if let Some(entry) = cache.entries.get_mut(&key) {
+                entry.used = clock;
+                return Ok(Box::new(Grammar {
+                    matcher: entry.matcher.deep_clone(),
+                    eos: self.eos.clone(),
+                }));
+            }
+        }
+        let matcher = compile_matcher(self.factory()?, key.1.clone(), param)?;
+        let cloned = matcher.deep_clone();
+        {
+            let mut cache = self.grammars.lock().unwrap_or_else(|e| e.into_inner());
+            cache.clock = cache.clock.saturating_add(1);
+            let clock = cache.clock;
+            if !cache.entries.contains_key(&key) {
+                while cache.entries.len() >= MAX_CACHED_GRAMMARS {
+                    let victim = cache
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.used)
+                        .map(|(k, _)| k.clone())
+                        .expect("nonempty grammar cache");
+                    cache.entries.remove(&victim);
+                }
+                cache.entries.insert(
+                    key,
+                    CachedMatcher {
+                        matcher,
+                        used: clock,
+                    },
+                );
+            }
+        }
+        Ok(Box::new(Grammar {
+            matcher: cloned,
+            eos: self.eos.clone(),
+        }))
+    }
+    /// Validate and compile tool parameter ValidatorMaps once on the CPU prep pool
+    /// with LRU caching by schema content digest, avoiding GPU-thread compilation.
+    pub fn compile_tool_schemas(
+        &self,
+        tools: &[Value],
+    ) -> Result<Arc<BTreeMap<String, Arc<jsonschema::ValidatorMap>>>> {
+        let mut compiled = BTreeMap::new();
+        for (index, tool) in tools.iter().enumerate() {
+            let name = tool["function"]["name"]
+                .as_str()
+                .ok_or("Tool name missing")?;
+            let schema = &tool["function"]["parameters"];
+            let schema = if schema.is_null() {
+                &Value::Bool(true)
+            } else {
+                schema
+            };
+            let param = format!("tools[{index}].function.parameters");
+            let raw = serde_json::to_vec(schema).map_err(|e| format!("{param}: {e}"))?;
+            if raw.len() > 128 * 1024 {
+                return Err(format!("{param}: Schema exceeds 128 KiB"));
+            }
+            let digest: [u8; 32] = Sha256::digest(&raw).into();
+            let validator = {
+                let mut cache = self.schemas.lock().unwrap_or_else(|e| e.into_inner());
+                cache.clock = cache.clock.saturating_add(1);
+                let clock = cache.clock;
+                if let Some(entry) = cache.entries.get_mut(&digest) {
+                    entry.used = clock;
+                    Some(Arc::clone(&entry.validator))
+                } else {
+                    None
+                }
+            };
+            let validator = match validator {
+                Some(v) => v,
+                None => {
+                    check_schema(schema, 0).map_err(|e| format!("{param}: {e}"))?;
+                    let built = Arc::new(
+                        jsonschema::options()
+                            .offline()
+                            .build_map(schema)
+                            .map_err(|e| format!("{param}: {e}"))?,
+                    );
+                    let mut cache = self.schemas.lock().unwrap_or_else(|e| e.into_inner());
+                    cache.clock = cache.clock.saturating_add(1);
+                    let clock = cache.clock;
+                    if !cache.entries.contains_key(&digest) {
+                        while cache.entries.len() >= MAX_CACHED_SCHEMAS {
+                            let victim = *cache
+                                .entries
+                                .iter()
+                                .min_by_key(|(_, entry)| entry.used)
+                                .expect("nonempty schema cache")
+                                .0;
+                            cache.entries.remove(&victim);
+                        }
+                        cache.entries.insert(
+                            digest,
+                            CachedSchema {
+                                validator: Arc::clone(&built),
+                                used: clock,
+                            },
+                        );
+                    }
+                    built
+                }
+            };
+            compiled.insert(name.to_owned(), validator);
+        }
+        Ok(Arc::new(compiled))
     }
     pub fn prepare(&self) -> Result<()> {
         self.factory().map(|_| ())
     }
 }
-fn compile(
-    factory: &ParserFactory,
-    grammar: String,
-    eos: &[u32],
-    param: &str,
-) -> Result<Box<dyn Constraint>> {
+fn compile_matcher(factory: &ParserFactory, grammar: String, param: &str) -> Result<Matcher> {
     let mut parser = factory
         .create_parser(TopLevelGrammar::from_lark(grammar))
         .map_err(|e| format!("{param}: {e}"))?;
@@ -88,8 +238,17 @@ fn compile(
     matcher
         .compute_mask()
         .map_err(|e| format!("{param}: {e}"))?;
+    Ok(matcher)
+}
+#[cfg(test)]
+fn compile(
+    factory: &ParserFactory,
+    grammar: String,
+    eos: &[u32],
+    param: &str,
+) -> Result<Box<dyn Constraint>> {
     Ok(Box::new(Grammar {
-        matcher,
+        matcher: compile_matcher(factory, grammar, param)?,
         eos: eos.to_vec(),
     }))
 }
@@ -242,6 +401,7 @@ pub fn validate_schema(schema: &Value, param: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn recipe(
     schema: Option<&Value>,
     tools: &[Value],
@@ -249,7 +409,7 @@ pub fn recipe(
     parallel: bool,
     thinking: bool,
 ) -> Result<Option<String>> {
-    recipe_inner(schema, tools, choice, parallel, thinking, true)
+    recipe_inner(schema, tools, choice, parallel, thinking, true, false)
 }
 fn recipe_inner(
     schema: Option<&Value>,
@@ -258,6 +418,7 @@ fn recipe_inner(
     parallel: bool,
     thinking: bool,
     head_text: bool,
+    tools_validated: bool,
 ) -> Result<Option<String>> {
     let forced = choice == "required" || choice.is_object();
     let strict = tools.iter().any(|t| t["function"]["strict"] == true);
@@ -282,7 +443,9 @@ fn recipe_inner(
                 .filter(|p| !p.is_null())
                 .cloned()
                 .unwrap_or(json!({"type":"object","properties":{},"additionalProperties":false}));
-            validate_schema(&params, &format!("tools[{i}].function.parameters"))?;
+            if !tools_validated {
+                validate_schema(&params, &format!("tools[{i}].function.parameters"))?;
+            }
             if params.get("type").is_some_and(|t| {
                 t != "object"
                     && !t
@@ -337,6 +500,7 @@ args{i}: %json {params}
 
 /// Native DSML for representable property schemas; general JSON Schema keeps
 /// the shared JSON envelope rather than weakening cross-property constraints.
+#[cfg(test)]
 pub fn recipe_for(
     format: super::output::ToolFormat,
     schema: Option<&Value>,
@@ -345,8 +509,31 @@ pub fn recipe_for(
     parallel: bool,
     thinking: bool,
 ) -> Result<(Option<String>, bool)> {
+    recipe_for_validated(format, schema, tools, choice, parallel, thinking, false)
+}
+
+pub fn recipe_for_validated(
+    format: super::output::ToolFormat,
+    schema: Option<&Value>,
+    tools: &[Value],
+    choice: &Value,
+    parallel: bool,
+    thinking: bool,
+    tools_validated: bool,
+) -> Result<(Option<String>, bool)> {
     if format == super::output::ToolFormat::Qwen {
-        return Ok((recipe(schema, tools, choice, parallel, thinking)?, false));
+        return Ok((
+            recipe_inner(
+                schema,
+                tools,
+                choice,
+                parallel,
+                thinking,
+                true,
+                tools_validated,
+            )?,
+            false,
+        ));
     }
     if format == super::output::ToolFormat::DeepSeekV41 && schema.is_none() {
         let constrained = choice == "required"
@@ -370,7 +557,15 @@ pub fn recipe_for(
         .cloned()
         .collect();
     Ok((
-        recipe_inner(schema, &selected, choice, parallel, thinking, false)?,
+        recipe_inner(
+            schema,
+            &selected,
+            choice,
+            parallel,
+            thinking,
+            false,
+            tools_validated,
+        )?,
         false,
     ))
 }
@@ -515,6 +710,82 @@ mod tests {
         let call = "<tool_call>{\"name\":\"lookup\",\"arguments\":{\"city\":\"北京\"}}</tool_call>";
         assert!(check(g.clone(), call).is_ok());
         assert!(check(g, &call.replace("北京", "bad")).is_err());
+    }
+    #[test]
+    fn grammar_and_schema_caches_return_independent_reusable_instances() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "strict": true,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "minLength": 1},
+                        "count": {"type": "integer", "minimum": 1, "maximum": 10}
+                    },
+                    "required": ["path", "count"],
+                    "additionalProperties": false
+                }
+            }
+        })];
+        let factory = Factory {
+            raw: Vec::new(),
+            eos: vec![261],
+            bytes: OnceLock::new(),
+            parser: OnceLock::from(Ok(ParserFactory::new_simple(
+                &ApproximateTokEnv::single_byte_env(),
+            )
+            .unwrap())),
+            grammars: Mutex::new(GrammarCache::default()),
+            schemas: Mutex::new(SchemaCache::default()),
+        };
+        let compiled_a = factory.compile_tool_schemas(&tools).unwrap();
+        let compiled_b = factory.compile_tool_schemas(&tools).unwrap();
+        assert!(Arc::ptr_eq(
+            &compiled_a["write_file"],
+            &compiled_b["write_file"]
+        ));
+        assert!(
+            compiled_a["write_file"]
+                .get("#")
+                .unwrap()
+                .validate(&json!({"path": "a.rs", "count": 3}))
+                .is_ok()
+        );
+        assert!(
+            compiled_b["write_file"]
+                .get("#")
+                .unwrap()
+                .validate(&json!({"path": "", "count": 99}))
+                .is_err()
+        );
+
+        let (g, _) = recipe_for_validated(
+            super::super::output::ToolFormat::Qwen,
+            None,
+            &tools,
+            &json!("required"),
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        let g = g.unwrap();
+        let mut c1 = factory.compile(g.clone(), "test").unwrap();
+        let mut c2 = factory.compile(g, "test").unwrap();
+        assert_eq!(factory.grammars.lock().unwrap().entries.len(), 1);
+        let call = "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"x\",\"count\":2}}</tool_call>";
+        for b in call.bytes() {
+            let m1 = c1.mask().unwrap();
+            let m2 = c2.mask().unwrap();
+            assert_ne!(m1[b as usize / 32] & (1 << (b % 32)), 0);
+            assert_ne!(m2[b as usize / 32] & (1 << (b % 32)), 0);
+            c1.consume(b as u32).unwrap();
+            c2.consume(b as u32).unwrap();
+        }
+        assert_ne!(c1.mask().unwrap()[261 / 32] & (1 << (261 % 32)), 0);
+        assert_ne!(c2.mask().unwrap()[261 / 32] & (1 << (261 % 32)), 0);
     }
 }
 mod dsml;

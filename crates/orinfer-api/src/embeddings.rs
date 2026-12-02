@@ -4,7 +4,11 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use orinfer_engine::{embedding::Model, execution::LoadOptions, vision::ImageInput};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    time::Instant,
+};
 use tokenizers::Tokenizer;
 type Result<T> = std::result::Result<T, String>;
 
@@ -27,6 +31,18 @@ struct Prepared {
     images: Vec<ImageInput>,
     index: Vec<i32>,
 }
+struct PreparedRequest {
+    items: Vec<Prepared>,
+    dimensions: Option<usize>,
+    base64: bool,
+    model_id: String,
+}
+struct EmbeddingOutput {
+    vectors: Vec<Vec<f32>>,
+    tokens: usize,
+    base64: bool,
+    model_id: String,
+}
 impl Codec {
     fn load(root: &Path) -> Result<Self> {
         let frontend = crate::encoder_service::load_frontend_descriptor(root)?;
@@ -45,81 +61,120 @@ impl Codec {
                 .ok_or("Missing vision capacity")? as usize,
         })
     }
-    fn prepare(&self, input: &Value, role: &str, local: bool) -> Result<Prepared> {
-        let (text, sources) = if let Some(text) = input.as_str() {
-            (text, vec![])
-        } else {
-            if !input.is_object() {
-                return Err("Embedding input must be text or a text/images object".into());
-            }
-            let input = MultimodalInput::deserialize(input)
-                .map_err(|e| format!("Invalid multimodal embedding input: {e}"))?;
-            if input.images.len() > 8 {
-                return Err("Embedding images must be a list of at most eight URLs".into());
-            }
-            (input.text, input.images)
-        };
-        if text.len() > 4 * 1024 * 1024 || (text.is_empty() && sources.is_empty()) {
-            return Err("Embedding input is empty or exceeds the text limit".into());
-        }
-        if role == "query" && !sources.is_empty() {
-            return Err("Nemotron retrieval queries accept text only".into());
-        }
-        let mut images = Vec::new();
-        let mut prompt = if role == "query" {
-            "query: ".to_string()
-        } else {
-            "passage: ".to_string()
-        };
-        for source in sources {
-            let image = preprocess(&load_image(source, local)?, self.patches)?;
-            if !images.is_empty() {
-                prompt.push(' ');
-            }
-            for y in 0..image.grid_height / 2 {
-                for _ in 0..image.grid_width / 2 {
-                    prompt.push_str("[IMG]");
+    fn prepare_batch(
+        &self,
+        inputs: &[Value],
+        role: &str,
+        local: bool,
+        prefetched: &HashMap<String, Result<Vec<u8>>>,
+    ) -> Result<Vec<Prepared>> {
+        let mut prompts = Vec::with_capacity(inputs.len());
+        let mut all_images = Vec::with_capacity(inputs.len());
+        let mut prepared_image_bytes = 0usize;
+        for input in inputs {
+            let (text, sources) = if let Some(text) = input.as_str() {
+                (text, vec![])
+            } else {
+                if !input.is_object() {
+                    return Err("Embedding input must be text or a text/images object".into());
                 }
-                prompt.push_str(if y + 1 == image.grid_height / 2 {
-                    "[IMG_END]"
-                } else {
-                    "[IMG_BREAK]"
-                });
+                let input = MultimodalInput::deserialize(input)
+                    .map_err(|e| format!("Invalid multimodal embedding input: {e}"))?;
+                if input.images.len() > 8 {
+                    return Err("Embedding images must be a list of at most eight URLs".into());
+                }
+                (input.text, input.images)
+            };
+            if text.len() > 4 * 1024 * 1024 || (text.is_empty() && sources.is_empty()) {
+                return Err("Embedding input is empty or exceeds the text limit".into());
             }
-            images.push(image);
-        }
-        if !text.is_empty() {
-            if !images.is_empty() {
-                prompt.push(' ');
+            if role == "query" && !sources.is_empty() {
+                return Err("Nemotron retrieval queries accept text only".into());
             }
-            prompt.push_str(&text.replace('[', "[\u{200c}").replace('<', "<\u{200c}"));
+            let mut images = Vec::with_capacity(sources.len());
+            let mut prompt = if role == "query" {
+                "query: ".to_string()
+            } else {
+                "passage: ".to_string()
+            };
+            for source in sources {
+                let raw = match prefetched.get(source) {
+                    Some(Ok(bytes)) => preprocess(bytes, self.patches)?,
+                    Some(Err(err)) => return Err(err.clone()),
+                    None => preprocess(&load_image(source, local)?, self.patches)?,
+                };
+                prepared_image_bytes += raw.pixels.len() * 4;
+                if prepared_image_bytes > 256 * 1024 * 1024 {
+                    return Err("Embedding batch exceeds the 256 MiB preparation budget".into());
+                }
+                if !images.is_empty() {
+                    prompt.push(' ');
+                }
+                for y in 0..raw.grid_height / 2 {
+                    for _ in 0..raw.grid_width / 2 {
+                        prompt.push_str("[IMG]");
+                    }
+                    prompt.push_str(if y + 1 == raw.grid_height / 2 {
+                        "[IMG_END]"
+                    } else {
+                        "[IMG_BREAK]"
+                    });
+                }
+                images.push(raw);
+            }
+            if !text.is_empty() {
+                if !images.is_empty() {
+                    prompt.push(' ');
+                }
+                prompt.push_str(&text.replace('[', "[\u{200c}").replace('<', "<\u{200c}"));
+            }
+            prompts.push(prompt);
+            all_images.push(images);
         }
-        let encoded = self
+        let encodings = self
             .tokenizer
-            .encode(prompt, false)
+            .encode_batch_fast(prompts, false)
             .map_err(|e| e.to_string())?;
-        let tokens = encoded.get_ids().to_vec();
-        if tokens.is_empty() || tokens.len() > self.context {
-            return Err("Embedding input exceeds model context".into());
+        let mut prepared = Vec::with_capacity(encodings.len());
+        let mut prepared_bytes = 0usize;
+        for (encoded, images) in encodings.into_iter().zip(all_images) {
+            let tokens = encoded.get_ids().to_vec();
+            if tokens.is_empty() || tokens.len() > self.context {
+                return Err("Embedding input exceeds model context".into());
+            }
+            let mut feature = 0;
+            let index = tokens
+                .iter()
+                .map(|&t| {
+                    if t == 10 {
+                        let i = feature;
+                        feature += 1;
+                        i
+                    } else {
+                        -1
+                    }
+                })
+                .collect();
+            prepared_bytes +=
+                tokens.len() * 8 + images.iter().map(|i| i.pixels.len() * 4).sum::<usize>();
+            if prepared_bytes > 256 * 1024 * 1024 {
+                return Err("Embedding batch exceeds the 256 MiB preparation budget".into());
+            }
+            prepared.push(Prepared {
+                tokens,
+                images,
+                index,
+            });
         }
-        let mut feature = 0;
-        let index = tokens
-            .iter()
-            .map(|&t| {
-                if t == 10 {
-                    let i = feature;
-                    feature += 1;
-                    i
-                } else {
-                    -1
-                }
-            })
-            .collect();
-        Ok(Prepared {
-            tokens,
-            images,
-            index,
-        })
+        Ok(prepared)
+    }
+    #[cfg(test)]
+    fn prepare(&self, input: &Value, role: &str, local: bool) -> Result<Prepared> {
+        Ok(self
+            .prepare_batch(std::slice::from_ref(input), role, local, &HashMap::new())?
+            .into_iter()
+            .next()
+            .expect("single prepared item"))
     }
 }
 
@@ -144,16 +199,26 @@ fn preprocess(bytes: &[u8], max_patches: usize) -> Result<ImageInput> {
     );
     let mean = [0.48145466f32, 0.4578275, 0.40821073];
     let std = [0.26862954f32, 0.261_302_6, 0.275_777_1];
+    let inv_scale = [
+        1.0 / (255.0 * std[0]),
+        1.0 / (255.0 * std[1]),
+        1.0 / (255.0 * std[2]),
+    ];
+    let bias = [-mean[0] / std[0], -mean[1] / std[1], -mean[2] / std[2]];
+    let raw = resized.as_raw();
+    let row_stride = w * 3;
     let mut pixels = Vec::with_capacity(gh * gw * 588);
     for py in 0..gh {
+        let base_y = py * 14;
         for px in 0..gw {
+            let base_x = px * 14 * 3;
             for c in 0..3 {
+                let s = inv_scale[c];
+                let b = bias[c];
                 for y in 0..14 {
+                    let row = (base_y + y) * row_stride + base_x + c;
                     for x in 0..14 {
-                        let v = resized.get_pixel((px * 14 + x) as u32, (py * 14 + y) as u32)[c]
-                            as f32
-                            / 255.0;
-                        pixels.push((v - mean[c]) / std[c]);
+                        pixels.push(raw[row + x * 3] as f32 * s + b);
                     }
                 }
             }
@@ -167,13 +232,14 @@ fn preprocess(bytes: &[u8], max_patches: usize) -> Result<ImageInput> {
     })
 }
 
-fn response(
+fn prepare_request(
     codec: &Codec,
-    model: &mut Model,
+    max_dimension: usize,
     request: Value,
     model_id: &str,
     local: bool,
-) -> Result<Value> {
+    prefetched: &HashMap<String, Result<Vec<u8>>>,
+) -> Result<PreparedRequest> {
     let object = request
         .as_object()
         .ok_or("Embedding request must be an object")?;
@@ -207,7 +273,7 @@ fn response(
         None => None,
         Some(v) => Some(
             v.as_u64()
-                .filter(|&n| n > 0 && n <= model.spec().dimension as u64)
+                .filter(|&n| n > 0 && n <= max_dimension as u64)
                 .ok_or("Invalid embedding dimensions")? as usize,
         ),
     };
@@ -226,43 +292,52 @@ fn response(
     if inputs.is_empty() || inputs.len() > 128 {
         return Err("Embedding input batch must contain 1..128 items".into());
     }
-    let mut prepared = Vec::with_capacity(inputs.len());
-    let mut prepared_bytes = 0usize;
-    for input in inputs {
-        let item = codec.prepare(input, role, local)?;
-        prepared_bytes += item.tokens.len() * 8
-            + item
-                .images
-                .iter()
-                .map(|i| i.pixels.len() * 4)
-                .sum::<usize>();
-        if prepared_bytes > 256 * 1024 * 1024 {
-            return Err("Embedding batch exceeds the 256 MiB preparation budget".into());
-        }
-        prepared.push(item);
-    }
-    let mut data = Vec::with_capacity(prepared.len());
-    let mut tokens = 0usize;
-    let vectors = model.embed_many(
-        &prepared
-            .iter()
-            .map(|p| (p.tokens.as_slice(), p.images.as_slice(), p.index.as_slice()))
-            .collect::<Vec<_>>(),
+    let items = codec.prepare_batch(inputs, role, local, prefetched)?;
+    Ok(PreparedRequest {
+        items,
         dimensions,
-    )?;
-    for (index, (p, vector)) in prepared.into_iter().zip(vectors).enumerate() {
-        tokens += p.tokens.len();
-        let embedding = if encoding == "base64" {
-            let bytes: Vec<_> = vector.iter().flat_map(|f| f.to_le_bytes()).collect();
+        base64: encoding == "base64",
+        model_id: model_id.to_owned(),
+    })
+}
+
+fn format_embedding_output(output: EmbeddingOutput) -> Value {
+    let mut data = Vec::with_capacity(output.vectors.len());
+    for (index, vector) in output.vectors.into_iter().enumerate() {
+        let embedding = if output.base64 {
+            let mut bytes = Vec::with_capacity(vector.len() * 4);
+            for f in vector {
+                bytes.extend_from_slice(&f.to_le_bytes());
+            }
             json!(STANDARD.encode(bytes))
         } else {
             json!(vector)
         };
         data.push(json!({"object":"embedding", "index":index, "embedding":embedding}));
     }
-    Ok(
-        json!({"object":"list", "data":data, "model":model_id, "usage":{"prompt_tokens":tokens,"total_tokens":tokens}}),
-    )
+    json!({
+        "object": "list",
+        "data": data,
+        "model": output.model_id,
+        "usage": {"prompt_tokens": output.tokens, "total_tokens": output.tokens}
+    })
+}
+
+fn execute_single(model: &mut Model, req: PreparedRequest) -> Result<EmbeddingOutput> {
+    let tokens: usize = req.items.iter().map(|p| p.tokens.len()).sum();
+    let vectors = model.embed_many(
+        &req.items
+            .iter()
+            .map(|p| (p.tokens.as_slice(), p.images.as_slice(), p.index.as_slice()))
+            .collect::<Vec<_>>(),
+        req.dimensions,
+    )?;
+    Ok(EmbeddingOutput {
+        vectors,
+        tokens,
+        base64: req.base64,
+        model_id: req.model_id,
+    })
 }
 
 pub fn run_model(root: &Path, requests: &Path, options: LoadOptions) -> Result<Value> {
@@ -280,47 +355,173 @@ pub fn run_model(root: &Path, requests: &Path, options: LoadOptions) -> Result<V
         .unwrap_or("nemotron-3.5-embed-1b")
         .to_owned();
     let started = Instant::now();
-    let result = response(&codec, &mut model, request, &id, true)?;
+    let prepared = prepare_request(
+        &codec,
+        model.spec().dimension,
+        request,
+        &id,
+        true,
+        &HashMap::new(),
+    )?;
+    let output = execute_single(&mut model, prepared)?;
+    let result = format_embedding_output(output);
     Ok(
         json!({"response":result,"inference_s":started.elapsed().as_secs_f64(),"load":model.statistics()}),
     )
 }
 
-struct EmbeddingBackend {
+struct EmbeddingFrontend {
     codec: Codec,
-    model: Model,
-    id: String,
+    model_id: String,
+    max_dimension: usize,
 }
-impl crate::encoder_service::Backend for EmbeddingBackend {
-    fn respond(&mut self, request: Value) -> Result<Value> {
-        response(&self.codec, &mut self.model, request, &self.id, false)
+struct EmbeddingExecutor {
+    model: Model,
+}
+impl crate::encoder_service::Pipeline for EmbeddingExecutor {
+    type Frontend = EmbeddingFrontend;
+    type Prepared = PreparedRequest;
+    type Output = EmbeddingOutput;
+
+    fn remote_image_urls(request: &Value) -> Vec<String> {
+        let Some(input) = request.get("input") else {
+            return Vec::new();
+        };
+        let inputs = if let Some(arr) = input.as_array() {
+            arr.as_slice()
+        } else {
+            std::slice::from_ref(input)
+        };
+        if inputs.len() > 128 {
+            return Vec::new();
+        }
+        let mut urls = Vec::new();
+        for item in inputs {
+            if let Some(images) = item.get("images").and_then(Value::as_array) {
+                if images.len() > 8 {
+                    continue;
+                }
+                for url in images.iter().filter_map(Value::as_str) {
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        urls.push(url.to_owned());
+                    }
+                }
+            }
+        }
+        urls
+    }
+
+    fn prepare(
+        frontend: &Self::Frontend,
+        request: Value,
+        prefetched: &HashMap<String, Result<Vec<u8>>>,
+    ) -> Result<Self::Prepared> {
+        prepare_request(
+            &frontend.codec,
+            frontend.max_dimension,
+            request,
+            &frontend.model_id,
+            false,
+            prefetched,
+        )
+    }
+
+    fn item_count(prepared: &Self::Prepared) -> usize {
+        prepared.items.len()
+    }
+
+    fn execute_batch(&mut self, batch: Vec<Self::Prepared>) -> Result<Vec<Result<Self::Output>>> {
+        if batch.len() == 1 {
+            let req = batch.into_iter().next().expect("single request");
+            return Ok(vec![execute_single(&mut self.model, req)]);
+        }
+        let mut results = Vec::with_capacity(batch.len());
+        let mut pending = batch.into_iter().peekable();
+        while let Some(first) = pending.next() {
+            let dimensions = first.dimensions;
+            let mut group = vec![first];
+            while pending
+                .peek()
+                .is_some_and(|next| next.dimensions == dimensions)
+            {
+                group.push(pending.next().unwrap());
+            }
+            if group.len() == 1 {
+                results.push(execute_single(&mut self.model, group.pop().unwrap()));
+                continue;
+            }
+            let flat_inputs: Vec<_> = group
+                .iter()
+                .flat_map(|req| {
+                    req.items
+                        .iter()
+                        .map(|p| (p.tokens.as_slice(), p.images.as_slice(), p.index.as_slice()))
+                })
+                .collect();
+            match self.model.embed_many(&flat_inputs, dimensions) {
+                Ok(vectors) => {
+                    let mut iter = vectors.into_iter();
+                    for req in group {
+                        let count = req.items.len();
+                        let tokens: usize = req.items.iter().map(|p| p.tokens.len()).sum();
+                        let slice: Vec<_> = iter.by_ref().take(count).collect();
+                        results.push(Ok(EmbeddingOutput {
+                            vectors: slice,
+                            tokens,
+                            base64: req.base64,
+                            model_id: req.model_id,
+                        }));
+                    }
+                }
+                Err(_) => {
+                    // Isolate failures per request when a coalesced batch errors.
+                    for req in group {
+                        results.push(execute_single(&mut self.model, req));
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    fn format_response(output: Self::Output) -> Value {
+        format_embedding_output(output)
     }
 }
+
 pub(crate) fn serve(settings: crate::ServerConfig) -> Result<()> {
-    crate::encoder_service::serve(settings, vec!["/v1/embeddings"], |settings| {
-        let (codec, model) = crate::server::startup::load_parallel(
-            || Codec::load(&settings.model_dir),
-            || {
-                Model::load(
-                    &settings.model_dir,
-                    LoadOptions {
-                        cuda_graph: settings.cuda_graph,
-                        verify_weights: settings.verify_weights,
-                        load_workers: settings.load_workers,
-                        ..Default::default()
-                    },
-                )
-            },
-        )?;
-        if &codec.hashes != model.frontend_assets() {
-            return Err("Embedding frontend changed during loading".into());
-        }
-        Ok(EmbeddingBackend {
-            codec,
-            model,
-            id: settings.model.clone(),
-        })
-    })
+    crate::encoder_service::serve::<EmbeddingExecutor, _>(
+        settings,
+        vec!["/v1/embeddings"],
+        |settings| {
+            let (codec, model) = crate::server::startup::load_parallel(
+                || Codec::load(&settings.model_dir),
+                || {
+                    Model::load(
+                        &settings.model_dir,
+                        LoadOptions {
+                            cuda_graph: settings.cuda_graph,
+                            verify_weights: settings.verify_weights,
+                            load_workers: settings.load_workers,
+                            ..Default::default()
+                        },
+                    )
+                },
+            )?;
+            if &codec.hashes != model.frontend_assets() {
+                return Err("Embedding frontend changed during loading".into());
+            }
+            let max_dimension = model.spec().dimension;
+            Ok((
+                EmbeddingFrontend {
+                    codec,
+                    model_id: settings.model.clone(),
+                    max_dimension,
+                },
+                EmbeddingExecutor { model },
+            ))
+        },
+    )
 }
 
 #[cfg(test)]

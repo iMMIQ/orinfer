@@ -59,10 +59,10 @@ fn delayed_packets_keep_utf8_tool_arguments_and_probability_records_in_order() {
     for response in [&mut inline, &mut pipelined] {
         for delta in response
             .parser
-            .finish(false, &json!("auto"), false)
+            .finish_typed(false, &json!("auto"), false)
             .unwrap()
         {
-            response.delta_scores(&delta);
+            response.delta_scores_typed(&delta, &codec);
         }
     }
     assert_eq!(inline.parser.message(), pipelined.parser.message());

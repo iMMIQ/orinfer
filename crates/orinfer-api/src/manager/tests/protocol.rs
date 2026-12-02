@@ -131,7 +131,7 @@ async fn streamed_response_owns_lease_and_budgets_until_disconnect() {
     fixture
         .manager
         .records
-        .lock()
+        .write()
         .await
         .get_mut("fixture:2b")
         .unwrap()
@@ -156,7 +156,7 @@ async fn streamed_response_owns_lease_and_budgets_until_disconnect() {
     let runner = fixture
         .manager
         .runners
-        .lock()
+        .read()
         .await
         .values()
         .next()
@@ -176,7 +176,7 @@ async fn streamed_response_owns_lease_and_budgets_until_disconnect() {
     assert_eq!(fixture.manager.body_memory.available_permits(), 512);
     assert_eq!(fixture.manager.budgets.lock().unwrap().requests, 0);
     fixture.manager.sweep().await;
-    assert!(fixture.manager.runners.lock().await.is_empty());
+    assert!(fixture.manager.runners.read().await.is_empty());
     fixture.assert_gpu_released().await;
 }
 
@@ -267,5 +267,86 @@ async fn proxy_preserves_sse_metadata_usage_and_worker_errors() {
     let response = http.post(&request).await;
     assert_eq!(response.status(), 400);
     assert_eq!(response.json::<Value>().await.unwrap(), error);
+    fixture.unload().await;
+}
+
+#[tokio::test]
+async fn manager_forwards_24mib_raw_audio_retry_after_metrics_and_fallbacks() {
+    let fixture = Fixture::new();
+    let http = Http::new(Arc::clone(&fixture.manager)).await;
+
+    // 24 MiB audio multipart upload must forward directly without base64 413 overflow.
+    let mut form_body = b"--boundary24\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nfixture:2b\r\n--boundary24\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\n".to_vec();
+    let audio_bytes = 24usize << 20;
+    form_body.resize(form_body.len() + audio_bytes, 0x55);
+    form_body.extend_from_slice(b"\r\n--boundary24--\r\n");
+    let expected_len = form_body.len();
+    let audio_resp = http
+        .client
+        .post(format!("{}/v1/audio/transcriptions", http.url))
+        .header("content-type", "multipart/form-data; boundary=boundary24")
+        .body(form_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(audio_resp.status(), 200);
+    let audio_json: Value = audio_resp.json().await.unwrap();
+    assert_eq!(audio_json["text"], "ok");
+    assert_eq!(audio_json["bytes"], expected_len);
+
+    // Retry-After header from worker 429 must be forwarded to clients.
+    fs::write(
+        fixture.root.join("response.json"),
+        serde_json::to_vec(&json!({
+            "status": 429,
+            "retry_after": 3,
+            "body": {"error": {"message": "busy", "type": "rate_limit_error", "code": "queue_full"}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let limited = http
+        .post(&json!({"model":"fixture:2b","messages":[{"role":"user","content":"hi"}]}))
+        .await;
+    assert_eq!(limited.status(), 429);
+    assert_eq!(limited.headers()["retry-after"], "3");
+
+    // Metrics, 404 JSON fallback, 405 JSON fallback, and x-request-id header.
+    let metrics = http
+        .client
+        .get(format!("{}/metrics", http.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(metrics.status(), 200);
+    let metrics_text = metrics.text().await.unwrap();
+    assert!(metrics_text.contains("orinfer_manager_loaded_models 1"));
+    assert!(metrics_text.contains("orinfer_requests_outcome_total"));
+
+    let missing = http
+        .client
+        .get(format!("{}/v1/nonexistent", http.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+    assert!(missing.headers().contains_key("x-request-id"));
+    assert_eq!(
+        missing.json::<Value>().await.unwrap()["error"]["code"],
+        "not_found"
+    );
+
+    let wrong_method = http
+        .client
+        .delete(format!("{}/v1/models", http.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_method.status(), 405);
+    assert_eq!(
+        wrong_method.json::<Value>().await.unwrap()["error"]["code"],
+        "method_not_allowed"
+    );
+
     fixture.unload().await;
 }

@@ -356,3 +356,45 @@ fn token_identity_controls_thinking_and_dsml_including_string_arguments() {
         json!({"path":argument})
     );
 }
+#[test]
+fn large_qwen_xml_and_json_calls_stream_incrementally_across_chunks() {
+    let payload = "line-0123456789abcdef\n".repeat(400);
+    let xml_call = format!(
+        "<tool_call>\n<function=read>\n<parameter=path>\n{payload}\n</parameter>\n<parameter=limit>\n42\n</parameter>\n</function>\n</tool_call>"
+    );
+    let json_args = serde_json::to_string(&json!({"path": payload, "limit": 42})).unwrap();
+    let json_call =
+        format!("<tool_call>{{\"name\":\"read\",\"arguments\":{json_args}}}</tool_call>");
+
+    for (raw, expected_path) in [(&xml_call, &payload), (&json_call, &payload)] {
+        let mut parser = Output::new(false, tools(), vec![], "large");
+        let mut streamed_args = String::new();
+        let mut chunk_events = 0usize;
+        for chunk in raw.as_bytes().chunks(37) {
+            let text = std::str::from_utf8(chunk).unwrap();
+            for delta in parser.push(text, false).unwrap() {
+                if let Some(calls) = delta["tool_calls"].as_array() {
+                    for call in calls {
+                        if let Some(arg) = call["function"]["arguments"].as_str()
+                            && !arg.is_empty()
+                        {
+                            chunk_events += 1;
+                            streamed_args.push_str(arg);
+                        }
+                    }
+                }
+            }
+        }
+        parser.finish(false, &json!("auto"), true).unwrap();
+        assert!(
+            chunk_events > 20,
+            "expected incremental streaming, got {chunk_events}"
+        );
+        assert_eq!(parser.calls.len(), 1);
+        assert_eq!(parser.calls[0]["function"]["name"], "read");
+        assert_eq!(parser.calls[0]["function"]["arguments"], streamed_args);
+        let parsed: Value = serde_json::from_str(&streamed_args).unwrap();
+        assert_eq!(parsed["path"], *expected_path);
+        assert_eq!(parsed["limit"], 42);
+    }
+}

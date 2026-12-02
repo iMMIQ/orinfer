@@ -5,7 +5,11 @@ use orinfer_engine::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    time::Instant,
+};
 use tokenizers::Tokenizer;
 type Result<T> = std::result::Result<T, String>;
 const PREFIX: &str = "<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n<|im_start|>user\n";
@@ -47,22 +51,44 @@ impl Codec {
             ids,
         })
     }
-    fn prepare(&self, instruction: &str, query: &str, document: &str) -> Result<Vec<u32>> {
-        let body = format!("<Instruct>: {instruction}\n<Query>: {query}\n<Document>: {document}");
-        let encoded = self
-            .tokenizer
-            .encode(body, false)
-            .map_err(|e| e.to_string())?;
-        if self.prefix.len() + encoded.len() + self.suffix.len() > self.context {
-            return Err("Reranking pair exceeds model context".into());
+    fn prepare_batch(
+        &self,
+        instruction: &str,
+        query: &str,
+        documents: &[Value],
+    ) -> Result<Vec<Vec<u32>>> {
+        let mut bodies = Vec::with_capacity(documents.len());
+        for doc in documents {
+            let document = document_text(doc)?;
+            bodies.push(format!(
+                "<Instruct>: {instruction}\n<Query>: {query}\n<Document>: {document}"
+            ));
         }
+        let encodings = self
+            .tokenizer
+            .encode_batch_fast(bodies, false)
+            .map_err(|e| e.to_string())?;
+        let mut inputs = Vec::with_capacity(encodings.len());
+        for encoded in encodings {
+            let total_len = self.prefix.len() + encoded.len() + self.suffix.len();
+            if total_len > self.context {
+                return Err("Reranking pair exceeds model context".into());
+            }
+            let mut ids = Vec::with_capacity(total_len);
+            ids.extend_from_slice(&self.prefix);
+            ids.extend_from_slice(encoded.get_ids());
+            ids.extend_from_slice(&self.suffix);
+            inputs.push(ids);
+        }
+        Ok(inputs)
+    }
+    #[cfg(test)]
+    fn prepare(&self, instruction: &str, query: &str, document: &str) -> Result<Vec<u32>> {
         Ok(self
-            .prefix
-            .iter()
-            .chain(encoded.get_ids())
-            .chain(&self.suffix)
-            .copied()
-            .collect())
+            .prepare_batch(instruction, query, &[json!(document)])?
+            .into_iter()
+            .next()
+            .expect("single prepared rerank"))
     }
 }
 #[derive(Deserialize)]
@@ -78,6 +104,18 @@ struct Request {
     top_n: Option<usize>,
     #[serde(default)]
     return_documents: bool,
+}
+struct PreparedRerank {
+    request: Request,
+    inputs: Vec<Vec<u32>>,
+    total_tokens: usize,
+    model_id: String,
+}
+struct RerankOutput {
+    request: Request,
+    scores: Vec<Score>,
+    total_tokens: usize,
+    model_id: String,
 }
 fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
 where
@@ -149,30 +187,37 @@ fn ranked(request: &Request, scores: &[Score]) -> Value {
         .collect();
     json!({"results":results})
 }
-fn response(
-    codec: &Codec,
-    model: &mut Model,
-    value: Value,
-    id: &str,
-) -> Result<(Value, Vec<Score>)> {
-    let request = request(value, id)?;
-    let inputs: Vec<_> = request
-        .documents
-        .iter()
-        .map(|doc| {
-            codec.prepare(
-                request.instruction.as_deref().unwrap_or(INSTRUCTION),
-                &request.query,
-                document_text(doc)?,
-            )
-        })
-        .collect::<Result<_>>()?;
-    let total: usize = inputs.iter().map(Vec::len).sum();
-    let scores = model.score_many(&inputs.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
-    let mut result = ranked(&request, &scores);
-    result["model"] = json!(id);
-    result["usage"] = json!({"prompt_tokens":total,"total_tokens":total});
-    Ok((result, scores))
+fn prepare_rerank(codec: &Codec, value: Value, id: &str) -> Result<PreparedRerank> {
+    let req = request(value, id)?;
+    let inputs = codec.prepare_batch(
+        req.instruction.as_deref().unwrap_or(INSTRUCTION),
+        &req.query,
+        &req.documents,
+    )?;
+    let total_tokens: usize = inputs.iter().map(Vec::len).sum();
+    Ok(PreparedRerank {
+        request: req,
+        inputs,
+        total_tokens,
+        model_id: id.to_owned(),
+    })
+}
+fn execute_single(model: &mut Model, prepared: PreparedRerank) -> Result<RerankOutput> {
+    let refs: Vec<&[u32]> = prepared.inputs.iter().map(Vec::as_slice).collect();
+    let scores = model.score_many(&refs)?;
+    Ok(RerankOutput {
+        request: prepared.request,
+        scores,
+        total_tokens: prepared.total_tokens,
+        model_id: prepared.model_id,
+    })
+}
+fn format_rerank_output(output: &RerankOutput) -> Value {
+    let mut result = ranked(&output.request, &output.scores);
+    result["model"] = json!(output.model_id);
+    result["usage"] =
+        json!({"prompt_tokens":output.total_tokens,"total_tokens":output.total_tokens});
+    result
 }
 fn load(root: &Path, options: LoadOptions) -> Result<(Codec, Model)> {
     let (codec, model) =
@@ -195,38 +240,99 @@ pub fn run_model(root: &Path, requests: &Path, options: LoadOptions) -> Result<V
         .unwrap_or("qwen3-reranker-0.6b")
         .to_owned();
     let started = Instant::now();
-    let (response, scores) = response(&codec, &mut model, request, &id)?;
+    let prepared = prepare_rerank(&codec, request, &id)?;
+    let output = execute_single(&mut model, prepared)?;
+    let response = format_rerank_output(&output);
     Ok(
-        json!({"response":response,"scores":scores,"inference_s":started.elapsed().as_secs_f64(),"load":model.statistics()}),
+        json!({"response":response,"scores":output.scores,"inference_s":started.elapsed().as_secs_f64(),"load":model.statistics()}),
     )
 }
-struct RerankingBackend {
+struct RerankFrontend {
     codec: Codec,
-    model: Model,
-    id: String,
+    model_id: String,
 }
-impl crate::encoder_service::Backend for RerankingBackend {
-    fn respond(&mut self, request: Value) -> Result<Value> {
-        response(&self.codec, &mut self.model, request, &self.id).map(|(value, _)| value)
+struct RerankExecutor {
+    model: Model,
+}
+impl crate::encoder_service::Pipeline for RerankExecutor {
+    type Frontend = RerankFrontend;
+    type Prepared = PreparedRerank;
+    type Output = RerankOutput;
+
+    fn prepare(
+        frontend: &Self::Frontend,
+        request: Value,
+        _prefetched: &HashMap<String, Result<Vec<u8>>>,
+    ) -> Result<Self::Prepared> {
+        prepare_rerank(&frontend.codec, request, &frontend.model_id)
+    }
+
+    fn item_count(prepared: &Self::Prepared) -> usize {
+        prepared.inputs.len()
+    }
+
+    fn execute_batch(&mut self, batch: Vec<Self::Prepared>) -> Result<Vec<Result<Self::Output>>> {
+        if batch.len() == 1 {
+            let prepared = batch.into_iter().next().expect("single rerank");
+            return Ok(vec![execute_single(&mut self.model, prepared)]);
+        }
+        let flat_refs: Vec<&[u32]> = batch
+            .iter()
+            .flat_map(|req| req.inputs.iter().map(Vec::as_slice))
+            .collect();
+        match self.model.score_many(&flat_refs) {
+            Ok(scores) => {
+                let mut iter = scores.into_iter();
+                let mut outputs = Vec::with_capacity(batch.len());
+                for req in batch {
+                    let count = req.inputs.len();
+                    let slice: Vec<_> = iter.by_ref().take(count).collect();
+                    outputs.push(Ok(RerankOutput {
+                        request: req.request,
+                        scores: slice,
+                        total_tokens: req.total_tokens,
+                        model_id: req.model_id,
+                    }));
+                }
+                Ok(outputs)
+            }
+            Err(_) => {
+                // Isolate per-request failures if the coalesced GPU batch errors.
+                Ok(batch
+                    .into_iter()
+                    .map(|req| execute_single(&mut self.model, req))
+                    .collect())
+            }
+        }
+    }
+
+    fn format_response(output: Self::Output) -> Value {
+        format_rerank_output(&output)
     }
 }
 pub(crate) fn serve(settings: crate::ServerConfig) -> Result<()> {
-    crate::encoder_service::serve(settings, vec!["/v1/rerank", "/rerank"], |settings| {
-        let (codec, model) = load(
-            &settings.model_dir,
-            LoadOptions {
-                cuda_graph: settings.cuda_graph,
-                verify_weights: settings.verify_weights,
-                load_workers: settings.load_workers,
-                ..Default::default()
-            },
-        )?;
-        Ok(RerankingBackend {
-            codec,
-            model,
-            id: settings.model.clone(),
-        })
-    })
+    crate::encoder_service::serve::<RerankExecutor, _>(
+        settings,
+        vec!["/v1/rerank", "/rerank"],
+        |settings| {
+            let (codec, model) = load(
+                &settings.model_dir,
+                LoadOptions {
+                    cuda_graph: settings.cuda_graph,
+                    verify_weights: settings.verify_weights,
+                    load_workers: settings.load_workers,
+                    ..Default::default()
+                },
+            )?;
+            Ok((
+                RerankFrontend {
+                    codec,
+                    model_id: settings.model.clone(),
+                },
+                RerankExecutor { model },
+            ))
+        },
+    )
 }
 
 #[cfg(test)]

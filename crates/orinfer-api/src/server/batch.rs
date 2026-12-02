@@ -232,7 +232,9 @@ async fn submit(
             .map_err(|_| "GPU worker disconnected")?;
         while let Some(event) = responses.recv().await {
             match event {
-                ModelEvent::Complete(body) => return Ok(body),
+                ModelEvent::Complete(bytes) => {
+                    return serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string());
+                }
                 ModelEvent::Failed(error) | ModelEvent::Unavailable(error) => return Err(error),
                 ModelEvent::Deadline(deadline) => return Err(deadline.message().into()),
                 ModelEvent::Chunk(_) => {}

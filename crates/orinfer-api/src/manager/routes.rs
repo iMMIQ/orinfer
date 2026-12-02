@@ -1,7 +1,7 @@
 use super::*;
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -9,10 +9,14 @@ use axum::{
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
-use std::future::IntoFuture;
+use std::{borrow::Cow, fmt::Write as _, future::IntoFuture};
 
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
-    crate::server::error(status, message)
+    crate::http::ApiError::from_status(status, message).into_response()
+}
+fn counted_error(manager: &Manager, status: StatusCode, message: impl Into<String>) -> Response {
+    manager.http_counters.observe_status(status);
+    error(status, message)
 }
 fn result(value: Result<Value>) -> Response {
     match value {
@@ -20,14 +24,46 @@ fn result(value: Result<Value>) -> Response {
         Err(e) => error(StatusCode::BAD_REQUEST, e),
     }
 }
-pub(super) fn authorized(headers: &HeaderMap) -> bool {
-    crate::server::bearer_authorized(crate::server::api_key().as_deref(), headers)
+pub(super) fn authorized(manager: &Manager, headers: &HeaderMap) -> bool {
+    crate::http::bearer_authorized(manager.api_key.as_deref(), headers)
 }
 async fn models(State(manager): State<Arc<Manager>>, headers: HeaderMap) -> Response {
-    if !authorized(&headers) {
-        return error(StatusCode::UNAUTHORIZED, "Invalid API key");
+    if !authorized(&manager, &headers) {
+        return counted_error(&manager, StatusCode::UNAUTHORIZED, "Invalid API key");
     }
-    Json(json!({"object":"list","data":manager.records.lock().await.keys().map(|name| json!({"id":name,"object":"model","owned_by":"orinfer","created":0})).collect::<Vec<_>>()})).into_response()
+    Json(json!({"object":"list","data":manager.records.read().await.keys().map(|name| json!({"id":name,"object":"model","owned_by":"orinfer","created":0})).collect::<Vec<_>>()})).into_response()
+}
+async fn metrics(State(manager): State<Arc<Manager>>) -> Response {
+    let runners: Vec<_> = manager.runners.read().await.values().cloned().collect();
+    let loaded = runners.len();
+    let active: usize = runners
+        .iter()
+        .map(|r| r.active.load(Ordering::Acquire))
+        .sum();
+    let (req_bytes, load_bytes) = {
+        let total = manager.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        (total.requests, total.loading)
+    };
+    let mut out = String::with_capacity(1024);
+    let _ = writeln!(out, "# TYPE orinfer_manager_loaded_models gauge");
+    let _ = writeln!(out, "orinfer_manager_loaded_models {loaded}");
+    let _ = writeln!(out, "# TYPE orinfer_manager_active_requests gauge");
+    let _ = writeln!(out, "orinfer_manager_active_requests {active}");
+    let _ = writeln!(out, "# TYPE orinfer_manager_request_budget_bytes gauge");
+    let _ = writeln!(out, "orinfer_manager_request_budget_bytes {req_bytes}");
+    let _ = writeln!(out, "# TYPE orinfer_manager_loading_budget_bytes gauge");
+    let _ = writeln!(out, "orinfer_manager_loading_budget_bytes {load_bytes}");
+    manager
+        .http_counters
+        .render(&mut out, "service=\"manager\"");
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        out,
+    )
+        .into_response()
 }
 async fn completions(
     State(manager): State<Arc<Manager>>,
@@ -42,7 +78,7 @@ async fn transcriptions(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    gateway_request(manager, headers, body, None, true, None).await
+    forward_transcriptions(manager, headers, body).await
 }
 async fn render(State(manager): State<Arc<Manager>>, headers: HeaderMap, body: Body) -> Response {
     gateway_request(
@@ -50,7 +86,6 @@ async fn render(State(manager): State<Arc<Manager>>, headers: HeaderMap, body: B
         headers,
         body,
         None,
-        false,
         Some("/v1/chat/completions/render"),
     )
     .await
@@ -61,11 +96,11 @@ async fn embeddings(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    gateway_request(manager, headers, body, None, false, Some("/v1/embeddings")).await
+    gateway_request(manager, headers, body, None, Some("/v1/embeddings")).await
 }
 
 async fn rerank(State(manager): State<Arc<Manager>>, headers: HeaderMap, body: Body) -> Response {
-    gateway_request(manager, headers, body, None, false, Some("/v1/rerank")).await
+    gateway_request(manager, headers, body, None, Some("/v1/rerank")).await
 }
 
 pub(super) async fn gateway(
@@ -74,170 +109,56 @@ pub(super) async fn gateway(
     body: Body,
     protocol: Option<ollama::Kind>,
 ) -> Response {
-    gateway_request(manager, headers, body, protocol, false, None).await
+    gateway_request(manager, headers, body, protocol, None).await
 }
 
-async fn gateway_request(
-    manager: Arc<Manager>,
-    headers: HeaderMap,
-    body: Body,
-    protocol: Option<ollama::Kind>,
-    transcription: bool,
-    scoring: Option<&str>,
-) -> Response {
-    if !authorized(&headers) {
-        return error(StatusCode::UNAUTHORIZED, "Invalid API key");
-    }
-    let Ok(slot) = Arc::clone(&manager.requests).try_acquire_owned() else {
-        return error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Global request queue is full",
-        );
-    };
-    let body_mib = manager.config.worker_options.request_body_mib;
-    let reserve = (body_mib * if transcription { 4 } else { 3 }) as u32;
-    let Ok(mut memory) = Arc::clone(&manager.body_memory)
-        .acquire_many_owned(reserve)
-        .await
-    else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "Service is stopping");
-    };
-    let bytes = match axum::body::to_bytes(body, body_mib << 20).await {
-        Ok(b) => b,
-        Err(e) => return error(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
-    };
-    let input_bytes = if transcription {
-        bytes.len().saturating_mul(4).div_ceil(3)
-    } else {
-        bytes.len()
-    };
-    let charge = input_bytes
-        .saturating_mul(3)
-        .div_ceil(1 << 20)
-        .clamp(1, reserve as usize) as u32;
-    drop(memory.split((reserve - charge) as usize));
-    let (mut request, transcription_plain) = if transcription {
-        let form = match crate::server::audio::multipart(&headers, bytes) {
-            Ok(v) => v,
-            Err(e) => return error(StatusCode::BAD_REQUEST, e),
-        };
-        match crate::server::audio::transcription_request(form).await {
-            Ok((request, plain)) => (request, Some(plain)),
-            Err(e) => return error(StatusCode::BAD_REQUEST, e),
-        }
-    } else {
-        match serde_json::from_slice::<Value>(&bytes) {
-            Ok(value) => (value, None),
-            Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()),
-        }
-    };
-    let native = if let Some(kind) = protocol {
-        match ollama::request::translate(&request, kind) {
-            Ok(mut native) => {
-                request = std::mem::take(&mut native.chat);
-                Some(native)
-            }
-            Err(e) => return error(StatusCode::BAD_REQUEST, e),
-        }
-    } else {
-        None
-    };
-    let Some(mut name) = request
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-    else {
-        return error(StatusCode::BAD_REQUEST, "model is required");
-    };
-    if protocol.is_some() {
-        name = ollama::resolve(&manager, &name).await;
-    }
-    let Some(record) = manager.records.lock().await.get(&name).cloned() else {
-        return error(StatusCode::NOT_FOUND, format!("Unknown model: {name}"));
-    };
-    if let Some(native) = &native {
-        if let Err(e) = native.validate(&record) {
-            return error(StatusCode::BAD_REQUEST, e);
-        }
-        if native.empty && native.keep_alive == Some(0) {
-            return match manager.stop(&name, false).await {
-                Ok(()) => ollama::response::lifecycle(
-                    protocol.unwrap(),
-                    &native.model,
-                    "unload",
-                    native.stream,
-                ),
-                Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, e),
-            };
-        }
-    }
-    let (mut lease, record) = match manager.acquire(&name).await {
-        Ok(value) => value,
-        Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, e),
-    };
-    if let Some(native) = &native {
-        // An omitted keep_alive resets the TTL to the deployment default, just
-        // as a subsequent Ollama request supersedes a previous keep_alive:0.
-        lease.0.keep_alive_s.store(
-            native.keep_alive.unwrap_or(manager.config.keep_alive_s),
-            Ordering::Relaxed,
-        );
-        if native.empty {
-            return ollama::response::lifecycle(
-                protocol.unwrap(),
-                &native.model,
-                "load",
-                native.stream,
-            );
-        }
-    }
-    if (scoring.is_none() || scoring == Some("/v1/chat/completions/render"))
-        && let Err(message) =
-            crate::server::defaults::merge(&mut request, &record.options.default_request_params)
-    {
-        return error(StatusCode::BAD_REQUEST, message);
-    }
-    request["model"] = json!(lease.0.model);
+#[derive(Deserialize)]
+struct RequestPeek<'a> {
+    #[serde(default, borrow)]
+    model: Option<Cow<'a, str>>,
+    #[serde(default)]
+    max_completion_tokens: Option<u64>,
+    #[serde(default)]
+    max_tokens: Option<u64>,
+}
+
+async fn reserve_request_budget(
+    manager: &Manager,
+    record: &ModelRecord,
+    max_output_tokens: Option<u64>,
+    input_bytes: usize,
+) -> Result<MemoryBudget> {
     let started = Instant::now();
-    if scoring != Some("/v1/chat/completions/render") {
-        loop {
-            match manager
-                .reserve_request_with_eviction(&record, &request, input_bytes)
-                .await
-            {
-                Ok(budget) => {
-                    lease.1 = Some(budget);
-                    break;
+    loop {
+        let notified = manager.state_notify.notified();
+        match manager
+            .reserve_request_with_eviction_tokens(record, max_output_tokens, input_bytes)
+            .await
+        {
+            Ok(budget) => return Ok(budget),
+            Err(message) => {
+                if !message.starts_with("Insufficient unified memory")
+                    || manager.stopping.load(Ordering::Acquire)
+                    || started.elapsed() >= Duration::from_secs(manager.config.load_timeout_s)
+                {
+                    return Err(message);
                 }
-                Err(message) => {
-                    if !message.starts_with("Insufficient unified memory")
-                        || manager.stopping.load(Ordering::Acquire)
-                        || started.elapsed() >= Duration::from_secs(manager.config.load_timeout_s)
-                    {
-                        return error(StatusCode::SERVICE_UNAVAILABLE, message);
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
                 }
             }
         }
     }
-    let mut upstream = lease
-        .0
-        .client
-        .post(format!(
-            "http://localhost{}",
-            scoring.unwrap_or("/v1/chat/completions")
-        ))
-        .json(&request);
-    for key in ["authorization", "x-request-id"] {
-        if let Some(value) = headers.get(key) {
-            upstream = upstream.header(key, value);
-        }
-    }
-    let response = match upstream.send().await {
-        Ok(r) => r,
-        Err(e) => return error(StatusCode::BAD_GATEWAY, e.to_string()),
-    };
+}
+
+fn stream_upstream_response(
+    response: reqwest::Response,
+    lease: Lease,
+    slot: tokio::sync::OwnedSemaphorePermit,
+    memory: tokio::sync::OwnedSemaphorePermit,
+    native_model: Option<String>,
+) -> Response {
     let status = response.status();
     let response_headers = response.headers().clone();
     // The response stream retains the model lease and memory permits. Dropping
@@ -253,20 +174,366 @@ async fn gateway_request(
     );
     let mut output = Response::new(Body::from_stream(stream));
     *output.status_mut() = status;
-    for name in ["content-type", "cache-control", "x-request-id"] {
+    for name in [
+        "content-type",
+        "cache-control",
+        "x-request-id",
+        "retry-after",
+    ] {
         if let Some(value) = response_headers.get(name) {
             output.headers_mut().insert(name, value.clone());
         }
     }
-    if let Some(plain) = transcription_plain {
-        return crate::server::audio::transcription_response(output, plain).await;
-    }
-    if let Some(native) = native {
-        output.extensions_mut().insert(ollama::response::Context {
-            model: native.model,
-        });
+    if let Some(model) = native_model {
+        output
+            .extensions_mut()
+            .insert(ollama::response::Context { model });
     }
     output
+}
+
+async fn peek_multipart_model(headers: &HeaderMap, bytes: &Bytes) -> Result<String> {
+    let mut form = crate::server::audio::multipart(headers, bytes.clone())?;
+    let mut model = None;
+    while let Some(field) = form.next_field().await.map_err(|e| e.to_string())? {
+        if field.name() == Some("model") {
+            let value = field.text().await.map_err(|e| e.to_string())?;
+            if value.is_empty() || value.len() > 256 {
+                return Err("model is required".into());
+            }
+            model = Some(value);
+            break;
+        }
+    }
+    model.ok_or_else(|| "model is required".into())
+}
+
+async fn rebuild_multipart_with_model(
+    headers: &HeaderMap,
+    bytes: Bytes,
+    target_model: &str,
+) -> Result<reqwest::multipart::Form> {
+    let mut form = crate::server::audio::multipart(headers, bytes)?;
+    let mut out = reqwest::multipart::Form::new();
+    while let Some(field) = form.next_field().await.map_err(|e| e.to_string())? {
+        let name = field
+            .name()
+            .ok_or("Unnamed transcription field")?
+            .to_owned();
+        if name == "model" {
+            let _ = field.bytes().await;
+            out = out.text("model", target_model.to_owned());
+        } else if name == "file" {
+            let file_name = field.file_name().unwrap_or("audio.wav").to_owned();
+            let mime = field.content_type().map(|m| m.to_string());
+            let data = field.bytes().await.map_err(|e| e.to_string())?;
+            let mut part = reqwest::multipart::Part::bytes(data.to_vec()).file_name(file_name);
+            if let Some(mime) = mime {
+                part = part.mime_str(&mime).map_err(|e| e.to_string())?;
+            }
+            out = out.part("file", part);
+        } else {
+            let value = field.text().await.map_err(|e| e.to_string())?;
+            out = out.text(name, value);
+        }
+    }
+    Ok(out)
+}
+
+/// Forward `/v1/audio/transcriptions` directly as raw multipart to the worker's
+/// `/v1/audio/transcriptions` route, eliminating base64 inflation (which caused
+/// 24 MiB audio uploads to exceed the 32 MiB JSON body limit with 413).
+async fn forward_transcriptions(manager: Arc<Manager>, headers: HeaderMap, body: Body) -> Response {
+    if !authorized(&manager, &headers) {
+        return counted_error(&manager, StatusCode::UNAUTHORIZED, "Invalid API key");
+    }
+    let Ok(slot) = Arc::clone(&manager.requests).try_acquire_owned() else {
+        return counted_error(
+            &manager,
+            StatusCode::TOO_MANY_REQUESTS,
+            "Global request queue is full",
+        );
+    };
+    let body_mib = manager.config.worker_options.request_body_mib;
+    let reserve = (body_mib * 2) as u32;
+    let Ok(mut memory) = Arc::clone(&manager.body_memory)
+        .acquire_many_owned(reserve)
+        .await
+    else {
+        return counted_error(
+            &manager,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Service is stopping",
+        );
+    };
+    let bytes = match axum::body::to_bytes(body, body_mib << 20).await {
+        Ok(b) => b,
+        Err(e) => return counted_error(&manager, StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
+    };
+    let input_bytes = bytes.len();
+    let charge = input_bytes
+        .saturating_mul(2)
+        .div_ceil(1 << 20)
+        .clamp(1, reserve as usize) as u32;
+    drop(memory.split((reserve - charge) as usize));
+    let name = match peek_multipart_model(&headers, &bytes).await {
+        Ok(name) => name,
+        Err(e) => return counted_error(&manager, StatusCode::BAD_REQUEST, e),
+    };
+    if !manager.records.read().await.contains_key(&name) {
+        return counted_error(
+            &manager,
+            StatusCode::NOT_FOUND,
+            format!("Unknown model: {name}"),
+        );
+    }
+    let (mut lease, record) = match manager.acquire(&name).await {
+        Ok(value) => value,
+        Err(e) => return counted_error(&manager, StatusCode::SERVICE_UNAVAILABLE, e),
+    };
+    match reserve_request_budget(&manager, &record, Some(8192), input_bytes).await {
+        Ok(budget) => lease.1 = Some(budget),
+        Err(message) => return counted_error(&manager, StatusCode::SERVICE_UNAVAILABLE, message),
+    }
+    let mut upstream = lease
+        .0
+        .client
+        .post("http://localhost/v1/audio/transcriptions");
+    for key in ["authorization", "x-request-id"] {
+        if let Some(value) = headers.get(key) {
+            upstream = upstream.header(key, value);
+        }
+    }
+    upstream = if name == lease.0.model {
+        if let Some(ct) = headers.get("content-type") {
+            upstream = upstream.header("content-type", ct);
+        }
+        upstream.body(bytes)
+    } else {
+        match rebuild_multipart_with_model(&headers, bytes, &lease.0.model).await {
+            Ok(form) => upstream.multipart(form),
+            Err(e) => return counted_error(&manager, StatusCode::BAD_REQUEST, e),
+        }
+    };
+    let response = match upstream.send().await {
+        Ok(r) => r,
+        Err(e) => return counted_error(&manager, StatusCode::BAD_GATEWAY, e.to_string()),
+    };
+    manager
+        .http_counters
+        .completed
+        .fetch_add(1, Ordering::Relaxed);
+    stream_upstream_response(response, lease, slot, memory, None)
+}
+
+async fn gateway_request(
+    manager: Arc<Manager>,
+    headers: HeaderMap,
+    body: Body,
+    protocol: Option<ollama::Kind>,
+    scoring: Option<&str>,
+) -> Response {
+    if !authorized(&manager, &headers) {
+        return counted_error(&manager, StatusCode::UNAUTHORIZED, "Invalid API key");
+    }
+    let Ok(slot) = Arc::clone(&manager.requests).try_acquire_owned() else {
+        return counted_error(
+            &manager,
+            StatusCode::TOO_MANY_REQUESTS,
+            "Global request queue is full",
+        );
+    };
+    let body_mib = manager.config.worker_options.request_body_mib;
+    let reserve = (body_mib * 3) as u32;
+    let Ok(mut memory) = Arc::clone(&manager.body_memory)
+        .acquire_many_owned(reserve)
+        .await
+    else {
+        return counted_error(
+            &manager,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Service is stopping",
+        );
+    };
+    let bytes = match axum::body::to_bytes(body, body_mib << 20).await {
+        Ok(b) => b,
+        Err(e) => return counted_error(&manager, StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
+    };
+    let input_bytes = bytes.len();
+    let charge = input_bytes
+        .saturating_mul(3)
+        .div_ceil(1 << 20)
+        .clamp(1, reserve as usize) as u32;
+    drop(memory.split((reserve - charge) as usize));
+
+    // Zero-parse fast path for OpenAI JSON routes: peek only routing & budget
+    // fields and forward original `Bytes` directly when no alias rewrite or
+    // deployment default merge is required.
+    if protocol.is_none() {
+        let peek: RequestPeek<'_> = match serde_json::from_slice(&bytes) {
+            Ok(p) => p,
+            Err(e) => return counted_error(&manager, StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let Some(name) = peek.model.as_deref() else {
+            return counted_error(&manager, StatusCode::BAD_REQUEST, "model is required");
+        };
+        let name = name.to_owned();
+        let peek_output = peek.max_completion_tokens.or(peek.max_tokens);
+        if !manager.records.read().await.contains_key(&name) {
+            return counted_error(
+                &manager,
+                StatusCode::NOT_FOUND,
+                format!("Unknown model: {name}"),
+            );
+        }
+        let (mut lease, record) = match manager.acquire(&name).await {
+            Ok(value) => value,
+            Err(e) => return counted_error(&manager, StatusCode::SERVICE_UNAVAILABLE, e),
+        };
+        let needs_defaults = (scoring.is_none() || scoring == Some("/v1/chat/completions/render"))
+            && !record.options.default_request_params.is_empty();
+        let needs_rewrite = name != lease.0.model;
+        let path = scoring.unwrap_or("/v1/chat/completions");
+        let mut upstream = lease.0.client.post(format!("http://localhost{path}"));
+        for key in ["authorization", "x-request-id"] {
+            if let Some(value) = headers.get(key) {
+                upstream = upstream.header(key, value);
+            }
+        }
+        let upstream = if !needs_defaults && !needs_rewrite {
+            if scoring != Some("/v1/chat/completions/render") {
+                match reserve_request_budget(&manager, &record, peek_output, input_bytes).await {
+                    Ok(budget) => lease.1 = Some(budget),
+                    Err(message) => {
+                        return counted_error(&manager, StatusCode::SERVICE_UNAVAILABLE, message);
+                    }
+                }
+            }
+            upstream
+                .header("content-type", "application/json")
+                .body(bytes)
+        } else {
+            let mut request: Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => return counted_error(&manager, StatusCode::BAD_REQUEST, e.to_string()),
+            };
+            drop(bytes);
+            if needs_defaults
+                && let Err(message) = crate::server::defaults::merge(
+                    &mut request,
+                    &record.options.default_request_params,
+                )
+            {
+                return counted_error(&manager, StatusCode::BAD_REQUEST, message);
+            }
+            request["model"] = json!(lease.0.model);
+            if scoring != Some("/v1/chat/completions/render") {
+                let output = request
+                    .get("max_completion_tokens")
+                    .or_else(|| request.get("max_tokens"))
+                    .and_then(Value::as_u64);
+                match reserve_request_budget(&manager, &record, output, input_bytes).await {
+                    Ok(budget) => lease.1 = Some(budget),
+                    Err(message) => {
+                        return counted_error(&manager, StatusCode::SERVICE_UNAVAILABLE, message);
+                    }
+                }
+            }
+            upstream.json(&request)
+        };
+        let response = match upstream.send().await {
+            Ok(r) => r,
+            Err(e) => return counted_error(&manager, StatusCode::BAD_GATEWAY, e.to_string()),
+        };
+        manager
+            .http_counters
+            .completed
+            .fetch_add(1, Ordering::Relaxed);
+        return stream_upstream_response(response, lease, slot, memory, None);
+    }
+
+    // Ollama native protocol path.
+    let kind = protocol.unwrap();
+    let raw_value: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(e) => return counted_error(&manager, StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    drop(bytes);
+    let mut native = match ollama::request::translate(raw_value, kind) {
+        Ok(native) => native,
+        Err(e) => return counted_error(&manager, StatusCode::BAD_REQUEST, e),
+    };
+    let mut request = std::mem::take(&mut native.chat);
+    let Some(name) = request
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return counted_error(&manager, StatusCode::BAD_REQUEST, "model is required");
+    };
+    let name = ollama::resolve(&manager, &name).await;
+    let Some(record) = manager.records.read().await.get(&name).cloned() else {
+        return counted_error(
+            &manager,
+            StatusCode::NOT_FOUND,
+            format!("Unknown model: {name}"),
+        );
+    };
+    if let Err(e) = native.validate(&record) {
+        return counted_error(&manager, StatusCode::BAD_REQUEST, e);
+    }
+    if native.empty && native.keep_alive == Some(0) {
+        return match manager.stop(&name, false).await {
+            Ok(()) => ollama::response::lifecycle(kind, &native.model, "unload", native.stream),
+            Err(e) => counted_error(&manager, StatusCode::SERVICE_UNAVAILABLE, e),
+        };
+    }
+    let (mut lease, record) = match manager.acquire(&name).await {
+        Ok(value) => value,
+        Err(e) => return counted_error(&manager, StatusCode::SERVICE_UNAVAILABLE, e),
+    };
+    // An omitted keep_alive resets the TTL to the deployment default, just
+    // as a subsequent Ollama request supersedes a previous keep_alive:0.
+    lease.0.keep_alive_s.store(
+        native.keep_alive.unwrap_or(manager.config.keep_alive_s),
+        Ordering::Relaxed,
+    );
+    if native.empty {
+        return ollama::response::lifecycle(kind, &native.model, "load", native.stream);
+    }
+    if let Err(message) =
+        crate::server::defaults::merge(&mut request, &record.options.default_request_params)
+    {
+        return counted_error(&manager, StatusCode::BAD_REQUEST, message);
+    }
+    request["model"] = json!(lease.0.model);
+    let output = request
+        .get("max_completion_tokens")
+        .or_else(|| request.get("max_tokens"))
+        .and_then(Value::as_u64);
+    match reserve_request_budget(&manager, &record, output, input_bytes).await {
+        Ok(budget) => lease.1 = Some(budget),
+        Err(message) => return counted_error(&manager, StatusCode::SERVICE_UNAVAILABLE, message),
+    }
+    let mut upstream = lease
+        .0
+        .client
+        .post("http://localhost/v1/chat/completions")
+        .json(&request);
+    for key in ["authorization", "x-request-id"] {
+        if let Some(value) = headers.get(key) {
+            upstream = upstream.header(key, value);
+        }
+    }
+    let response = match upstream.send().await {
+        Ok(r) => r,
+        Err(e) => return counted_error(&manager, StatusCode::BAD_GATEWAY, e.to_string()),
+    };
+    manager
+        .http_counters
+        .completed
+        .fetch_add(1, Ordering::Relaxed);
+    stream_upstream_response(response, lease, slot, memory, Some(native.model))
 }
 
 #[derive(Deserialize)]
@@ -289,13 +556,16 @@ async fn import(State(manager): State<Arc<Manager>>, Json(input): Json<Import>) 
         Ok(Err(e)) => return result(Err(e)),
         Err(e) => return result(Err(e.to_string())),
     };
-    let mut records = manager.records.lock().await;
-    let mut updated = records.clone();
-    updated.insert(record.name.clone(), record.clone());
-    if let Err(e) = registry::write(&manager.config.data_dir, &updated) {
+    let inserted = record.clone();
+    if let Err(e) = manager
+        .update_records(|updated| {
+            updated.insert(inserted.name.clone(), inserted);
+            Ok(())
+        })
+        .await
+    {
         return result(Err(e));
     }
-    *records = updated;
     result(Ok(json!(record)))
 }
 async fn pull_model(
@@ -311,13 +581,16 @@ async fn pull_model(
         Ok(Err(error)) => return result(Err(error)),
         Err(error) => return result(Err(error.to_string())),
     };
-    let mut records = manager.records.lock().await;
-    let mut updated = records.clone();
-    updated.insert(record.name.clone(), record.clone());
-    if let Err(error) = registry::write(&manager.config.data_dir, &updated) {
+    let inserted = record.clone();
+    if let Err(error) = manager
+        .update_records(|updated| {
+            updated.insert(inserted.name.clone(), inserted);
+            Ok(())
+        })
+        .await
+    {
         return result(Err(error));
     }
-    *records = updated;
     result(Ok(json!(record)))
 }
 #[derive(Deserialize)]
@@ -360,20 +633,23 @@ async fn remove(State(manager): State<Arc<Manager>>, Json(input): Json<Name>) ->
     if let Err(e) = manager.stop(&input.name, false).await {
         return result(Err(e));
     }
-    let mut records = manager.records.lock().await;
-    let mut updated = records.clone();
-    updated.remove(&input.name);
-    if let Err(e) = registry::write(&manager.config.data_dir, &updated) {
+    let name = input.name.clone();
+    if let Err(e) = manager
+        .update_records(|updated| {
+            updated.remove(&name);
+            Ok(())
+        })
+        .await
+    {
         return result(Err(e));
     }
-    *records = updated;
     result(Ok(json!({"removed":input.name})))
 }
 async fn show(State(manager): State<Arc<Manager>>, Query(input): Query<Name>) -> Response {
     result(
         manager
             .records
-            .lock()
+            .read()
             .await
             .get(&input.name)
             .map(|r| json!(r))
@@ -382,7 +658,7 @@ async fn show(State(manager): State<Arc<Manager>>, Query(input): Query<Name>) ->
 }
 async fn list(State(manager): State<Arc<Manager>>) -> Json<Value> {
     Json(json!(
-        manager.records.lock().await.values().collect::<Vec<_>>()
+        manager.records.read().await.values().collect::<Vec<_>>()
     ))
 }
 async fn ps(State(manager): State<Arc<Manager>>) -> Json<Value> {
@@ -400,7 +676,7 @@ fn log_lines() -> usize {
 }
 async fn logs(State(manager): State<Arc<Manager>>, Json(input): Json<Logs>) -> Response {
     use std::io::{Read, Seek, SeekFrom};
-    let record = manager.records.lock().await.get(&input.name).cloned();
+    let record = manager.records.read().await.get(&input.name).cloned();
     let Some(record) = record else {
         return result(Err("Unknown model".into()));
     };
@@ -408,7 +684,8 @@ async fn logs(State(manager): State<Arc<Manager>>, Json(input): Json<Logs>) -> R
         .directory
         .join(&runner_key(&record)[..16])
         .join("worker.log");
-    result((|| {
+    let tail = input.tail.min(10000);
+    let outcome = tokio::task::spawn_blocking(move || {
         let mut file = fs::File::open(file).map_err(|e| e.to_string())?;
         let length = file.metadata().map_err(|e| e.to_string())?.len();
         file.seek(SeekFrom::Start(length.saturating_sub(1 << 20)))
@@ -418,9 +695,13 @@ async fn logs(State(manager): State<Arc<Manager>>, Json(input): Json<Logs>) -> R
             .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&bytes);
-        let lines: Vec<_> = text.lines().rev().take(input.tail.min(10000)).collect();
+        let lines: Vec<_> = text.lines().rev().take(tail).collect();
         Ok(json!({"text":lines.into_iter().rev().collect::<Vec<_>>().join("\n")+"\n"}))
-    })())
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+    result(outcome)
 }
 
 #[derive(Deserialize)]
@@ -473,7 +754,7 @@ async fn batch(State(manager): State<Arc<Manager>>, Json(input): Json<Batch>) ->
         }
         let record = manager
             .records
-            .lock()
+            .read()
             .await
             .get(&input.name)
             .cloned()
@@ -486,19 +767,25 @@ async fn batch(State(manager): State<Arc<Manager>>, Json(input): Json<Batch>) ->
             .extend(input.options.clone());
         let options: WorkerOptions = serde_json::from_value(values).map_err(|e| e.to_string())?;
         options.settings(&record.name, &record.path)?.validate()?;
-        if manager.runners.lock().await.contains_key(&key) {
+        if manager.runners.read().await.contains_key(&key) {
             return Err("Model acquired by another request; retry the batch job".into());
         }
         manager.reserve_space(&record).await?;
         let directory = manager.directory.join(&key[..16]);
-        private_directory(&directory)?;
-        let log = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(directory.join("worker.log"))
-            .map_err(|e| e.to_string())?;
-        let report =
-            fs::File::create(directory.join("batch-report.json")).map_err(|e| e.to_string())?;
+        let prep_dir = directory.clone();
+        let (log, report) = tokio::task::spawn_blocking(move || -> Result<_> {
+            private_directory(&prep_dir)?;
+            let log = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(prep_dir.join("worker.log"))
+                .map_err(|e| e.to_string())?;
+            let report =
+                fs::File::create(prep_dir.join("batch-report.json")).map_err(|e| e.to_string())?;
+            Ok((log, report))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         let mut command = manager.command();
         command
             .arg("batch")
@@ -524,10 +811,12 @@ async fn batch(State(manager): State<Arc<Manager>>, Json(input): Json<Batch>) ->
         }
         let child = command.spawn().map_err(|e| e.to_string())?;
         let pid = child.id().ok_or("Batch worker did not start")?;
+        let pidfd = open_pidfd(pid);
         let runner = Arc::new(Runner {
             key: key.clone(),
             model: record.name,
             child: Mutex::new(child),
+            pidfd,
             client: reqwest::Client::new(),
             active: AtomicUsize::new(1),
             last_used: SyncMutex::new(Instant::now()),
@@ -537,10 +826,11 @@ async fn batch(State(manager): State<Arc<Manager>>, Json(input): Json<Batch>) ->
             directory,
             pid,
             batch: true,
+            notify: Arc::clone(&manager.state_notify),
         });
         manager
             .runners
-            .lock()
+            .write()
             .await
             .insert(key, Arc::clone(&runner));
         Ok(Lease(runner, None))
@@ -553,17 +843,19 @@ async fn batch(State(manager): State<Arc<Manager>>, Json(input): Json<Batch>) ->
             return result(Err(e));
         }
     };
-    let status = loop {
-        match lease.0.child.lock().await.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(e) => return result(Err(e.to_string())),
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    let status = match lease.0.child.lock().await.wait().await {
+        Ok(status) => status,
+        Err(e) => return result(Err(e.to_string())),
     };
-    let report = fs::read(lease.0.directory.join("batch-report.json"))
-        .map_err(|e| e.to_string())
-        .and_then(|raw| serde_json::from_slice::<Value>(&raw).map_err(|e| e.to_string()));
+    let report_path = lease.0.directory.join("batch-report.json");
+    let report = tokio::task::spawn_blocking(move || {
+        fs::read(report_path)
+            .map_err(|e| e.to_string())
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).map_err(|e| e.to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
     let _transition = manager.transition.acquire().await;
     if let Err(e) = manager.remove_runner(&lease.0).await {
         return result(Err(e));
@@ -582,6 +874,7 @@ pub(super) fn public_router(manager: Arc<Manager>) -> Router {
                 Json(json!({"status":"ready","service":"orinfer","lazy_loading":true}))
             }),
         )
+        .route("/metrics", get(metrics))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(completions))
         .route("/v1/chat/completions/render", post(render))
@@ -590,6 +883,12 @@ pub(super) fn public_router(manager: Arc<Manager>) -> Router {
         .route("/rerank", post(rerank))
         .route("/v1/audio/transcriptions", post(transcriptions))
         .merge(ollama::router())
+        .fallback(crate::http::not_found)
+        .method_not_allowed_fallback(crate::http::method_not_allowed)
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::new(AtomicU64::new(0)),
+            crate::http::request_id_middleware,
+        ))
         .with_state(manager)
 }
 
@@ -656,6 +955,7 @@ pub(super) async fn serve(manager: Arc<Manager>) -> Result<()> {
         result = &mut local_task => Err(format!("Control listener exited: {result:?}")),
     };
     manager.stopping.store(true, Ordering::Release);
+    manager.state_notify.notify_waiters();
     manager.requests.close();
     manager.body_memory.close();
     let _ = shutdown.send(true);
@@ -681,7 +981,7 @@ pub(super) async fn serve(manager: Arc<Manager>) -> Result<()> {
         .acquire()
         .await
         .map_err(|_| "Manager stopped")?;
-    let runners: Vec<_> = manager.runners.lock().await.values().cloned().collect();
+    let runners: Vec<_> = manager.runners.read().await.values().cloned().collect();
     for runner in runners {
         manager.remove_runner(&runner).await?;
     }

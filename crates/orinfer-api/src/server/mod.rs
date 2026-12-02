@@ -6,7 +6,7 @@ mod deadline;
 pub(crate) mod defaults;
 mod grammar;
 mod image;
-pub(crate) use image::{decode_rgb, load_source};
+pub(crate) use image::{decode_rgb, fetch_remote_url, load_source};
 pub(crate) mod lifecycle;
 pub(crate) mod listener;
 mod metrics;
@@ -20,7 +20,8 @@ mod token_boundary;
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State, rejection::JsonRejection},
+    body::Bytes,
+    extract::{DefaultBodyLimit, State, rejection::BytesRejection},
     http::{HeaderMap, StatusCode},
     response::{
         IntoResponse, Response,
@@ -64,6 +65,7 @@ struct Service {
     preparation: Arc<preparation::Pool>,
     limits: Limits,
     default_request_params: Arc<serde_json::Map<String, Value>>,
+    default_max_completion_tokens: usize,
     activity: Arc<continuous::Activity>,
 }
 struct Job {
@@ -81,7 +83,7 @@ struct Job {
 }
 enum ModelEvent {
     Chunk(String),
-    Complete(Value),
+    Complete(axum::body::Bytes),
     Failed(String),
     Unavailable(String),
     Deadline(deadline::Deadline),
@@ -118,13 +120,14 @@ pub fn run(settings: Settings) -> Result<()> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let result = runtime.block_on(serve(settings));
+    let result = runtime.block_on(serve_with_descriptor(settings, Some(descriptor)));
     // Dropping a runtime normally waits forever for cancelled blocking tasks.
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
     result
 }
 fn router(state: Service) -> Router {
     let limits = state.limits;
+    let ids = Arc::clone(&state.ids);
     Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics::endpoint))
@@ -150,23 +153,25 @@ fn router(state: Service) -> Router {
                 preparation::ingress,
             )),
         )
-        .fallback(|| async { error(StatusCode::NOT_FOUND, "Unknown API endpoint") })
-        .method_not_allowed_fallback(|| async {
-            error(StatusCode::METHOD_NOT_ALLOWED, "Unsupported HTTP method")
-        })
+        .fallback(crate::http::not_found)
+        .method_not_allowed_fallback(crate::http::method_not_allowed)
         .layer(DefaultBodyLimit::max(limits.request_body_mib * 1024 * 1024))
         .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            request_id,
+            ids,
+            crate::http::request_id_middleware,
         ))
         .with_state(state)
 }
+#[cfg(test)]
 async fn serve(settings: Settings) -> Result<()> {
+    serve_with_descriptor(settings, None).await
+}
+async fn serve_with_descriptor(settings: Settings, descriptor: Option<Value>) -> Result<()> {
     let started = Instant::now();
     let (listener, _socket_path) = listener::bind(&settings.listen)
         .await
         .map_err(|error| format!("Listener bind failed: {error}"))?;
-    let worker = startup::start(&settings).await?;
+    let worker = startup::start_with_descriptor(&settings, descriptor).await?;
     let state = worker.state.clone();
     let shutdown = Arc::clone(&worker.shutdown);
     let lifecycle = Arc::clone(&state.activity.lifecycle);
@@ -230,91 +235,23 @@ async fn serve(settings: Settings) -> Result<()> {
     result
 }
 pub(crate) fn api_key() -> Option<Arc<str>> {
-    std::env::var("ORINFER_API_KEY")
-        .ok()
-        .filter(|key| !key.is_empty())
-        .map(Into::into)
+    crate::http::api_key()
 }
 pub(crate) fn bearer_authorized(key: Option<&str>, headers: &HeaderMap) -> bool {
-    key.is_none_or(|key| {
-        headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-            == Some(key)
-    })
+    crate::http::bearer_authorized(key, headers)
 }
 fn authorized(state: &Service, headers: &HeaderMap) -> bool {
     bearer_authorized(state.api_key.as_deref(), headers)
 }
-async fn request_id(
-    State(state): State<Service>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    let serial = state.ids.fetch_add(1, Ordering::Relaxed);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let id = format!("req-{now:x}-{:x}-{serial:x}", std::process::id());
-    let mut response = next.run(request).await;
-    response
-        .headers_mut()
-        .insert("x-request-id", id.parse().unwrap());
-    response
-}
 pub(crate) fn error(status: StatusCode, message: impl Into<String>) -> Response {
-    let kind = match status {
-        StatusCode::UNAUTHORIZED => "authentication_error",
-        StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
-        StatusCode::INTERNAL_SERVER_ERROR | StatusCode::SERVICE_UNAVAILABLE => "server_error",
-        _ => "invalid_request_error",
-    };
-    let message = message.into();
-    let candidate = message.split("target type: ").nth(1).unwrap_or(&message);
-    let param = candidate
-        .split_once(": ")
-        .map(|(p, _)| p)
-        .filter(|p| {
-            !p.is_empty()
-                && p.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "_.[]".contains(c))
-        })
-        .or_else(|| {
-            ["unknown field `", "missing field `"]
-                .iter()
-                .find_map(|prefix| candidate.split_once(prefix)?.1.split_once('`').map(|p| p.0))
-        });
-    let code = match status {
-        StatusCode::BAD_REQUEST if message.contains("exceeds the context window") => {
-            "context_length_exceeded"
-        }
-        StatusCode::BAD_REQUEST => "invalid_request",
-        StatusCode::UNAUTHORIZED => "invalid_api_key",
-        StatusCode::TOO_MANY_REQUESTS => "queue_full",
-        StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
-        StatusCode::NOT_FOUND => "not_found",
-        StatusCode::METHOD_NOT_ALLOWED => "method_not_allowed",
-        _ => "server_error",
-    };
-    let mut response = (
-        status,
-        Json(json!({"error":{"message":message,"type":kind,"param":param,"code":code}})),
-    )
-        .into_response();
-    if status == StatusCode::TOO_MANY_REQUESTS {
-        response
-            .headers_mut()
-            .insert(axum::http::header::RETRY_AFTER, "1".parse().unwrap());
-    }
-    response
+    crate::http::ApiError::from_status(status, message).into_response()
+}
+fn counted_error(state: &Service, status: StatusCode, message: impl Into<String>) -> Response {
+    state.activity.http_counters.observe_status(status);
+    error(status, message)
 }
 async fn health(State(state): State<Service>) -> Response {
-    let output_limit = match defaults::validation_request(&state.default_request_params) {
-        Ok(request) => state.codec.max_tokens(&request),
-        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-    };
+    let output_limit = state.default_max_completion_tokens;
     (if state.activity.lifecycle.is_ready() { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, Json(
         json!({"status":state.activity.lifecycle.name(),"failure":state.activity.lifecycle.failure(),"model":state.model.as_ref(),"max_context":state.context,
         "frontend_assets":state.codec.asset_hashes,
@@ -323,7 +260,7 @@ async fn health(State(state): State<Service>) -> Response {
         "default_request_params":state.default_request_params.as_ref(),
         "image_preprocess_cache":state.preparation.images.statistics(),
         "preparation_statistics":state.preparation.statistics(),
-        "tokenization_cache":state.codec.boundary.as_ref().map(|b| b.cache_statistics()),
+        "tokenization_cache":state.codec.tokenization_cache_statistics(),
         "image_limits":{"history_tokens":state.vision.as_ref().map(|v|v.max_features),"tokens_per_image":state.vision.as_ref().and_then(|v|v.max_image_tokens),"request_body_mib":state.limits.request_body_mib},
         "chat_capabilities":{"streaming":true,"default_stream":state.default_request_params.get("stream").and_then(Value::as_bool).unwrap_or(false),"max_choices":1,
             "response_formats":["text","json_object","json_schema"],"constraint_backend":"llguidance",
@@ -347,55 +284,89 @@ async fn models(State(state): State<Service>, headers: HeaderMap) -> Response {
     }
     Json(json!({"object":"list","data":[{"id":state.model.as_ref(),"object":"model","created":0,"owned_by":"orinfer"}]})).into_response()
 }
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(value) = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let mime = value
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    mime == "application/json" || (mime.starts_with("application/") && mime.ends_with("+json"))
+}
 async fn completions(
     State(state): State<Service>,
     axum::Extension(admission): axum::Extension<preparation::Ingress>,
-    body: std::result::Result<Json<Value>, JsonRejection>,
+    request_id: Option<axum::Extension<crate::http::RequestId>>,
+    headers: HeaderMap,
+    body: std::result::Result<Bytes, BytesRejection>,
 ) -> Response {
-    prepare_chat(state, admission, body, false).await
+    prepare_chat(
+        state,
+        admission,
+        request_id.map(|r| r.0),
+        headers,
+        body,
+        false,
+    )
+    .await
 }
 async fn render(
     State(state): State<Service>,
     axum::Extension(admission): axum::Extension<preparation::Ingress>,
-    body: std::result::Result<Json<Value>, JsonRejection>,
+    request_id: Option<axum::Extension<crate::http::RequestId>>,
+    headers: HeaderMap,
+    body: std::result::Result<Bytes, BytesRejection>,
 ) -> Response {
-    prepare_chat(state, admission, body, true).await
+    prepare_chat(
+        state,
+        admission,
+        request_id.map(|r| r.0),
+        headers,
+        body,
+        true,
+    )
+    .await
 }
 async fn prepare_chat(
     state: Service,
     admission: preparation::Ingress,
-    body: std::result::Result<Json<Value>, JsonRejection>,
+    request_id: Option<crate::http::RequestId>,
+    headers: HeaderMap,
+    body: std::result::Result<Bytes, BytesRejection>,
     render: bool,
 ) -> Response {
-    let request = match body {
-        Ok(Json(mut v)) => {
-            if render {
-                match v.as_object_mut().and_then(|o| o.remove("return_mm_kwargs")) {
-                    None | Some(Value::Null | Value::Bool(false)) => {}
-                    _ => {
-                        return error(
-                            StatusCode::BAD_REQUEST,
-                            "return_mm_kwargs: Only false is supported; render returns token IDs without tensors",
-                        );
-                    }
-                }
-            }
-            match defaults::decode(v, &state.default_request_params) {
-                Ok(request) => request,
-                Err(e) => return error(StatusCode::BAD_REQUEST, e),
-            }
-        }
-        Err(e) => {
-            return error(
-                if e.status() == StatusCode::UNPROCESSABLE_ENTITY {
-                    StatusCode::BAD_REQUEST
-                } else {
-                    e.status()
-                },
-                e.body_text(),
-            );
-        }
+    if !is_json_content_type(&headers) {
+        return counted_error(
+            &state,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected request with `Content-Type: application/json`",
+        );
+    }
+    let bytes = match body {
+        Ok(b) => b,
+        Err(e) => return counted_error(&state, e.status(), e.body_text()),
     };
+    let request = match defaults::decode_bytes(&bytes, &state.default_request_params, render) {
+        Ok(request) => request,
+        Err(e) => return counted_error(&state, StatusCode::BAD_REQUEST, e),
+    };
+    drop(bytes);
+    prepare_chat_request(state, admission, request_id, request, Vec::new(), render).await
+}
+async fn prepare_chat_request(
+    state: Service,
+    admission: preparation::Ingress,
+    request_id: Option<crate::http::RequestId>,
+    request: chat::ChatRequest,
+    raw_audios: Vec<Option<Vec<u8>>>,
+    render: bool,
+) -> Response {
     let preparation::Ingress { slot, body } = admission;
     let estimate = preparation::request_memory(
         &request,
@@ -406,7 +377,8 @@ async fn prepare_chat(
     );
     let memory_mib = estimate.mib;
     if memory_mib as usize > state.limits.memory_mib {
-        return error(
+        return counted_error(
+            &state,
             StatusCode::BAD_REQUEST,
             "Request exceeds preprocessing memory budget",
         );
@@ -419,17 +391,35 @@ async fn prepare_chat(
     {
         Ok(permit) => permit,
         Err(_) => {
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Preprocessing memory unavailable",
-            );
+            state
+                .activity
+                .http_counters
+                .observe_status(StatusCode::SERVICE_UNAVAILABLE);
+            return crate::http::ApiError::service_unavailable("Preprocessing memory unavailable")
+                .into_response();
         }
     };
+    // Request bytes are now accounted under `state.preparation.memory`; release
+    // the 16-slot body parser permit early so other HTTP requests can parse.
+    drop(body);
     timing.memory_wait_s = waiting.elapsed().as_secs_f64();
+    // Fetch any remote HTTP(S) images asynchronously on Tokio before acquiring
+    // a blocking CPU preparation worker. Dropping the handler cancels fetches.
+    let prefetched_images = if state.vision.is_some() && request.model == state.model.as_ref() {
+        image::prefetch_remote_urls(&request.messages, request.image_processing.max_images).await
+    } else {
+        std::collections::HashMap::new()
+    };
     let waiting = Instant::now();
     let cpu = match Arc::clone(&state.preparation.workers).acquire_owned().await {
         Ok(permit) => permit,
-        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "Preprocessing unavailable"),
+        Err(_) => {
+            return counted_error(
+                &state,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Preprocessing unavailable",
+            );
+        }
     };
     timing.worker_wait_s = waiting.elapsed().as_secs_f64();
     let codec = Arc::clone(&state.codec);
@@ -443,9 +433,10 @@ async fn prepare_chat(
     let prepared = match tokio::task::spawn_blocking(move || {
         // Admission and memory belong to actual work, including after handler cancellation.
         let _cpu = cpu;
-        let _body = body;
         let mut preparation = estimate.context(flag);
         preparation.images = Some(image_cache);
+        preparation.prefetched_images = prefetched_images;
+        preparation.raw_audios = raw_audios;
         preparation.timing = timing;
         let started = Instant::now();
         let result = (|| -> Result<_> {
@@ -472,19 +463,30 @@ async fn prepare_chat(
     .await
     {
         Ok(Ok(prepared)) => prepared,
-        Ok(Err(e)) => return error(StatusCode::BAD_REQUEST, e),
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Ok(Err(e)) => return counted_error(&state, StatusCode::BAD_REQUEST, e),
+        Err(e) => {
+            state
+                .activity
+                .http_counters
+                .observe_status(StatusCode::INTERNAL_SERVER_ERROR);
+            return crate::http::ApiError::internal(e.to_string()).into_response();
+        }
     };
     let (prepared, slot, memory, timing) = prepared;
     let memory = Arc::new(memory);
     if !state.activity.lifecycle.is_ready() {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "GPU worker is not ready");
+        return counted_error(
+            &state,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GPU worker is not ready",
+        );
     }
     if render {
         return retain_output_memory(Json(json!({"model":state.model.as_ref(),"token_ids":prepared.input,"token_count":prepared.input.len(),"multimodal":!prepared.images.is_empty() || !prepared.audios.is_empty()})).into_response(), memory);
     }
     let Some(slot) = slot else {
-        return error(
+        return counted_error(
+            &state,
             StatusCode::INTERNAL_SERVER_ERROR,
             "Generation admission is missing",
         );
@@ -508,17 +510,26 @@ async fn prepare_chat(
         hint: None,
         shared_prefix: None,
     };
-    eprintln!(
-        "{}: preparation {}",
+    orinfer_engine::logging::log_async(format!(
+        "{} ({}): preparation {}",
         job.id,
-        serde_json::to_string(&timing).unwrap()
-    );
+        request_id.as_ref().map_or("-", |r| r.0.as_ref()),
+        serde_json::to_string(&timing).unwrap_or_default()
+    ));
     if let Err(e) = state.jobs.try_send(job) {
         return match e {
             mpsc::error::TrySendError::Full(_) => {
-                error(StatusCode::TOO_MANY_REQUESTS, "Request queue is full")
+                state
+                    .activity
+                    .http_counters
+                    .observe_status(StatusCode::TOO_MANY_REQUESTS);
+                crate::http::ApiError::queue_full("Request queue is full").into_response()
             }
-            _ => error(StatusCode::SERVICE_UNAVAILABLE, "GPU worker unavailable"),
+            _ => counted_error(
+                &state,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "GPU worker unavailable",
+            ),
         };
     }
     if stream {
@@ -542,8 +553,15 @@ async fn prepare_chat(
     } else {
         while let Some(event) = responses.recv().await {
             match event {
-                ModelEvent::Complete(response) => {
-                    return retain_output_memory(Json(response).into_response(), memory);
+                ModelEvent::Complete(bytes) => {
+                    return retain_output_memory(
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            bytes,
+                        )
+                            .into_response(),
+                        memory,
+                    );
                 }
                 ModelEvent::Failed(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
                 ModelEvent::Unavailable(e) => return error(StatusCode::SERVICE_UNAVAILABLE, e),
@@ -561,13 +579,6 @@ fn retain_output_memory(response: Response, memory: Arc<preparation::Lease>) -> 
         |(mut body, memory)| async move { body.next().await.map(|data| (data, (body, memory))) },
     );
     Response::from_parts(parts, axum::body::Body::from_stream(stream))
-}
-fn chunk(job: &Job, model: &str, delta: Value, finish: Option<&str>) -> Value {
-    let mut chunk = json!({"id":job.id,"object":"chat.completion.chunk","created":job.created,"model":model,"choices":[{"index":0,"delta":delta,"finish_reason":finish,"logprobs":null}]});
-    if job.prepared.include_usage {
-        chunk["usage"] = Value::Null;
-    }
-    chunk
 }
 async fn wait_worker(worker: &std::thread::JoinHandle<()>, timeout_ms: u64) -> bool {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
@@ -671,7 +682,7 @@ mod stream_tests {
         assert_ne!(payload, "[DONE]");
         assert!(stream_payload(Some(ModelEvent::Failed("fault".into()))).1);
         assert_eq!(
-            stream_payload(Some(ModelEvent::Complete(json!({})))).0,
+            stream_payload(Some(ModelEvent::Complete(axum::body::Bytes::new()))).0,
             "[DONE]"
         );
     }

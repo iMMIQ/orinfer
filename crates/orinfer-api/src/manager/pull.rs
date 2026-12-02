@@ -100,6 +100,27 @@ fn download(
             {
                 return Err("Download returned an unexpected byte range".into());
             }
+            let mut hasher = if hash.is_some() {
+                use sha2::Digest;
+                let mut h = sha2::Sha256::new();
+                if resume && offset > 0 {
+                    let mut existing = fs::File::open(&partial).map_err(|e| e.to_string())?;
+                    let mut buf = vec![0u8; 64 << 10];
+                    let mut remaining = offset;
+                    while remaining > 0 {
+                        let want = buf.len().min(remaining as usize);
+                        let n = existing.read(&mut buf[..want]).map_err(|e| e.to_string())?;
+                        if n == 0 {
+                            return Err("Partial download shrank during resume".into());
+                        }
+                        h.update(&buf[..n]);
+                        remaining -= n as u64;
+                    }
+                }
+                Some(h)
+            } else {
+                None
+            };
             let mut file = fs::OpenOptions::new()
                 .create(true)
                 .write(true)
@@ -107,16 +128,29 @@ fn download(
                 .truncate(!resume)
                 .open(&partial)
                 .map_err(|e| e.to_string())?;
-            std::io::copy(&mut response, &mut file).map_err(|e| e.to_string())?;
+            let mut buffer = vec![0u8; 64 << 10];
+            loop {
+                let n = response.read(&mut buffer).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                file.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
+                if let Some(h) = &mut hasher {
+                    use sha2::Digest;
+                    h.update(&buffer[..n]);
+                }
+            }
             file.sync_all().map_err(|e| e.to_string())?;
             if size.is_some_and(|n| file.metadata().map(|m| m.len() != n).unwrap_or(true)) {
                 return Err("Incomplete model download".into());
             }
-            if let Some(expected) = hash
-                && digest(&partial)? != expected
-            {
-                fs::remove_file(&partial).map_err(|e| e.to_string())?;
-                return Err("Model file hash mismatch".into());
+            if let Some(expected) = hash {
+                use sha2::Digest;
+                let actual = hex::encode(hasher.expect("hasher initialized").finalize());
+                if actual != expected {
+                    fs::remove_file(&partial).map_err(|e| e.to_string())?;
+                    return Err("Model file hash mismatch".into());
+                }
             }
             fs::rename(&partial, target).map_err(|e| e.to_string())?;
             Ok(())
@@ -265,9 +299,11 @@ pub(super) fn pull(data_dir: &Path, input: Pull) -> Result<ModelRecord> {
     let directory = data_dir.join("snapshots").join(key);
     fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
     let _lock = locked_file(&directory.join("download.lock"))?;
-    // Download the descriptor first, keeping retries and publication independent of loading.
+    // Download the descriptor first, then fetch remaining shards in parallel
+    // with bounded concurrency (up to 4 threads), keeping retries independent.
     files.sort_by_key(|f| (f.0 != "cache/model.json", f.0.clone()));
-    for (name, url, size, hash) in files {
+    let mut iter = files.into_iter();
+    if let Some((name, url, size, hash)) = iter.next() {
         eprintln!("PULL {} {name}", input.source);
         download(
             &client,
@@ -277,6 +313,45 @@ pub(super) fn pull(data_dir: &Path, input: Pull) -> Result<ModelRecord> {
             hash.as_deref(),
             token.as_deref(),
         )?;
+    }
+    let remaining: Vec<_> = iter.collect();
+    if !remaining.is_empty() {
+        let workers = remaining.len().min(4);
+        let queue = std::sync::Mutex::new(remaining.into_iter());
+        let first_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        let aborted = std::sync::atomic::AtomicBool::new(false);
+        let source_label = &input.source;
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while !aborted.load(std::sync::atomic::Ordering::Acquire) {
+                        let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                        let Some((name, url, size, hash)) = next else {
+                            break;
+                        };
+                        eprintln!("PULL {source_label} {name}");
+                        if let Err(err) = download(
+                            &client,
+                            &url,
+                            &directory.join(name),
+                            size,
+                            hash.as_deref(),
+                            token.as_deref(),
+                        ) {
+                            aborted.store(true, std::sync::atomic::Ordering::Release);
+                            let mut slot = first_error.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(err) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(err);
+        }
     }
     let descriptor: Value = serde_json::from_slice(
         &fs::read(directory.join("cache/model.json")).map_err(|e| e.to_string())?,

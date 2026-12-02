@@ -23,7 +23,8 @@ pub(super) fn decode(
     if bytes.is_empty() || bytes.len() > MAX_BYTES {
         return Err("Audio file must contain 1..24 MiB".into());
     }
-    context.checkpoint(bytes.len())?;
+    let bytes_len = bytes.len();
+    context.checkpoint(bytes_len)?;
     let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
     let mut hint = Hint::new();
     hint.with_extension(format_hint);
@@ -44,10 +45,16 @@ pub(super) fn decode(
         .as_ref()
         .and_then(|p| p.audio())
         .ok_or("Missing audio codec parameters")?;
+    let prealloc = track
+        .num_frames
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.min(bytes_len.saturating_mul(8)).min(4 * 1024 * 1024))
+        .filter(|&n| context.checkpoint(n.saturating_mul(4)).is_ok())
+        .unwrap_or(0);
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(parameters, &AudioDecoderOptions::default())
         .map_err(|e| format!("Audio decoder: {e}"))?;
-    let mut samples = Vec::new();
+    let mut samples = Vec::with_capacity(prealloc);
     let mut rate = None;
     let mut temporary = Vec::<f32>::new();
     while let Some(packet) = format
@@ -77,11 +84,15 @@ pub(super) fn decode(
         if samples.len() + temporary.len() / channels > current as usize * 1200 {
             return Err("ASR supports recordings up to 1200 seconds".into());
         }
-        samples.extend(
-            temporary
-                .chunks_exact(channels)
-                .map(|frame| frame.iter().sum::<f32>() / channels as f32),
-        );
+        if channels == 1 {
+            samples.extend_from_slice(&temporary);
+        } else {
+            samples.extend(
+                temporary
+                    .chunks_exact(channels)
+                    .map(|frame| frame.iter().sum::<f32>() / channels as f32),
+            );
+        }
     }
     let rate = rate.ok_or("Audio has no decoded samples")?;
     if samples.is_empty() || samples.iter().any(|v| !v.is_finite()) {
@@ -131,18 +142,26 @@ pub(super) fn messages(
                         return Err("ASR accepts one recording per request".into());
                     }
                     let audio = &part["input_audio"];
-                    let data = audio["data"]
-                        .as_str()
-                        .ok_or("input_audio.data requires base64 file bytes")?;
-                    if data.len() > MAX_BYTES.div_ceil(3) * 4 {
-                        return Err("Audio exceeds the file size limit".into());
-                    }
                     let format = audio["format"]
                         .as_str()
                         .ok_or("input_audio.format is required")?;
-                    let raw = STANDARD
-                        .decode(data)
-                        .map_err(|e| format!("Audio base64: {e}"))?;
+                    let raw = if let Some(index) = audio.get("raw_index").and_then(Value::as_u64) {
+                        preparation
+                            .raw_audios
+                            .get_mut(index as usize)
+                            .and_then(Option::take)
+                            .ok_or("Missing attached audio bytes")?
+                    } else {
+                        let data = audio["data"]
+                            .as_str()
+                            .ok_or("input_audio.data requires base64 file bytes")?;
+                        if data.len() > MAX_BYTES.div_ceil(3) * 4 {
+                            return Err("Audio exceeds the file size limit".into());
+                        }
+                        STANDARD
+                            .decode(data)
+                            .map_err(|e| format!("Audio base64: {e}"))?
+                    };
                     let pcm = decode(raw, format, preparation)?;
                     // Frame groups and final mel coexist during bounded reassembly.
                     preparation.checkpoint(pcm.len() * 4 + 128 * (pcm.len() / 160 + 100) * 8)?;
@@ -199,9 +218,9 @@ pub(crate) fn language(value: &str) -> Result<&'static str> {
         .ok_or_else(|| "Unsupported ASR language".into())
 }
 
-pub(crate) async fn transcription_request(
+async fn parse_transcription_form(
     mut form: multer::Multipart<'_>,
-) -> Result<(Value, bool)> {
+) -> Result<(std::collections::BTreeMap<String, String>, Vec<u8>, String)> {
     let mut fields = std::collections::BTreeMap::new();
     let mut file = None;
     while let Some(field) = form.next_field().await.map_err(|e| e.to_string())? {
@@ -222,7 +241,7 @@ pub(crate) async fn transcription_request(
             if bytes.is_empty() || bytes.len() > MAX_BYTES {
                 return Err("Audio file exceeds the 24 MiB limit".into());
             }
-            file = Some(json!({"data":STANDARD.encode(bytes),"format":format}));
+            file = Some((bytes.to_vec(), format));
         } else {
             if ![
                 "model",
@@ -246,11 +265,18 @@ pub(crate) async fn transcription_request(
             fields.insert(name, value);
         }
     }
+    let (bytes, format) = file.ok_or("file is required")?;
+    Ok((fields, bytes, format))
+}
+
+fn build_transcription_request(
+    mut fields: std::collections::BTreeMap<String, String>,
+    audio_part: Value,
+) -> Result<(Value, bool)> {
     let model = fields
         .remove("model")
         .filter(|s| !s.is_empty())
         .ok_or("model is required")?;
-    let file = file.ok_or("file is required")?;
     let text = match fields
         .remove("response_format")
         .as_deref()
@@ -266,7 +292,7 @@ pub(crate) async fn transcription_request(
                 .into(),
         );
     }
-    let mut request = json!({"model":model,"messages":[{"role":"system","content":fields.remove("prompt").unwrap_or_default()},{"role":"user","content":[{"type":"input_audio","input_audio":file}]}],"enable_thinking":false,"stream":false,"max_completion_tokens":8192});
+    let mut request = json!({"model":model,"messages":[{"role":"system","content":fields.remove("prompt").unwrap_or_default()},{"role":"user","content":[{"type":"input_audio","input_audio":audio_part}]}],"enable_thinking":false,"stream":false,"max_completion_tokens":8192});
     if let Some(value) = fields.remove("language") {
         request["asr_language"] = json!(language(&value)?);
     }
@@ -278,6 +304,22 @@ pub(crate) async fn transcription_request(
         request["temperature"] = json!(temperature);
     }
     Ok((request, text))
+}
+
+#[cfg(test)]
+pub(crate) async fn transcription_request(form: multer::Multipart<'_>) -> Result<(Value, bool)> {
+    let (fields, bytes, format) = parse_transcription_form(form).await?;
+    build_transcription_request(
+        fields,
+        json!({"data": STANDARD.encode(bytes), "format": format}),
+    )
+}
+
+async fn transcription_request_raw(form: multer::Multipart<'_>) -> Result<(Value, Vec<u8>, bool)> {
+    let (fields, bytes, format) = parse_transcription_form(form).await?;
+    let (request, plain) =
+        build_transcription_request(fields, json!({"raw_index": 0, "format": format}))?;
+    Ok((request, bytes, plain))
 }
 
 pub(crate) async fn transcription_response(
@@ -341,25 +383,40 @@ pub(crate) fn multipart(
 pub(super) async fn transcriptions(
     axum::extract::State(state): axum::extract::State<super::Service>,
     axum::Extension(admission): axum::Extension<super::preparation::Ingress>,
+    request_id: Option<axum::Extension<crate::http::RequestId>>,
     headers: axum::http::HeaderMap,
     body: axum::body::Body,
 ) -> axum::response::Response {
-    let bytes = match axum::body::to_bytes(body, 32 << 20).await {
+    let limit = state.limits.request_body_mib << 20;
+    let bytes = match axum::body::to_bytes(body, limit).await {
         Ok(v) => v,
-        Err(e) => return super::error(axum::http::StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
+        Err(e) => {
+            return super::counted_error(
+                &state,
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                e.to_string(),
+            );
+        }
     };
     let form = match multipart(&headers, bytes) {
         Ok(v) => v,
-        Err(e) => return super::error(axum::http::StatusCode::BAD_REQUEST, e),
+        Err(e) => return super::counted_error(&state, axum::http::StatusCode::BAD_REQUEST, e),
     };
-    let (request, plain) = match transcription_request(form).await {
+    let (raw_request, raw_audio, plain) = match transcription_request_raw(form).await {
         Ok(v) => v,
-        Err(e) => return super::error(axum::http::StatusCode::BAD_REQUEST, e),
+        Err(e) => return super::counted_error(&state, axum::http::StatusCode::BAD_REQUEST, e),
     };
-    let response = super::completions(
-        axum::extract::State(state),
-        axum::Extension(admission),
-        Ok(axum::Json(request)),
+    let request = match super::defaults::decode(raw_request, &state.default_request_params) {
+        Ok(v) => v,
+        Err(e) => return super::counted_error(&state, axum::http::StatusCode::BAD_REQUEST, e),
+    };
+    let response = super::prepare_chat_request(
+        state,
+        admission,
+        request_id.map(|r| r.0),
+        request,
+        vec![Some(raw_audio)],
+        false,
     )
     .await;
     transcription_response(response, plain).await
@@ -569,5 +626,27 @@ mod tests {
             truncated.status(),
             axum::http::StatusCode::UNPROCESSABLE_ENTITY
         );
+    }
+    #[tokio::test]
+    async fn raw_transcription_skips_base64_and_preserves_audio_bytes() {
+        let payload = wav(16000, 1, &[1000, -1000, 2000, -2000]);
+        let mut body = b"--asr\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nspeech\r\n--asr\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\n".to_vec();
+        body.extend_from_slice(&payload);
+        body.extend_from_slice(b"\r\n--asr--\r\n");
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "content-type",
+            "multipart/form-data; boundary=asr".parse().unwrap(),
+        );
+        let (req, raw, plain) =
+            transcription_request_raw(multipart(&headers, body.into()).unwrap())
+                .await
+                .unwrap();
+        assert!(!plain);
+        assert_eq!(raw, payload);
+        let part = &req["messages"][1]["content"][0]["input_audio"];
+        assert_eq!(part["raw_index"], 0);
+        assert!(part.get("data").is_none());
+        assert_eq!(part["format"], "wav");
     }
 }

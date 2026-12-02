@@ -20,7 +20,7 @@ pub(super) enum Kind {
 }
 
 pub(super) async fn resolve(manager: &Manager, name: &str) -> String {
-    let records = manager.records.lock().await;
+    let records = manager.records.read().await;
     if records.contains_key(name) {
         return name.into();
     }

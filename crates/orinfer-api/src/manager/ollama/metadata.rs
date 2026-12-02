@@ -7,18 +7,21 @@ use axum::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn denied(headers: &HeaderMap) -> Option<Response> {
-    (!routes::authorized(headers))
+fn denied(manager: &Manager, headers: &HeaderMap) -> Option<Response> {
+    (!routes::authorized(manager, headers))
         .then(|| response::error(StatusCode::UNAUTHORIZED, "Invalid API key"))
 }
-pub(super) async fn version(headers: HeaderMap) -> Response {
-    if let Some(e) = denied(&headers) {
+pub(super) async fn version(State(manager): State<Arc<Manager>>, headers: HeaderMap) -> Response {
+    if let Some(e) = denied(&manager, &headers) {
         return e;
     }
     Json(json!({"version":env!("CARGO_PKG_VERSION"),"server":"orinfer"})).into_response()
 }
-pub(super) async fn unsupported(headers: HeaderMap) -> Response {
-    if let Some(e) = denied(&headers) {
+pub(super) async fn unsupported(
+    State(manager): State<Arc<Manager>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(e) = denied(&manager, &headers) {
         return e;
     }
     response::error(
@@ -37,12 +40,30 @@ fn details(record: &ModelRecord) -> Value {
     json!({"format":"safetensors","family":record.architecture,"families":[record.architecture]})
 }
 pub(super) async fn tags(State(manager): State<Arc<Manager>>, headers: HeaderMap) -> Response {
-    if let Some(e) = denied(&headers) {
+    if let Some(e) = denied(&manager, &headers) {
         return e;
     }
-    let models:Vec<_>=manager.records.lock().await.values().map(|r| json!({
-        "name":r.name,"model":r.name,"modified_at":modified(r),"size":r.weight_bytes,"digest":r.identity,"details":details(r)
-    })).collect();
+    let snapshot: Vec<ModelRecord> = manager.records.read().await.values().cloned().collect();
+    let models = match tokio::task::spawn_blocking(move || {
+        snapshot
+            .iter()
+            .map(|r| {
+                json!({
+                    "name":r.name,
+                    "model":r.name,
+                    "modified_at":modified(r),
+                    "size":r.weight_bytes,
+                    "digest":r.identity,
+                    "details":details(r)
+                })
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    {
+        Ok(models) => models,
+        Err(e) => return response::error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
     Json(json!({"models":models})).into_response()
 }
 fn input(
@@ -57,7 +78,7 @@ pub(super) async fn show(
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    if let Some(e) = denied(&headers) {
+    if let Some(e) = denied(&manager, &headers) {
         return e;
     }
     let value = match input(body) {
@@ -72,7 +93,7 @@ pub(super) async fn show(
         return response::error(StatusCode::BAD_REQUEST, "model is required");
     };
     let name = resolve(&manager, name).await;
-    let Some(record) = manager.records.lock().await.get(&name).cloned() else {
+    let Some(record) = manager.records.read().await.get(&name).cloned() else {
         return response::error(StatusCode::NOT_FOUND, format!("Unknown model: {name}"));
     };
     match tokio::task::spawn_blocking(move || show_record(&record)).await {
@@ -125,11 +146,11 @@ fn show_record(record: &ModelRecord) -> Result<Value> {
     )
 }
 pub(super) async fn ps(State(manager): State<Arc<Manager>>, headers: HeaderMap) -> Response {
-    if let Some(e) = denied(&headers) {
+    if let Some(e) = denied(&manager, &headers) {
         return e;
     }
-    let runners: Vec<_> = manager.runners.lock().await.values().cloned().collect();
-    let records = manager.records.lock().await;
+    let runners: Vec<_> = manager.runners.read().await.values().cloned().collect();
+    let records = manager.records.read().await;
     let models: Vec<_> = runners.iter().filter_map(|runner| {
         if runner.loading.load(Ordering::Acquire) { return None; }
         let record = records.values().find(|r| runner_key(r) == runner.key)?;
@@ -155,7 +176,7 @@ pub(super) async fn copy(
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    if let Some(e) = denied(&headers) {
+    if let Some(e) = denied(&manager, &headers) {
         return e;
     }
     let value = match input(body) {
@@ -174,25 +195,29 @@ pub(super) async fn copy(
         return response::error(StatusCode::BAD_REQUEST, e);
     }
     let source = resolve(&manager, source).await;
-    let mut records = manager.records.lock().await;
-    let Some(mut record) = records.get(&source).cloned() else {
-        return response::error(StatusCode::NOT_FOUND, format!("Unknown model: {source}"));
-    };
-    record.name = destination.into();
-    let mut updated = records.clone();
-    updated.insert(destination.into(), record);
-    if let Err(e) = registry::write(&manager.config.data_dir, &updated) {
-        return response::error(StatusCode::INTERNAL_SERVER_ERROR, e);
+    let destination = destination.to_owned();
+    let outcome = manager
+        .update_records(|updated| {
+            let Some(mut record) = updated.get(&source).cloned() else {
+                return Ok(false);
+            };
+            record.name = destination.clone();
+            updated.insert(destination, record);
+            Ok(true)
+        })
+        .await;
+    match outcome {
+        Ok(true) => StatusCode::OK.into_response(),
+        Ok(false) => response::error(StatusCode::NOT_FOUND, format!("Unknown model: {source}")),
+        Err(e) => response::error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
-    *records = updated;
-    StatusCode::OK.into_response()
 }
 pub(super) async fn delete(
     State(manager): State<Arc<Manager>>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    if let Some(e) = denied(&headers) {
+    if let Some(e) = denied(&manager, &headers) {
         return e;
     }
     let value = match input(body) {
@@ -207,18 +232,20 @@ pub(super) async fn delete(
         return response::error(StatusCode::BAD_REQUEST, "model is required");
     };
     let name = resolve(&manager, name).await;
-    if !manager.records.lock().await.contains_key(&name) {
+    if !manager.records.read().await.contains_key(&name) {
         return response::error(StatusCode::NOT_FOUND, format!("Unknown model: {name}"));
     }
     if let Err(e) = manager.stop(&name, false).await {
         return response::error(StatusCode::SERVICE_UNAVAILABLE, e);
     }
-    let mut records = manager.records.lock().await;
-    let mut updated = records.clone();
-    updated.remove(&name);
-    if let Err(e) = registry::write(&manager.config.data_dir, &updated) {
+    if let Err(e) = manager
+        .update_records(|updated| {
+            updated.remove(&name);
+            Ok(())
+        })
+        .await
+    {
         return response::error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
-    *records = updated;
     StatusCode::OK.into_response()
 }

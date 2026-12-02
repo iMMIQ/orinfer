@@ -12,7 +12,7 @@ async fn cancellation_while_waiting_for_startup_serialization_never_spawns_a_wor
     drop(transition);
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(fixture.starts(), 0);
-    assert!(fixture.manager.runners.lock().await.is_empty());
+    assert!(fixture.manager.runners.read().await.is_empty());
 }
 
 #[tokio::test]
@@ -51,15 +51,15 @@ async fn expired_idle_timestamp_cannot_unload_a_new_active_request() {
     *runner.last_used.lock().unwrap() = Instant::now() - Duration::from_secs(60);
     let fresh = fixture.manager.acquire("fixture:2b").await.unwrap().0;
     fixture.manager.sweep().await;
-    assert_eq!(fixture.manager.runners.lock().await.len(), 1);
+    assert_eq!(fixture.manager.runners.read().await.len(), 1);
     assert_eq!(fresh.0.pid, runner.pid);
     drop(fresh);
     assert!(runner.last_used.lock().unwrap().elapsed() < Duration::from_secs(1));
     fixture.manager.sweep().await;
-    assert_eq!(fixture.manager.runners.lock().await.len(), 1);
+    assert_eq!(fixture.manager.runners.read().await.len(), 1);
     *runner.last_used.lock().unwrap() = Instant::now() - Duration::from_secs(60);
     fixture.manager.sweep().await;
-    assert!(fixture.manager.runners.lock().await.is_empty());
+    assert!(fixture.manager.runners.read().await.is_empty());
     fixture.assert_gpu_released().await;
 }
 
@@ -98,7 +98,7 @@ async fn concurrent_startup_failure_is_shared_and_later_retry_recovers() {
         .collect();
     assert!(errors.iter().all(|message| message == &errors[0]));
     assert_eq!(fixture.starts(), 1);
-    assert!(fixture.manager.runners.lock().await.is_empty());
+    assert!(fixture.manager.runners.read().await.is_empty());
     fixture.assert_gpu_released().await;
     fs::remove_file(fixture.root.join("fail_start")).unwrap();
     for (at, _) in fixture.manager.failures.lock().await.values_mut() {
@@ -127,12 +127,12 @@ async fn memory_pressure_evicts_oldest_idle_worker_and_preserves_active_worker()
     let key = second.0.key.clone();
     drop(second);
     let third = fixture.manager.acquire("third").await.unwrap().0;
-    assert!(!fixture.manager.runners.lock().await.contains_key(&key));
+    assert!(!fixture.manager.runners.read().await.contains_key(&key));
     assert!(
         fixture
             .manager
             .runners
-            .lock()
+            .read()
             .await
             .contains_key(&first.0.key)
     );
@@ -142,7 +142,7 @@ async fn memory_pressure_evicts_oldest_idle_worker_and_preserves_active_worker()
         fixture
             .manager
             .runners
-            .lock()
+            .read()
             .await
             .contains_key(&third.0.key)
     );
@@ -173,7 +173,7 @@ async fn capacity_eviction_uses_idle_lru_order() {
         !fixture
             .manager
             .runners
-            .lock()
+            .read()
             .await
             .contains_key(&oldest.key)
     );
@@ -181,7 +181,7 @@ async fn capacity_eviction_uses_idle_lru_order() {
         fixture
             .manager
             .runners
-            .lock()
+            .read()
             .await
             .contains_key(&newest.key)
     );
@@ -233,7 +233,7 @@ async fn graceful_stop_drains_active_requests_before_unloading() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(fixture.manager.runners.lock().await.is_empty());
+    assert!(fixture.manager.runners.read().await.is_empty());
     fixture.assert_gpu_released().await;
 }
 
@@ -323,7 +323,7 @@ async fn request_memory_pressure_evicts_idle_workers_even_with_forever_keep_aliv
     );
     assert!(victim.child.lock().await.try_wait().unwrap().is_some());
     assert!(active.0.child.lock().await.try_wait().unwrap().is_none());
-    assert_eq!(fixture.manager.runners.lock().await.len(), 1);
+    assert_eq!(fixture.manager.runners.read().await.len(), 1);
     assert_eq!(fixture.manager.budgets.lock().unwrap().requests, 0);
     drop(active);
     fixture.unload().await;
@@ -340,6 +340,7 @@ async fn pending_load_reservations_prevent_double_promising_memory_and_release_o
         bytes: reserved,
         kind: BudgetKind::Loading,
         total: Arc::clone(&fixture.manager.budgets),
+        notify: Arc::clone(&fixture.manager.state_notify),
     };
     assert!(
         fixture

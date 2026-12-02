@@ -9,9 +9,9 @@ static LIVE_MODEL_WORKERS: AtomicUsize = AtomicUsize::new(0);
 pub fn has_live_model_workers() -> bool {
     LIVE_MODEL_WORKERS.load(Ordering::Acquire) != 0
 }
-struct WorkerLifetime;
+pub(crate) struct WorkerLifetime;
 impl WorkerLifetime {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         LIVE_MODEL_WORKERS.fetch_add(1, Ordering::AcqRel);
         Self
     }
@@ -42,10 +42,21 @@ impl Worker {
 }
 
 pub(super) async fn start(settings: &Settings) -> Result<Worker> {
-    let descriptor: Value = serde_json::from_slice(
-        &std::fs::read(settings.model_dir.join("cache/model.json")).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    start_with_descriptor(settings, None).await
+}
+
+pub(super) async fn start_with_descriptor(
+    settings: &Settings,
+    descriptor: Option<Value>,
+) -> Result<Worker> {
+    let descriptor = match descriptor {
+        Some(value) => value,
+        None => serde_json::from_slice(
+            &std::fs::read(settings.model_dir.join("cache/model.json"))
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?,
+    };
     validate_shutdown_environment(
         descriptor["metadata"]["target"]
             .as_str()
@@ -70,6 +81,7 @@ pub(super) async fn start(settings: &Settings) -> Result<Worker> {
     let worker_activity = Arc::clone(&activity);
     let worker_lifecycle = Arc::clone(&lifecycle);
     let limits = settings.limits;
+    let runtime_handle = tokio::runtime::Handle::current();
     let worker_lifetime = WorkerLifetime::new();
     let worker = std::thread::Builder::new()
         .name("orinfer-gpu".into())
@@ -82,7 +94,8 @@ pub(super) async fn start(settings: &Settings) -> Result<Worker> {
                     let ((worker_codec, frontend_s), loaded) = load_parallel(
                         || {
                             let at = Instant::now();
-                            load_frontend(&settings).map(|codec| (codec, at.elapsed().as_secs_f64()))
+                            load_frontend(&settings, descriptor)
+                                .map(|codec| (codec, at.elapsed().as_secs_f64()))
                         },
                         || load_model(&settings),
                     )?;
@@ -132,11 +145,14 @@ pub(super) async fn start(settings: &Settings) -> Result<Worker> {
                             continuous::worker(
                                 &mut loaded.model,
                                 receiver,
-                                &worker_codec,
-                                &worker_model,
+                                continuous::WorkerContext {
+                                    codec: Arc::clone(&worker_codec),
+                                    model_id: Arc::clone(&worker_model),
+                                    activity: Arc::clone(&worker_activity),
+                                    runtime: Some(runtime_handle),
+                                },
                                 &worker_shutdown,
                                 scheduler,
-                                &worker_activity,
                             );
                         }
                     }
@@ -170,6 +186,8 @@ pub(super) async fn start(settings: &Settings) -> Result<Worker> {
             return Err(error);
         }
     };
+    let default_max_completion_tokens =
+        codec.max_tokens(&defaults::validation_request(&default_request_params)?);
     let state = Service {
         jobs: sender,
         slots: Arc::new(tokio::sync::Semaphore::new(128 + scheduler.max_active)),
@@ -188,6 +206,7 @@ pub(super) async fn start(settings: &Settings) -> Result<Worker> {
         preparation: Arc::new(preparation::Pool::new(limits)),
         limits,
         default_request_params,
+        default_max_completion_tokens,
     };
     Ok(Worker {
         state,
@@ -212,26 +231,14 @@ struct LoadedModel<T = Model> {
 }
 
 fn load_model(settings: &Settings) -> Result<LoadedModel> {
-    use std::os::fd::AsRawFd;
     let at = Instant::now();
-    if let Some(parent) = settings
-        .gpu_lock
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&settings.gpu_lock)
-        .map_err(|e| e.to_string())?;
-    // SAFETY: The descriptor remains owned by this GPU worker through model teardown.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("GPU experiment lock is busy".into());
-    }
+    let lock = crate::http::locked_file(&settings.gpu_lock).map_err(|e| {
+        if e.starts_with("Resource lock is busy:") {
+            "GPU experiment lock is busy".into()
+        } else {
+            e
+        }
+    })?;
     let model = Model::load_with_options(
         &settings.model_dir,
         LoadOptions {
@@ -252,8 +259,11 @@ fn load_model(settings: &Settings) -> Result<LoadedModel> {
     })
 }
 
-fn load_frontend(settings: &Settings) -> Result<Arc<ChatCodec>> {
-    let codec = Arc::new(ChatCodec::load(&settings.model_dir)?);
+fn load_frontend(settings: &Settings, descriptor: Value) -> Result<Arc<ChatCodec>> {
+    let codec = Arc::new(ChatCodec::load_with_descriptor(
+        &settings.model_dir,
+        Some(descriptor),
+    )?);
     if !settings.default_request_params.is_empty() {
         codec
             .prepare(

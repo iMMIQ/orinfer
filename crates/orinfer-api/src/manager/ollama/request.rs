@@ -103,8 +103,8 @@ pub(super) fn keep_alive(value: &Value) -> Result<u64> {
         .ok_or("keep_alive overflow".into())
 }
 
-pub(in crate::manager) fn translate(value: &Value, kind: Kind) -> Result<Native> {
-    let input: Input = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+pub(in crate::manager) fn translate(value: Value, kind: Kind) -> Result<Native> {
+    let input: Input = serde_json::from_value(value).map_err(|e| e.to_string())?;
     if input.model.is_empty() {
         return Err("model is required".into());
     }
@@ -254,21 +254,36 @@ pub(in crate::manager) fn translate(value: &Value, kind: Kind) -> Result<Native>
     })
 }
 
+fn sniff_image_mime(encoded: &str) -> Result<&'static str> {
+    if encoded.is_empty() || !encoded.is_ascii() {
+        return Err("Invalid base64 image".into());
+    }
+    // Decode only the header prefix (up to 24 base64 chars = 18 bytes,
+    // covering PNG 8B, JPEG 3B, WebP 12B) instead of decoding multi-MB payloads.
+    let prefix = if encoded.len() > 24 {
+        &encoded[..24]
+    } else {
+        encoded
+    };
+    let mut header = [0u8; 24];
+    let n = BASE64_STANDARD
+        .decode_slice(prefix, &mut header)
+        .map_err(|e| format!("Invalid base64 image: {e}"))?;
+    match image::guess_format(&header[..n]).map_err(|e| e.to_string())? {
+        image::ImageFormat::Png => Ok("image/png"),
+        image::ImageFormat::Jpeg => Ok("image/jpeg"),
+        image::ImageFormat::WebP => Ok("image/webp"),
+        _ => Err("Images must be PNG, JPEG or WebP".into()),
+    }
+}
+
 fn content(text: String, images: Vec<String>) -> Result<Value> {
     if images.is_empty() {
         return Ok(json!(text));
     }
     let mut content = vec![json!({"type":"text","text":text})];
     for encoded in images {
-        let bytes = BASE64_STANDARD
-            .decode(&encoded)
-            .map_err(|e| format!("Invalid base64 image: {e}"))?;
-        let mime = match image::guess_format(&bytes).map_err(|e| e.to_string())? {
-            image::ImageFormat::Png => "image/png",
-            image::ImageFormat::Jpeg => "image/jpeg",
-            image::ImageFormat::WebP => "image/webp",
-            _ => return Err("Images must be PNG, JPEG or WebP".into()),
-        };
+        let mime = sniff_image_mime(&encoded)?;
         content.push(
             json!({"type":"image_url","image_url":{"url":format!("data:{mime};base64,{encoded}")}}),
         );
@@ -305,7 +320,7 @@ mod tests {
     #[test]
     fn tools_history_schema_sampling_and_images_translate_without_losing_identity() {
         let png = "iVBORw0KGgo=";
-        let request=translate(&json!({"model":"x","stream":false,"think":"medium",
+        let request=translate(json!({"model":"x","stream":false,"think":"medium",
             "messages":[{"role":"user","content":"看图","images":[png]},
                 {"role":"assistant","thinking":"查一下","tool_calls":[{"function":{"name":"lookup","arguments":{"key":"你好"}}}]},
                 {"role":"tool","tool_name":"lookup","content":"找到"}],

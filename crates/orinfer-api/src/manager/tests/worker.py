@@ -33,7 +33,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(dict(status="ready", model=name)).encode())
 
     def do_POST(self):
-        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/v1/audio/transcriptions":
+            ct = self.headers.get("Content-Type", "")
+            self.send_response(200 if ct.startswith("multipart/form-data") else 400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("X-Request-Id", self.headers.get("X-Request-Id", "fixture"))
+            self.end_headers()
+            self.wfile.write(
+                json.dumps(dict(text="ok", bytes=len(raw), model=name, content_type=ct)).encode()
+            )
+            return
+        request = json.loads(raw)
         with write_lock, (root / "requests.jsonl").open("a") as output:
             output.write(json.dumps(request) + "\n")
         spec = root / "response.json"
@@ -43,6 +54,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream" if streaming else "application/json")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("X-Request-Id", self.headers.get("X-Request-Id", "fixture"))
+        if "retry_after" in spec:
+            self.send_header("Retry-After", str(spec["retry_after"]))
         self.end_headers()
         try:
             if not streaming:

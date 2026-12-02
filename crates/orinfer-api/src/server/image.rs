@@ -4,17 +4,132 @@ mod deepseek;
 #[cfg(test)]
 mod history;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::StreamExt;
 use image::{ImageReader, imageops::FilterType};
 use orinfer_engine::vision::{ImageInput, ImageLayout, VisionSpec};
 use serde_json::{Value, json};
 use std::{
+    collections::{BTreeSet, HashMap},
     io::{Cursor, Read},
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 type Result<T> = std::result::Result<T, String>;
 const MAX_BYTES: usize = 24 * 1024 * 1024;
 const MIN_PIXELS: usize = 256 * 256;
 const MARKER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+const MAX_CONCURRENT_REMOTE_FETCHES: usize = 16;
+
+fn blocking_client() -> Result<&'static reqwest::blocking::Client> {
+    static CLIENT: OnceLock<std::result::Result<reqwest::blocking::Client, String>> =
+        OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn async_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn remote_fetch_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REMOTE_FETCHES)))
+}
+
+/// Async bounded HTTP(S) image fetch using the shared pooled reqwest client.
+/// Cancelling the awaiting future aborts the network transfer without consuming
+/// a CPU preprocessing worker.
+pub(crate) async fn fetch_remote_url(url: &str) -> Result<Vec<u8>> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("Image URL: {e}"))?;
+    if !["http", "https"].contains(&parsed.scheme()) {
+        return Err("Images require HTTP(S) or a base64 data URI".into());
+    }
+    let _permit = Arc::clone(remote_fetch_semaphore())
+        .acquire_owned()
+        .await
+        .map_err(|_| "Image fetch limiter closed".to_owned())?;
+    let mut response = async_client()?
+        .get(parsed)
+        .send()
+        .await
+        .map_err(|e| format!("Image fetch: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Image fetch: {e}"))?;
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_BYTES as u64)
+    {
+        return Err("Image exceeds byte limit".into());
+    }
+    let hint = response
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(MAX_BYTES));
+    let mut data = Vec::with_capacity(hint);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("Image fetch: {e}"))?
+    {
+        if data.len().saturating_add(chunk.len()) > MAX_BYTES {
+            return Err("Image exceeds byte limit".into());
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+/// Concurrently pre-fetch unique HTTP(S) image URLs from chat messages on Tokio
+/// before acquiring a blocking CPU preprocessing worker.
+pub(super) async fn prefetch_remote_urls(
+    messages: &[Value],
+    max_images: Option<usize>,
+) -> HashMap<String, Result<Arc<Vec<u8>>>> {
+    let mut urls = BTreeSet::new();
+    let mut count = 0usize;
+    for message in messages {
+        if let Some(parts) = message["content"].as_array() {
+            for part in parts.iter().filter(|p| p["type"] == "image_url") {
+                count += 1;
+                if max_images.is_some_and(|limit| count > limit) {
+                    return HashMap::new();
+                }
+                if let Some(url) = part["image_url"]["url"].as_str()
+                    && (url.starts_with("http://") || url.starts_with("https://"))
+                {
+                    urls.insert(url.to_owned());
+                }
+            }
+        }
+    }
+    if urls.is_empty() {
+        return HashMap::new();
+    }
+    futures_util::stream::iter(urls)
+        .map(|url| async move {
+            let fetched = fetch_remote_url(&url).await.map(Arc::new);
+            (url, fetched)
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await
+}
 
 fn planned_shape(
     v: &VisionSpec,
@@ -110,9 +225,33 @@ fn feature_limits(demand: &[(usize, usize)], budget: usize) -> Result<Vec<usize>
     Ok(limits)
 }
 
+enum ImageBytes {
+    Owned(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+}
+impl ImageBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared(v) => v.as_slice(),
+        }
+    }
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+#[cfg(test)]
 fn load(url: &str, preparation: &super::preparation::Context) -> Result<Vec<u8>> {
+    load_bytes(url, preparation).map(|b| b.as_slice().to_vec())
+}
+
+fn load_bytes(url: &str, preparation: &super::preparation::Context) -> Result<ImageBytes> {
     preparation.checkpoint(MAX_BYTES)?;
-    load_source(url, false)
+    if let Some(prefetched) = preparation.prefetched_images.get(url) {
+        return prefetched.clone().map(ImageBytes::Shared);
+    }
+    load_source(url, false).map(ImageBytes::Owned)
 }
 
 pub(crate) fn load_source(url: &str, allow_local: bool) -> Result<Vec<u8>> {
@@ -138,10 +277,7 @@ pub(crate) fn load_source(url: &str, allow_local: bool) -> Result<Vec<u8>> {
     if !["http", "https"].contains(&parsed.scheme()) {
         return Err("Images require HTTP(S) or a base64 data URI".into());
     }
-    let response = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?
+    let response = blocking_client()?
         .get(parsed)
         .send()
         .map_err(|e| format!("Image fetch: {e}"))?
@@ -221,23 +357,39 @@ pub fn preprocess(
     detail: &str,
     preparation: &mut super::preparation::Context,
 ) -> Result<ImageInput> {
-    preprocess_with_limit(data, v, detail, None, None, preparation)
-}
-fn preprocess_with_limit(
-    data: &[u8],
-    v: &VisionSpec,
-    detail: &str,
-    max_pixels: Option<usize>,
-    feature_limit: Option<usize>,
-    preparation: &mut super::preparation::Context,
-) -> Result<ImageInput> {
     preparation.checkpoint(0)?;
-    let (height, width) = dimensions(data)?;
+    let source_dims = dimensions(data)?;
+    let resized = planned_shape(v, source_dims.0, source_dims.1, detail, None, None)?;
+    let policy_hasher = cache::Cache::policy_hasher(v)?;
+    Ok(preprocess_prepared(
+        data,
+        source_dims,
+        resized,
+        v,
+        &policy_hasher,
+        None,
+        preparation,
+    )?
+    .0)
+}
+fn preprocess_prepared(
+    data: &[u8],
+    source_dims: (usize, usize),
+    resized_dims: (usize, usize),
+    v: &VisionSpec,
+    policy_hasher: &sha2::Sha256,
+    known_id: Option<cache::Id>,
+    preparation: &mut super::preparation::Context,
+) -> Result<(ImageInput, Option<cache::Id>)> {
+    preparation.checkpoint(0)?;
+    let (height, width) = source_dims;
     let source_pixels = height * width;
-    let (rh, rw) = planned_shape(v, height, width, detail, max_pixels, feature_limit)?;
+    let (rh, rw) = resized_dims;
     let cache = preparation.images.clone();
-    let identity = cache.as_ref().map(|_| cache::Cache::identity(data));
-    let policy = cache::Cache::policy(v, rh, rw)?;
+    let identity = cache
+        .as_ref()
+        .map(|_| known_id.unwrap_or_else(|| cache::Cache::identity(data)));
+    let policy = cache::Cache::policy_from_hasher(policy_hasher, rh, rw);
     let gate = cache
         .as_ref()
         .zip(identity)
@@ -254,7 +406,7 @@ fn preprocess_with_limit(
         preparation.retain(image.host_bytes())?;
         preparation
             .worker_scratch(image.grid_height * image.grid_width * v.encoder_patch_values()? * 2)?;
-        return Ok((*image).clone());
+        return Ok(((*image).clone(), identity));
     }
     // Decode may hold RGBA/16-bit source, RGB conversion and resized patch FP32 together.
     preparation.checkpoint(data.len() + source_pixels * 12 + rh * rw * 16)?;
@@ -316,9 +468,9 @@ fn preprocess_with_limit(
     };
     v.feature_count(&input)?;
     if let Some((cache, id)) = cache.as_ref().zip(identity) {
-        cache.insert(id, policy, data, &input);
+        cache.insert_with_dims(id, policy, data, Some(source_dims), &input);
     }
-    Ok(input)
+    Ok((input, identity))
 }
 #[cfg(test)]
 pub fn messages(
@@ -411,23 +563,32 @@ pub fn messages_with_options(
         }
         // Inspect dimensions before decoding. Compressed inputs are budgeted too;
         // only the current image has decoder/resize/upload scratch.
+        let policy_hasher = cache::Cache::policy_hasher(v)?;
         let mut pending = Vec::with_capacity(count);
         let mut total = 0;
         let mut fixed = 0;
         let mut demand = Vec::new();
         for (i, &(url, detail, uuid)) in descriptors.iter().enumerate() {
-            let data = if let Some(url) = url {
-                load(url, preparation)?
+            let (data, known_id, cached_dims) = if let Some(url) = url {
+                (load_bytes(url, preparation)?, None, None)
             } else {
                 preparation.checkpoint(MAX_BYTES)?;
                 let cache = preparation
                     .images
                     .as_ref()
                     .ok_or("Image uuid cache is unavailable; resend image_url.url")?;
-                (*cache.source(uuid.ok_or("Missing image uuid")?)?).clone()
+                let source = cache.lookup_uuid(uuid.ok_or("Missing image uuid")?)?;
+                (
+                    ImageBytes::Shared(source.data),
+                    Some(source.id),
+                    source.dims,
+                )
             };
             preparation.retain(data.len())?;
-            let (h, w) = dimensions(&data)?;
+            let (h, w) = match cached_dims {
+                Some(dims) => dims,
+                None => dimensions(data.as_slice())?,
+            };
             let max_pixels = if detail == "low" {
                 v.minimum_pixels()
             } else {
@@ -461,23 +622,26 @@ pub fn messages_with_options(
                 fixed += features;
             }
             if auto_resize {
-                pending.push((data, detail, features));
+                pending.push((data, known_id, (h, w), (rh, rw), detail, features));
             } else {
                 if total > budget {
                     return Err(format!(
                         "Images exceed feature capacity: require at least {total} visual tokens, limit {budget}; lower image_processing.max_pixels/max_tokens_per_image, increase the explicit total budget within the model context, or use fewer images"
                     ));
                 }
-                prepared[i] = Some(preprocess_with_limit(
-                    &data,
+                let (image, id) = preprocess_prepared(
+                    data.as_slice(),
+                    (h, w),
+                    (rh, rw),
                     v,
-                    detail,
-                    options.max_pixels,
-                    Some(features),
+                    &policy_hasher,
+                    known_id,
                     preparation,
-                )?);
+                )?;
+                prepared[i] = Some(image);
                 if let Some((cache, uuid)) = preparation.images.as_ref().zip(uuid) {
-                    cache.bind(uuid, &data)?;
+                    let id = id.unwrap_or_else(|| cache::Cache::identity(data.as_slice()));
+                    cache.bind_with_id(uuid, id)?;
                 }
                 preparation.release(data.len());
             }
@@ -493,24 +657,33 @@ pub fn messages_with_options(
             demand.iter().map(|&(n, _)| n).collect()
         };
         let mut limits = limits.into_iter();
-        for (i, (data, detail, features)) in pending.into_iter().enumerate() {
+        for (i, (data, known_id, (h, w), initial_resized, detail, features)) in
+            pending.into_iter().enumerate()
+        {
             let limit = if detail == "auto" {
                 limits.next().ok_or("Missing automatic image limit")?
             } else {
                 features
             };
-            let image = preprocess_with_limit(
-                &data,
+            let resized = if limit == features {
+                initial_resized
+            } else {
+                planned_shape(v, h, w, detail, options.max_pixels, Some(limit))?
+            };
+            let (image, id) = preprocess_prepared(
+                data.as_slice(),
+                (h, w),
+                resized,
                 v,
-                detail,
-                options.max_pixels,
-                Some(limit),
+                &policy_hasher,
+                known_id,
                 preparation,
             )?;
             preparation.release(data.len());
             prepared[i] = Some(image);
             if let Some((cache, uuid)) = preparation.images.as_ref().zip(descriptors[i].2) {
-                cache.bind(uuid, &data)?;
+                let id = id.unwrap_or_else(|| cache::Cache::identity(data.as_slice()));
+                cache.bind_with_id(uuid, id)?;
             }
         }
     }

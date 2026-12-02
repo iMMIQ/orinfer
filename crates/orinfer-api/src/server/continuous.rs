@@ -9,12 +9,12 @@ use std::{collections::VecDeque, sync::atomic::AtomicUsize, time::Duration};
 
 const MAX_COMPLETED_MAILBOXES: usize = 512;
 
-fn push_completed(completed: &mut Vec<Mailbox>, mut mailbox: Mailbox) {
+fn push_completed(completed: &mut VecDeque<Mailbox>, mut mailbox: Mailbox) {
     // Inference is complete; release the GPU admission slot immediately so slow
     // SSE consumers cannot starve healthy incoming requests with 429s.
     mailbox.job._slot = None;
     if completed.len() >= MAX_COMPLETED_MAILBOXES {
-        let mut dropped = completed.remove(0);
+        let mut dropped = completed.pop_front().expect("nonempty completed queue");
         dropped.pending.clear();
         dropped.bytes = 0;
         dropped.failed = true;
@@ -23,10 +23,31 @@ fn push_completed(completed: &mut Vec<Mailbox>, mut mailbox: Mailbox) {
             .events
             .try_send(ModelEvent::Deadline(deadline::Deadline::Output));
     }
-    completed.push(mailbox);
+    completed.push_back(mailbox);
+}
+
+fn finish_mailbox(
+    completed: &mut VecDeque<Mailbox>,
+    mut mailbox: Mailbox,
+    activity: &Arc<Activity>,
+    runtime: Option<&tokio::runtime::Handle>,
+) {
+    mailbox.job._slot = None;
+    if mailbox.pending.is_empty() || mailbox.job.events.is_closed() {
+        return;
+    }
+    if let Some(handle) = runtime {
+        let activity = Arc::clone(activity);
+        handle.spawn(async move {
+            let _ = postprocess::drain_mailbox_async(&mut mailbox, &activity).await;
+        });
+    } else {
+        push_completed(completed, mailbox);
+    }
 }
 
 mod pipeline;
+mod postprocess;
 
 #[derive(Default)]
 pub(super) struct Activity {
@@ -37,6 +58,7 @@ pub(super) struct Activity {
     pub admission: std::sync::Mutex<AdmissionStatistics>,
     pub output_pipeline: std::sync::Mutex<pipeline::Statistics>,
     pub measurements: std::sync::Mutex<super::metrics::Measurements>,
+    pub http_counters: crate::http::HttpCounters,
 }
 
 /// Wall time in admission includes policy, memory checks and request startup.
@@ -62,22 +84,6 @@ type Decoder<'a> = tokenizers::tokenizer::DecodeStream<
     tokenizers::processors::PostProcessorWrapper,
     tokenizers::decoders::DecoderWrapper,
 >;
-
-fn token_score(codec: &ChatCodec, score: &orinfer_engine::sampling::TokenLogprob) -> Value {
-    let entry = |id: u32, logprob: f64| {
-        let bytes = codec.grammar.token_bytes(id).unwrap_or_default();
-        json!({"token":String::from_utf8_lossy(&bytes),"logprob":logprob,"bytes":bytes})
-    };
-    let mut result = entry(score.token, score.logprob);
-    result["top_logprobs"] = json!(
-        score
-            .top
-            .iter()
-            .map(|&(id, p)| entry(id, p))
-            .collect::<Vec<_>>()
-    );
-    result
-}
 
 struct Mailbox {
     job: Job,
@@ -134,7 +140,7 @@ impl Mailbox {
         }
         let size = match &event {
             ModelEvent::Chunk(s) => s.len(),
-            ModelEvent::Complete(v) => v.to_string().len(),
+            ModelEvent::Complete(bytes) => bytes.len(),
             ModelEvent::Failed(s) | ModelEvent::Unavailable(s) => s.len(),
             ModelEvent::Deadline(deadline) => deadline.message().len(),
         };
@@ -163,18 +169,36 @@ impl Mailbox {
         self.bytes += size;
         self.flush()
     }
-    fn delta(&mut self, model: &str, delta: Value) -> bool {
-        self.delta_scored(model, delta, None)
-    }
-    fn delta_scored(&mut self, model: &str, delta: Value, logprobs: Option<Value>) -> bool {
+    fn role(&mut self, model: &str) -> bool {
         if !self.job.prepared.stream {
             return !self.job.events.is_closed();
         }
-        let mut payload = chunk(&self.job, model, delta, None);
-        if let Some(logprobs) = logprobs {
-            payload["choices"][0]["logprobs"] = logprobs;
+        let payload = postprocess::role_chunk(
+            &self.job.id,
+            self.job.created,
+            model,
+            self.job.prepared.include_usage,
+        );
+        self.send(ModelEvent::Chunk(payload))
+    }
+    fn delta_typed(
+        &mut self,
+        model: &str,
+        delta: &output::OutputDelta,
+        logprobs: Option<&[postprocess::EmittedScore]>,
+    ) -> bool {
+        if !self.job.prepared.stream {
+            return !self.job.events.is_closed();
         }
-        self.send(ModelEvent::Chunk(payload.to_string()))
+        let payload = postprocess::delta_chunk(
+            &self.job.id,
+            self.job.created,
+            model,
+            self.job.prepared.include_usage,
+            delta,
+            logprobs,
+        );
+        self.send(ModelEvent::Chunk(payload))
     }
 }
 enum Ending {
@@ -188,16 +212,32 @@ impl Ending {
         matches!(self, Self::Eos | Self::Stop)
     }
 }
+struct AsyncHandle {
+    _slot: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    memory: Option<Arc<preparation::Lease>>,
+    raw_tx: mpsc::Sender<postprocess::RawEvent>,
+    prompt_tokens: usize,
+    max_tokens: usize,
+    ignore_eos: bool,
+    has_audios: bool,
+    count: usize,
+    ending: Option<Ending>,
+}
+enum Delivery<'a> {
+    Inline(Box<Response<'a>>),
+    Async(AsyncHandle),
+}
 struct Active<'a> {
     retain_image_memory: bool,
     request: RequestState,
-    output: Response<'a>,
+    delivery: Delivery<'a>,
 }
 struct Response<'a> {
     pending: Option<pipeline::Tokens>,
     mailbox: Mailbox,
     parser: output::Output,
     decoder: Decoder<'a>,
+    prompt_tokens: usize,
     count: usize,
     ending: Option<Ending>,
     started: Instant,
@@ -206,29 +246,142 @@ struct Response<'a> {
     last_token_s: Option<f64>,
     reasoning_tokens: usize,
     raw_bytes: usize,
-    pending_scores: VecDeque<(std::ops::Range<usize>, Value)>,
-    content_scores: Vec<Value>,
+    pending_scores: VecDeque<(std::ops::Range<usize>, postprocess::PendingScore)>,
+    content_scores: Vec<postprocess::EmittedScore>,
 }
+pub(super) struct WorkerContext {
+    pub codec: Arc<ChatCodec>,
+    pub model_id: Arc<str>,
+    pub activity: Arc<Activity>,
+    pub runtime: Option<tokio::runtime::Handle>,
+}
+
+struct RequestMeta {
+    prompt_tokens: usize,
+    has_images: bool,
+    has_audios: bool,
+}
+
+struct PostRefs<'b> {
+    codec: &'b Arc<ChatCodec>,
+    model_id: &'b Arc<str>,
+    activity: &'b Arc<Activity>,
+}
+
 impl<'a> Active<'a> {
-    fn new(request: RequestState, job: Job, codec: &'a ChatCodec, has_images: bool) -> Self {
+    fn inline(
+        request: RequestState,
+        job: Job,
+        codec: &'a ChatCodec,
+        prompt_tokens: usize,
+        has_images: bool,
+    ) -> Self {
         Self {
             retain_image_memory: has_images,
             request,
-            output: Response::new(job, codec),
+            delivery: Delivery::Inline(Box::new(Response::new_with_prompt_tokens(
+                job,
+                codec,
+                prompt_tokens,
+            ))),
+        }
+    }
+    fn async_post(
+        request: RequestState,
+        mut job: Job,
+        refs: PostRefs<'_>,
+        runtime: &tokio::runtime::Handle,
+        meta: RequestMeta,
+    ) -> Self {
+        let slot = job._slot.take();
+        let memory = job._memory.clone();
+        let max_tokens = job.prepared.max_tokens;
+        let ignore_eos = job.prepared.ignore_eos;
+        let (raw_tx, raw_rx) = mpsc::channel(256);
+        runtime.spawn(postprocess::run_async_postprocessor(
+            Arc::clone(refs.codec),
+            Arc::clone(refs.model_id),
+            job,
+            Arc::clone(refs.activity),
+            raw_rx,
+        ));
+        Self {
+            retain_image_memory: meta.has_images,
+            request,
+            delivery: Delivery::Async(AsyncHandle {
+                _slot: slot,
+                memory,
+                raw_tx,
+                prompt_tokens: meta.prompt_tokens,
+                max_tokens,
+                ignore_eos,
+                has_audios: meta.has_audios,
+                count: 0,
+                ending: None,
+            }),
         }
     }
     fn finished(&self) -> bool {
-        self.request.is_finished() || self.output.ending.is_some()
+        self.request.is_finished() || self.ending().is_some()
+    }
+    fn ending(&self) -> Option<&Ending> {
+        match &self.delivery {
+            Delivery::Inline(r) => r.ending.as_ref(),
+            Delivery::Async(h) => h.ending.as_ref(),
+        }
+    }
+    fn prompt_tokens(&self) -> usize {
+        match &self.delivery {
+            Delivery::Inline(r) => r.prompt_tokens,
+            Delivery::Async(h) => h.prompt_tokens,
+        }
+    }
+    fn max_tokens(&self) -> usize {
+        match &self.delivery {
+            Delivery::Inline(r) => r.mailbox.job.prepared.max_tokens,
+            Delivery::Async(h) => h.max_tokens,
+        }
+    }
+    fn count(&self) -> usize {
+        match &self.delivery {
+            Delivery::Inline(r) => r.count,
+            Delivery::Async(h) => h.count,
+        }
+    }
+    fn has_audios(&self) -> bool {
+        match &self.delivery {
+            Delivery::Inline(r) => !r.mailbox.job.prepared.audios.is_empty(),
+            Delivery::Async(h) => h.has_audios,
+        }
+    }
+    fn release_images_if_encoded(&mut self) {
+        if self.retain_image_memory && !self.request.has_pending_host_images() {
+            let memory = match &self.delivery {
+                Delivery::Inline(r) => r.mailbox.job._memory.as_ref(),
+                Delivery::Async(h) => h.memory.as_ref(),
+            };
+            if let Some(memory) = memory {
+                memory.release_images();
+            }
+            self.retain_image_memory = false;
+        }
     }
 }
 impl<'a> Response<'a> {
     fn new(job: Job, codec: &'a ChatCodec) -> Self {
+        let prompt_tokens = job.prepared.input.len();
+        Self::new_with_prompt_tokens(job, codec, prompt_tokens)
+    }
+    fn new_with_prompt_tokens(job: Job, codec: &'a ChatCodec, prompt_tokens: usize) -> Self {
         let mut parser = output::Output::new(
             job.prepared.thinking,
             job.prepared.tools.clone(),
             job.prepared.stops.clone(),
             &job.id,
         );
+        if let Some(schemas) = &job.prepared.tool_schemas {
+            parser.precompiled_schemas(Arc::clone(schemas));
+        }
         parser.tool_format(job.prepared.tool_format);
         parser.structured_json(job.prepared.structured);
         parser.constrained_tools(job.prepared.constrained_tools);
@@ -241,6 +394,7 @@ impl<'a> Response<'a> {
             mailbox: Mailbox::new(job),
             parser,
             decoder: codec.tokenizer.decode_stream(false),
+            prompt_tokens,
             count: 0,
             ending: None,
             started: Instant::now(),
@@ -261,18 +415,20 @@ impl<'a> Response<'a> {
         if !tokens.is_empty() {
             self.last_token_s = Some(self.mailbox.job.queued.elapsed().as_secs_f64());
         }
-        for (index, &token) in tokens.iter().enumerate() {
+        let mut score_iter = scores.into_iter();
+        for &token in &tokens {
             if self.mailbox.job.events.is_closed() || self.mailbox.failed {
                 self.ending = Some(Ending::Cancelled);
                 break;
             }
             self.count += 1;
+            let score = score_iter.next();
             if codec.eos.contains(&token) && !self.mailbox.job.prepared.ignore_eos {
                 self.ending = Some(Ending::Eos);
                 break;
             }
-            if let Some(score) = scores.get(index) {
-                let bytes = match codec.grammar.token_bytes(token) {
+            if let Some(score) = score {
+                let bytes = match codec.grammar.token_bytes_slice(token) {
                     Ok(bytes) => bytes,
                     Err(error) => {
                         self.ending = Some(Ending::Failed(error));
@@ -281,8 +437,14 @@ impl<'a> Response<'a> {
                 };
                 let span = self.raw_bytes..self.raw_bytes + bytes.len();
                 self.raw_bytes = span.end;
-                self.pending_scores
-                    .push_back((span, token_score(codec, score)));
+                self.pending_scores.push_back((
+                    span,
+                    postprocess::PendingScore {
+                        bytes: bytes.to_vec(),
+                        logprob: score.logprob,
+                        top: score.top,
+                    },
+                ));
             }
             let was_reasoning = self.parser.is_reasoning();
             let parsed = self
@@ -290,7 +452,7 @@ impl<'a> Response<'a> {
                 .step(token)
                 .map_err(|e| e.to_string())
                 .and_then(|text| {
-                    self.parser.push_token(
+                    self.parser.push_token_typed(
                         text.as_deref().unwrap_or(""),
                         codec
                             .boundary
@@ -300,14 +462,16 @@ impl<'a> Response<'a> {
                 });
             match parsed {
                 Ok(deltas) => {
-                    if (was_reasoning && codec.tokenizer.token_to_id("</think>") != Some(token))
-                        || deltas.iter().any(|d| d.get("reasoning_content").is_some())
+                    if (was_reasoning && codec.think_end_id != Some(token))
+                        || deltas
+                            .iter()
+                            .any(|d| matches!(d, output::OutputDelta::Reasoning(_)))
                     {
                         self.reasoning_tokens += 1;
                     }
                     for delta in deltas {
-                        let logprobs = self.delta_scores(&delta);
-                        if !self.mailbox.delta_scored(model, delta, logprobs) {
+                        let logprobs = self.delta_scores_typed(&delta, codec);
+                        if !self.mailbox.delta_typed(model, &delta, logprobs.as_deref()) {
                             self.ending = Some(Ending::Cancelled);
                             break;
                         }
@@ -334,12 +498,19 @@ impl<'a> Response<'a> {
             }
         }
     }
-    fn delta_scores(&mut self, delta: &Value) -> Option<Value> {
-        delta.get("content")?;
+    fn delta_scores_typed(
+        &mut self,
+        delta: &output::OutputDelta,
+        codec: &ChatCodec,
+    ) -> Option<Vec<postprocess::EmittedScore>> {
+        if !matches!(delta, output::OutputDelta::Content(_)) {
+            return None;
+        }
         // Output spans are consumed in content-delta order, including text
         // withheld across UTF-8, XML markers and stop-string boundaries.
         let spans = self.parser.take_content_span();
-        let mut content = vec![];
+        let want_logprobs = self.mailbox.job.prepared.sampling.top_logprobs.is_some();
+        let mut content = Vec::new();
         if let Some(span) = spans {
             while self
                 .pending_scores
@@ -354,82 +525,122 @@ impl<'a> Response<'a> {
                 .is_some_and(|(s, _)| s.start < span.end)
             {
                 let (range, mut score) = self.pending_scores.pop_front().unwrap();
-                let bytes: Vec<u8> = serde_json::from_value(score["bytes"].clone()).unwrap();
                 let start = span.start.saturating_sub(range.start);
-                let end = (span.end - range.start).min(bytes.len());
-                let visible = &bytes[start..end];
-                let mut fragment = score.clone();
-                fragment["token"] = json!(String::from_utf8_lossy(visible));
-                fragment["bytes"] = json!(visible);
-                content.push(fragment);
+                let end = (span.end - range.start).min(score.bytes.len());
+                if want_logprobs {
+                    let visible = &score.bytes[start..end];
+                    content.push(score.materialize(visible, codec));
+                }
                 if range.end > span.end {
-                    score["bytes"] = json!(&bytes[end..]);
+                    score.bytes.drain(..end);
                     self.pending_scores.push_front((span.end..range.end, score));
                     break;
                 }
             }
         }
-        self.mailbox.job.prepared.sampling.top_logprobs?;
-        if !self.mailbox.job.prepared.stream {
-            self.content_scores.extend(content.clone());
+        if !want_logprobs {
+            return None;
         }
-        Some(json!({"content":content,"refusal":null}))
+        if !self.mailbox.job.prepared.stream {
+            self.content_scores.extend(content);
+            return None;
+        }
+        Some(content)
     }
-    fn finish(&mut self, request: &RequestState, model: &str) -> Result<()> {
+    fn finish(&mut self, request: &RequestState, codec: &ChatCodec, model: &str) -> Result<()> {
         debug_assert!(self.pending.is_none());
         if let Some(error) = request.failure() {
             return Err(error.into());
         }
+        let exhausted = self.ending.is_none()
+            && self.count == self.mailbox.job.prepared.max_tokens
+            && !request.constraint_finished();
+        self.finish_with_stats(
+            exhausted,
+            request.prefix_statistics(),
+            request.speculation_statistics(),
+            codec,
+            model,
+        )
+    }
+    fn finish_with_stats(
+        &mut self,
+        exhausted: bool,
+        prefix: &orinfer_engine::prefix::Statistics,
+        speculation: &orinfer_engine::mtp::Statistics,
+        codec: &ChatCodec,
+        model: &str,
+    ) -> Result<()> {
         match &self.ending {
             Some(Ending::Cancelled) => return Ok(()),
             Some(Ending::Failed(error)) => return Err(error.clone()),
             _ => {}
         }
-        let exhausted = self.ending.is_none()
-            && self.count == self.mailbox.job.prepared.max_tokens
-            && !request.constraint_finished();
-        for delta in self.parser.finish(
+        for delta in self.parser.finish_typed(
             exhausted,
             &self.mailbox.job.prepared.tool_choice,
             self.mailbox.job.prepared.parallel,
         )? {
-            let logprobs = self.delta_scores(&delta);
-            if !self.mailbox.delta_scored(model, delta, logprobs) {
+            let logprobs = self.delta_scores_typed(&delta, codec);
+            if !self.mailbox.delta_typed(model, &delta, logprobs.as_deref()) {
                 return Ok(());
             }
         }
         let reason = self.parser.finish_reason(exhausted);
         let job = &self.mailbox.job;
-        let usage = json!({"prompt_tokens":job.prepared.input.len(),"completion_tokens":self.count,
-            "total_tokens":job.prepared.input.len()+self.count,
-            "completion_tokens_details":{"reasoning_tokens":self.reasoning_tokens},
-            "prompt_tokens_details":{"cached_tokens":request.prefix_statistics().cached_tokens}});
-        let logprobs = job
-            .prepared
-            .sampling
-            .top_logprobs
-            .map(|_| json!({"content":self.content_scores,"refusal":null}));
+        let usage = postprocess::UsagePayload {
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.count,
+            total_tokens: self.prompt_tokens + self.count,
+            completion_tokens_details: postprocess::CompletionTokensDetails {
+                reasoning_tokens: self.reasoning_tokens,
+            },
+            prompt_tokens_details: postprocess::PromptTokensDetails {
+                cached_tokens: prefix.cached_tokens,
+            },
+        };
         let response = if job.prepared.stream {
             // SSE has already delivered content and scores. Complete is only
             // its terminal signal; do not retain a second full response.
-            json!({})
+            axum::body::Bytes::new()
         } else {
-            json!({"id":job.id,"object":"chat.completion","created":job.created,"model":model,
-                "choices":[{"index":0,"message":self.parser.message(),"finish_reason":reason,"logprobs":logprobs}],"usage":usage})
+            let logprobs = job
+                .prepared
+                .sampling
+                .top_logprobs
+                .map(|_| self.content_scores.as_slice());
+            postprocess::complete_bytes(
+                &job.id,
+                job.created,
+                model,
+                self.parser.message(),
+                reason,
+                logprobs,
+                usage,
+            )
         };
         if job.prepared.stream {
-            let ending = chunk(job, model, json!({}), Some(reason));
-            let usage_chunk=job.prepared.include_usage.then(||json!({"id":job.id,"object":"chat.completion.chunk","created":job.created,"model":model,"choices":[],"usage":usage}));
-            self.mailbox.send(ModelEvent::Chunk(ending.to_string()));
-            if let Some(usage) = usage_chunk {
-                self.mailbox.send(ModelEvent::Chunk(usage.to_string()));
+            let ending = postprocess::finish_chunk(
+                &job.id,
+                job.created,
+                model,
+                job.prepared.include_usage,
+                reason,
+            );
+            let usage_str = job
+                .prepared
+                .include_usage
+                .then(|| postprocess::usage_chunk(&job.id, job.created, model, usage));
+            self.mailbox.send(ModelEvent::Chunk(ending));
+            if let Some(usage) = usage_str {
+                self.mailbox.send(ModelEvent::Chunk(usage));
             }
         }
         self.mailbox.send(ModelEvent::Complete(response));
         log_async(format!(
             "{}: {} prompt, {} completion, queue {:.3}s, generation {:.3}s, first_token {:.3}s, {} reasoning, finish {reason}",
             self.mailbox.job.id,
-            self.mailbox.job.prepared.input.len(),
+            self.prompt_tokens,
             self.count,
             self.queue_s,
             self.started.elapsed().as_secs_f64(),
@@ -439,8 +650,8 @@ impl<'a> Response<'a> {
         log_async(format!(
             "{}: prefix {}; MTP {}",
             self.mailbox.job.id,
-            serde_json::to_string(request.prefix_statistics()).map_err(|e| e.to_string())?,
-            serde_json::to_string(request.speculation_statistics()).map_err(|e| e.to_string())?
+            serde_json::to_string(prefix).map_err(|e| e.to_string())?,
+            serde_json::to_string(speculation).map_err(|e| e.to_string())?
         ));
         Ok(())
     }
@@ -449,21 +660,28 @@ impl<'a> Response<'a> {
 pub(super) fn worker(
     model: &mut Model,
     mut jobs: mpsc::Receiver<Job>,
-    codec: &ChatCodec,
-    model_id: &str,
+    ctx: WorkerContext,
     shutdown: &AtomicBool,
     options: scheduler::Options,
-    activity: &Activity,
 ) {
+    let WorkerContext {
+        codec,
+        model_id,
+        activity,
+        runtime,
+    } = ctx;
     let lifecycle = &activity.lifecycle;
     let mut waiting: Vec<Job> = vec![];
     let mut active: Vec<Active<'_>> = vec![];
-    let mut completed: Vec<Mailbox> = vec![];
+    let mut completed: VecDeque<Mailbox> = VecDeque::new();
     let mut memory_guard: Option<String> = None;
     let latency = options.policy == scheduler::Policy::Latency;
     let mut output_lengths = scheduler::OutputLengths::default();
     let defer_output = std::env::var("ORINFER_ASYNC_OUTPUT").as_deref() != Ok("0");
     let mut output_pipeline = pipeline::Statistics::default();
+    let mut admission_stats = AdmissionStatistics::default();
+    let mut admission_dirty = false;
+    let mut scratch_costs: Vec<scheduler::Waiting> = Vec::new();
     let mut last_stats_publish = Instant::now();
     let mut last_published_active = 0usize;
     let mut cold_defer_skip: Option<(usize, usize, usize, u64)> = None;
@@ -472,7 +690,7 @@ pub(super) fn worker(
             break;
         }
         completed.retain_mut(|box_| box_.flush() && !box_.pending.is_empty());
-        receive_waiting(&mut waiting, &mut jobs);
+        receive_waiting(&mut waiting, &mut jobs, Some(&activity));
         // Do not force synchronous output drains on every iteration solely
         // because deferred cold prompts sit in `waiting`; only drain ahead of
         // actual admission (inside the admission loop) or for finished/media
@@ -480,56 +698,132 @@ pub(super) fn worker(
         let media_barrier = active.iter().any(|a| {
             a.finished()
                 || a.request.has_pending_host_images()
-                || (a.request.is_prefilling() && !a.output.mailbox.job.prepared.audios.is_empty())
+                || (a.request.is_prefilling() && a.has_audios())
         });
         for a in &mut active {
-            if !a.output.mailbox.flush()
-                || a.output.mailbox.failed
-                || shutdown.load(Ordering::Relaxed)
-            {
-                a.output.ending = Some(Ending::Cancelled);
-            }
-            if media_barrier || a.finished() {
-                a.output.drain(false, codec, model_id, &mut output_pipeline);
+            let is_shutdown = shutdown.load(Ordering::Relaxed);
+            let a_finished = a.finished();
+            match &mut a.delivery {
+                Delivery::Inline(output) => {
+                    if !output.mailbox.flush() || output.mailbox.failed || is_shutdown {
+                        output.ending = Some(Ending::Cancelled);
+                    }
+                    if media_barrier || a_finished {
+                        output.drain(false, &codec, &model_id, &mut output_pipeline);
+                    }
+                }
+                Delivery::Async(handle) => {
+                    if handle.raw_tx.is_closed() || is_shutdown {
+                        handle.ending = Some(Ending::Cancelled);
+                    }
+                }
             }
         }
         let mut index = 0;
         while index < active.len() {
             if active[index].finished() {
                 let mut a = active.remove(index);
-                if !latency && a.output.ending.as_ref().is_some_and(Ending::cacheable) {
-                    output_lengths
-                        .observe(a.output.mailbox.job.prepared.input.len(), a.output.count);
+                let prompt_tokens = a.prompt_tokens();
+                let count = a.count();
+                if !latency && a.ending().is_some_and(Ending::cacheable) {
+                    output_lengths.observe(prompt_tokens, count);
                 }
-                let cache = a.output.ending.as_ref().is_none_or(Ending::cacheable)
-                    && a.output.count == a.request.generated_tokens()
+                let cache = a.ending().is_none_or(Ending::cacheable)
+                    && count == a.request.generated_tokens()
                     && a.request.failure().is_none();
+                let mut finish_error = None;
                 if lifecycle.is_ready()
                     && let Err(error) = model.finish_request(&mut a.request, cache)
                 {
                     let failure = orinfer_engine::error::EngineError::take(error.clone(), true);
                     lifecycle.fail(failure);
-                    a.output.ending = Some(Ending::Failed(error));
+                    finish_error = Some(error);
                 }
-                if let Err(error) = a.output.finish(&a.request, model_id) {
-                    a.output.mailbox.send(ModelEvent::Failed(error));
-                } else if !matches!(a.output.ending, Some(Ending::Cancelled | Ending::Failed(_)))
-                    && let Some(first_s) = a.output.first_token_s
-                    && let Ok(mut measurements) = activity.measurements.lock()
-                {
-                    measurements.observe(
-                        super::metrics::Completed {
-                            queue_s: a.output.queue_s,
-                            first_s,
-                            last_s: a.output.last_token_s.unwrap_or(first_s),
-                            complete_s: a.output.mailbox.job.queued.elapsed().as_secs_f64(),
-                            prompt_tokens: a.output.mailbox.job.prepared.input.len(),
-                            output_tokens: a.output.count,
-                        },
-                        a.request.prefix_statistics(),
-                    );
+                match a.delivery {
+                    Delivery::Inline(mut output) => {
+                        if let Some(error) = finish_error {
+                            output.ending = Some(Ending::Failed(error));
+                        }
+                        if let Err(error) = output.finish(&a.request, &codec, &model_id) {
+                            activity
+                                .http_counters
+                                .failed
+                                .fetch_add(1, Ordering::Relaxed);
+                            output.mailbox.send(ModelEvent::Failed(error));
+                        } else if matches!(output.ending, Some(Ending::Cancelled)) {
+                            activity
+                                .http_counters
+                                .cancelled
+                                .fetch_add(1, Ordering::Relaxed);
+                        } else if matches!(output.ending, Some(Ending::Failed(_))) {
+                            activity
+                                .http_counters
+                                .failed
+                                .fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            activity
+                                .http_counters
+                                .completed
+                                .fetch_add(1, Ordering::Relaxed);
+                            if let Some(first_s) = output.first_token_s
+                                && let Ok(mut measurements) = activity.measurements.lock()
+                            {
+                                measurements.observe(
+                                    super::metrics::Completed {
+                                        queue_s: output.queue_s,
+                                        first_s,
+                                        last_s: output.last_token_s.unwrap_or(first_s),
+                                        complete_s: output
+                                            .mailbox
+                                            .job
+                                            .queued
+                                            .elapsed()
+                                            .as_secs_f64(),
+                                        prompt_tokens: output.prompt_tokens,
+                                        output_tokens: output.count,
+                                    },
+                                    a.request.prefix_statistics(),
+                                );
+                            }
+                        }
+                        finish_mailbox(&mut completed, output.mailbox, &activity, runtime.as_ref());
+                    }
+                    Delivery::Async(handle) => {
+                        // Drop the GPU admission slot immediately upon inference completion.
+                        drop(handle._slot);
+                        let event = if let Some(error) = finish_error {
+                            Some(postprocess::RawEvent::Failed(error))
+                        } else if let Some(error) = a.request.failure() {
+                            Some(postprocess::RawEvent::Failed(error.into()))
+                        } else if let Some(Ending::Failed(error)) = handle.ending {
+                            Some(postprocess::RawEvent::Failed(error))
+                        } else if matches!(handle.ending, Some(Ending::Cancelled)) {
+                            None
+                        } else {
+                            let exhausted = handle.ending.is_none()
+                                && handle.count == handle.max_tokens
+                                && !a.request.constraint_finished();
+                            Some(postprocess::RawEvent::Finish {
+                                exhausted,
+                                prefix: a.request.prefix_statistics().clone(),
+                                speculation: a.request.speculation_statistics().clone(),
+                            })
+                        };
+                        if let Some(event) = event {
+                            match handle.raw_tx.try_send(event) {
+                                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                                Err(mpsc::error::TrySendError::Full(event)) => {
+                                    if let Some(rt) = &runtime {
+                                        let tx = handle.raw_tx;
+                                        rt.spawn(async move {
+                                            let _ = tx.send(event).await;
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                push_completed(&mut completed, a.output.mailbox);
             } else {
                 index += 1;
             }
@@ -631,10 +925,8 @@ pub(super) fn worker(
                 let mut remaining: Vec<_> = active
                     .iter()
                     .map(|a| {
-                        (output_lengths.estimate(
-                            a.output.mailbox.job.prepared.input.len(),
-                            a.output.mailbox.job.prepared.max_tokens,
-                        ) - a.output.count as f64)
+                        (output_lengths.estimate(a.prompt_tokens(), a.max_tokens())
+                            - a.count() as f64)
                             .max(1.)
                     })
                     .collect();
@@ -660,10 +952,10 @@ pub(super) fn worker(
             });
             while !untried.is_empty() {
                 let i = if latency {
-                    let relative = scheduler::select_waiting(
-                        &untried.iter().map(|&i| costs[i]).collect::<Vec<_>>(),
-                    )
-                    .expect("nonempty candidates");
+                    scratch_costs.clear();
+                    scratch_costs.extend(untried.iter().map(|&idx| costs[idx]));
+                    let relative =
+                        scheduler::select_waiting(&scratch_costs).expect("nonempty candidates");
                     untried.remove(relative)
                 } else {
                     untried.pop().expect("nonempty candidates")
@@ -745,8 +1037,9 @@ pub(super) fn worker(
                         deadline_yields += 1;
                         continue;
                     }
+                    let active_refs: Vec<_> = active.iter().map(|a| &a.request).collect();
                     if !model.decode_admission_allowed(
-                        &active.iter().map(|a| &a.request).collect::<Vec<_>>(),
+                        &active_refs,
                         waiting[i].prepared.input.len(),
                         &options,
                     ) {
@@ -768,7 +1061,9 @@ pub(super) fn worker(
                         // actual prefix restore/owner startup in this round.
                         if !drained_for_admission {
                             for a in &mut active {
-                                a.output.drain(false, codec, model_id, &mut output_pipeline);
+                                if let Delivery::Inline(output) = &mut a.delivery {
+                                    output.drain(false, &codec, &model_id, &mut output_pipeline);
+                                }
                             }
                             drained_for_admission = true;
                         }
@@ -776,17 +1071,18 @@ pub(super) fn worker(
                         if memory_guard.as_ref() == Some(&job.id) {
                             memory_guard = None;
                         }
+                        let prompt_tokens = job.prepared.input.len();
                         let input = GenerationInput {
-                            input_tokens: job.prepared.input.clone(),
+                            input_tokens: std::mem::take(&mut job.prepared.input),
                             images: std::mem::take(&mut job.prepared.images),
                             audios: std::mem::take(&mut job.prepared.audios),
                             max_new_tokens: job.prepared.max_tokens,
                             sampling: job.prepared.sampling.clone(),
-                            prefix_hints: job.prepared.prefix_hints.clone(),
+                            prefix_hints: std::mem::take(&mut job.prepared.prefix_hints),
                         };
                         let has_images = !input.images.is_empty();
-                        let text_only = input.images.is_empty() && input.audios.is_empty();
-                        let prompt_tokens = input.input_tokens.len();
+                        let has_audios = !input.audios.is_empty();
+                        let text_only = !has_images && !has_audios;
                         match model.start_request(input, || {
                             job.events.is_closed() || shutdown.load(Ordering::Relaxed)
                         }) {
@@ -812,10 +1108,38 @@ pub(super) fn worker(
                                 }
                                 cached_text = text_only
                                     && request.prefix_statistics().cached_tokens == prompt_tokens;
-                                let mut a = Active::new(request, job, codec, has_images);
-                                a.output
-                                    .mailbox
-                                    .delta(model_id, json!({"role":"assistant","content":""}));
+                                let use_async = defer_output
+                                    && job.prepared.stops.is_empty()
+                                    && runtime.is_some();
+                                let a = if let (true, Some(rt)) = (use_async, runtime.as_ref()) {
+                                    Active::async_post(
+                                        request,
+                                        job,
+                                        PostRefs {
+                                            codec: &codec,
+                                            model_id: &model_id,
+                                            activity: &activity,
+                                        },
+                                        rt,
+                                        RequestMeta {
+                                            prompt_tokens,
+                                            has_images,
+                                            has_audios,
+                                        },
+                                    )
+                                } else {
+                                    let mut a = Active::inline(
+                                        request,
+                                        job,
+                                        &codec,
+                                        prompt_tokens,
+                                        has_images,
+                                    );
+                                    if let Delivery::Inline(output) = &mut a.delivery {
+                                        output.mailbox.role(&model_id);
+                                    }
+                                    a
+                                };
                                 active.push(a);
                             }
                             Err(error) => {
@@ -832,7 +1156,12 @@ pub(super) fn worker(
                                 } else {
                                     ModelEvent::Failed(error)
                                 });
-                                push_completed(&mut completed, mailbox);
+                                finish_mailbox(
+                                    &mut completed,
+                                    mailbox,
+                                    &activity,
+                                    runtime.as_ref(),
+                                );
                             }
                         }
                         admitted = true;
@@ -856,7 +1185,7 @@ pub(super) fn worker(
                         } else {
                             ModelEvent::Failed(error)
                         });
-                        push_completed(&mut completed, mailbox);
+                        finish_mailbox(&mut completed, mailbox, &activity, runtime.as_ref());
                         admitted = true;
                         break;
                     }
@@ -873,7 +1202,7 @@ pub(super) fn worker(
                             mailbox.send(ModelEvent::Unavailable(
                                 "Request exceeds available device memory".into(),
                             ));
-                            push_completed(&mut completed, mailbox);
+                            finish_mailbox(&mut completed, mailbox, &activity, runtime.as_ref());
                             admitted = true;
                             break;
                         }
@@ -895,7 +1224,7 @@ pub(super) fn worker(
                 // HTTP arrivals continue while CUDA restores a prefix. Include
                 // already-arrived work in the cohort without a batching timer.
                 if !latency || cached_text || !has_decoders {
-                    receive_waiting(&mut waiting, &mut jobs);
+                    receive_waiting(&mut waiting, &mut jobs, Some(&activity));
                 }
             }
             if !admitted
@@ -927,24 +1256,20 @@ pub(super) fn worker(
         }
         if admitted_count > 0 {
             let seconds = admission.elapsed().as_secs_f64();
-            if let Ok(mut statistics) = activity.admission.lock() {
-                statistics.rounds += 1;
-                statistics.requests += admitted_count;
-                statistics.cached_text_requests += cached_count;
-                statistics.wall_s += seconds;
-                statistics.max_round_s = statistics.max_round_s.max(seconds);
-                *statistics.histogram.entry(admitted_count).or_default() += 1;
-            }
+            admission_stats.rounds += 1;
+            admission_stats.requests += admitted_count;
+            admission_stats.cached_text_requests += cached_count;
+            admission_stats.wall_s += seconds;
+            admission_stats.max_round_s = admission_stats.max_round_s.max(seconds);
+            *admission_stats.histogram.entry(admitted_count).or_default() += 1;
+            admission_dirty = true;
         }
-        if cold_deferrals > 0
-            && let Ok(mut statistics) = activity.admission.lock()
-        {
-            statistics.cold_deferrals += cold_deferrals;
-        }
-        if let Ok(mut stats) = activity.admission.lock() {
-            stats.prefix_waits += prefix_waits;
-            stats.deadline_yields += deadline_yields;
-            stats.memory_drain_rounds += usize::from(memory_guard.is_some());
+        if cold_deferrals > 0 || prefix_waits > 0 || deadline_yields > 0 || memory_guard.is_some() {
+            admission_stats.cold_deferrals += cold_deferrals;
+            admission_stats.prefix_waits += prefix_waits;
+            admission_stats.deadline_yields += deadline_yields;
+            admission_stats.memory_drain_rounds += usize::from(memory_guard.is_some());
+            admission_dirty = true;
         }
         activity.active.store(active.len(), Ordering::Relaxed);
         activity
@@ -954,37 +1279,36 @@ pub(super) fn worker(
             break;
         }
         if !active.is_empty() {
-            let (mut requests, mut responses): (Vec<_>, Vec<_>) = active
+            let (mut requests, mut deliveries): (Vec<_>, Vec<_>) = active
                 .iter_mut()
-                .map(|a| (&mut a.request, &mut a.output))
+                .map(|a| (&mut a.request, &mut a.delivery))
                 .unzip();
             // Engine state is already committed. Only the preceding packet's
             // response work is delayed; the next forward consumes the exact
             // accepted token/history and retains the usual device lifetimes.
             let result = model.advance_requests_with(&mut requests, &options, || {
                 completed.retain_mut(|box_| box_.flush() && !box_.pending.is_empty());
-                receive_waiting(&mut waiting, &mut jobs);
-                for response in &mut responses {
-                    response.drain(true, codec, model_id, &mut output_pipeline);
-                    response.mailbox.flush();
+                receive_waiting(&mut waiting, &mut jobs, Some(&activity));
+                for delivery in &mut deliveries {
+                    if let Delivery::Inline(response) = delivery {
+                        response.drain(true, &codec, &model_id, &mut output_pipeline);
+                        response.mailbox.flush();
+                    }
                 }
             });
             drop(requests);
             // Empty/cached packets and failures before submission need not run
             // maintenance. Drain once here as well, before publishing new data.
-            for response in &mut responses {
-                response.drain(false, codec, model_id, &mut output_pipeline);
+            for delivery in &mut deliveries {
+                if let Delivery::Inline(response) = delivery {
+                    response.drain(false, &codec, &model_id, &mut output_pipeline);
+                }
             }
-            drop(responses);
+            drop(deliveries);
             match result {
                 Ok(outputs) => {
                     for a in &mut active {
-                        if a.retain_image_memory && !a.request.has_pending_host_images() {
-                            if let Some(memory) = &a.output.mailbox.job._memory {
-                                memory.release_images();
-                            }
-                            a.retain_image_memory = false;
-                        }
+                        a.release_images_if_encoded();
                     }
                     for output in outputs {
                         let a = &mut active[output.request];
@@ -992,13 +1316,47 @@ pub(super) fn worker(
                             tokens: output.tokens,
                             scores: a.request.take_logprobs(),
                         };
-                        a.output.deliver(
-                            packet,
-                            defer_output && !a.request.is_finished(),
-                            codec,
-                            model_id,
-                            &mut output_pipeline,
-                        );
+                        match &mut a.delivery {
+                            Delivery::Inline(response) => {
+                                response.deliver(
+                                    packet,
+                                    defer_output && !a.request.is_finished(),
+                                    &codec,
+                                    &model_id,
+                                    &mut output_pipeline,
+                                );
+                            }
+                            Delivery::Async(handle) => {
+                                if handle.ending.is_some() {
+                                    continue;
+                                }
+                                let mut hit_eos = false;
+                                for &token in &packet.tokens {
+                                    handle.count += 1;
+                                    if codec.eos.contains(&token) && !handle.ignore_eos {
+                                        hit_eos = true;
+                                        break;
+                                    }
+                                }
+                                if hit_eos {
+                                    handle.ending = Some(Ending::Eos);
+                                }
+                                match handle
+                                    .raw_tx
+                                    .try_send(postprocess::RawEvent::Tokens(packet))
+                                {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        handle.ending = Some(Ending::Cancelled);
+                                    }
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        handle.ending = Some(Ending::Failed(
+                                            "Client output buffer is full".into(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Err(error) => {
@@ -1007,7 +1365,10 @@ pub(super) fn worker(
                         true,
                     ));
                     for a in &mut active {
-                        a.output.ending = Some(Ending::Failed(error.clone()));
+                        match &mut a.delivery {
+                            Delivery::Inline(r) => r.ending = Some(Ending::Failed(error.clone())),
+                            Delivery::Async(h) => h.ending = Some(Ending::Failed(error.clone())),
+                        }
                     }
                 }
             }
@@ -1021,6 +1382,10 @@ pub(super) fn worker(
                 if let Ok(mut statistics) = activity.output_pipeline.lock() {
                     *statistics = output_pipeline.clone();
                 }
+                if admission_dirty && let Ok(mut statistics) = activity.admission.lock() {
+                    *statistics = admission_stats.clone();
+                    admission_dirty = false;
+                }
                 last_stats_publish = Instant::now();
                 last_published_active = active.len();
             }
@@ -1031,6 +1396,10 @@ pub(super) fn worker(
             }
             if let Ok(mut statistics) = activity.output_pipeline.lock() {
                 *statistics = output_pipeline.clone();
+            }
+            if admission_dirty && let Ok(mut statistics) = activity.admission.lock() {
+                *statistics = admission_stats.clone();
+                admission_dirty = false;
             }
             last_stats_publish = Instant::now();
             last_published_active = 0;
@@ -1052,20 +1421,28 @@ pub(super) fn worker(
             .try_send(ModelEvent::Unavailable("GPU worker stopped".into()));
     }
     for mut a in active.drain(..) {
-        // Shutdown discards outstanding presentation work; no pending packet
-        // may keep an owner alive or emit after its terminal error.
-        a.output.pending = None;
         if lifecycle.name() != "failed"
             && let Err(error) = model.finish_request(&mut a.request, false)
         {
             lifecycle.fail(orinfer_engine::error::EngineError::take(error, true));
         }
-        let _ = a
-            .output
-            .mailbox
-            .job
-            .events
-            .try_send(ModelEvent::Unavailable("GPU worker stopped".into()));
+        match a.delivery {
+            Delivery::Inline(mut output) => {
+                // Shutdown discards outstanding presentation work; no pending packet
+                // may keep an owner alive or emit after its terminal error.
+                output.pending = None;
+                let _ = output
+                    .mailbox
+                    .job
+                    .events
+                    .try_send(ModelEvent::Unavailable("GPU worker stopped".into()));
+            }
+            Delivery::Async(handle) => {
+                let _ = handle.raw_tx.try_send(postprocess::RawEvent::Unavailable(
+                    "GPU worker stopped".into(),
+                ));
+            }
+        }
     }
     for mailbox in &mut completed {
         mailbox.flush();
@@ -1080,7 +1457,11 @@ pub(super) fn worker(
     }
 }
 
-fn receive_waiting(waiting: &mut Vec<Job>, jobs: &mut mpsc::Receiver<Job>) {
+fn receive_waiting(
+    waiting: &mut Vec<Job>,
+    jobs: &mut mpsc::Receiver<Job>,
+    activity: Option<&Activity>,
+) {
     while waiting.len() < 128 {
         match jobs.try_recv() {
             Ok(job) => waiting.push(job),
@@ -1091,6 +1472,12 @@ fn receive_waiting(waiting: &mut Vec<Job>, jobs: &mut mpsc::Receiver<Job>) {
         if job.limits.queue_ms != 0
             && job.queued.elapsed().as_millis() >= job.limits.queue_ms as u128
         {
+            if let Some(activity) = activity {
+                activity
+                    .http_counters
+                    .queue_timeouts
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             let _ = job
                 .events
                 .try_send(ModelEvent::Deadline(deadline::Deadline::Queue));
@@ -1122,6 +1509,7 @@ mod tests {
                 ignore_eos: false,
                 sampling: Default::default(),
                 tools: vec![],
+                tool_schemas: None,
                 tool_choice: json!("auto"),
                 parallel: false,
                 stops: vec![],
@@ -1147,13 +1535,14 @@ mod tests {
     fn complete_responses_skip_stream_chunks_but_keep_disconnect_detection() {
         let (mut mailbox, receiver) = mailbox();
         mailbox.job.prepared.stream = false;
+        let delta = output::OutputDelta::Content("译文".into());
         for _ in 0..100 {
-            assert!(mailbox.delta("test", json!({"content":"译文"})));
+            assert!(mailbox.delta_typed("test", &delta, None));
         }
         assert!(mailbox.pending.is_empty());
         assert!(receiver.is_empty());
         drop(receiver);
-        assert!(!mailbox.delta("test", json!({"content":"译文"})));
+        assert!(!mailbox.delta_typed("test", &delta, None));
     }
     #[test]
     fn long_prefill_does_not_start_the_slow_reader_deadline_early() {
@@ -1175,14 +1564,14 @@ mod tests {
         sender.try_send(cancelled.job).unwrap();
         drop(cancelled_receiver);
         let mut waiting = Vec::new();
-        receive_waiting(&mut waiting, &mut jobs);
+        receive_waiting(&mut waiting, &mut jobs, None);
         assert_eq!(waiting.len(), 1);
         let (arrival, arrival_receiver) = mailbox();
         sender.try_send(arrival.job).unwrap();
-        receive_waiting(&mut waiting, &mut jobs);
+        receive_waiting(&mut waiting, &mut jobs, None);
         assert_eq!(waiting.len(), 2);
         drop((first_receiver, arrival_receiver));
-        receive_waiting(&mut waiting, &mut jobs);
+        receive_waiting(&mut waiting, &mut jobs, None);
         assert!(waiting.is_empty());
     }
 
@@ -1196,7 +1585,7 @@ mod tests {
         let (live, mut live_receiver) = mailbox();
         sender.try_send(live.job).unwrap();
         let mut waiting = Vec::new();
-        receive_waiting(&mut waiting, &mut jobs);
+        receive_waiting(&mut waiting, &mut jobs, None);
         assert_eq!(waiting.len(), 1);
         assert!(matches!(
             expired_receiver.try_recv().unwrap(),
@@ -1237,7 +1626,7 @@ mod tests {
         assert!(!mailbox.send(ModelEvent::Chunk(json!("x".repeat(512 * 1024)).to_string())));
         assert!(mailbox.failed);
         assert_eq!(mailbox.pending.len(), 1);
-        assert!(!mailbox.send(ModelEvent::Complete(json!({}))));
+        assert!(!mailbox.send(ModelEvent::Complete(axum::body::Bytes::new())));
         drop(receiver);
         assert!(!mailbox.flush());
         assert!(mailbox.pending.is_empty());
@@ -1248,7 +1637,9 @@ mod tests {
         mailbox.job.prepared.sampling.top_logprobs = Some(20);
         mailbox.job.prepared.max_tokens = 1024;
         assert!(mailbox.send(ModelEvent::Chunk(json!(0).to_string())));
-        assert!(mailbox.send(ModelEvent::Complete(json!("x".repeat(640 * 1024)))));
+        assert!(mailbox.send(ModelEvent::Complete(axum::body::Bytes::from(
+            "x".repeat(640 * 1024)
+        ))));
         assert_eq!(mailbox.pending.len(), 1);
         assert!(!mailbox.failed);
         let (mut mailbox, _receiver) = self::mailbox();
@@ -1266,9 +1657,94 @@ mod tests {
             Arc::clone(&semaphore).try_acquire_owned().unwrap(),
         ));
         assert_eq!(semaphore.available_permits(), 0);
-        let mut completed = Vec::new();
+        let mut completed = VecDeque::new();
         push_completed(&mut completed, Mailbox::new(job));
         assert_eq!(semaphore.available_permits(), 1);
         assert_eq!(completed.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn async_postprocessor_streams_typed_deltas_logprobs_and_cancels_on_drop() {
+        let codec = Arc::new(token_boundary::tests::codec());
+        let activity = Arc::new(Activity::default());
+        let (mut mailbox, mut client_rx) = mailbox();
+        mailbox.job.prepared.stream = true;
+        mailbox.job.prepared.include_usage = true;
+        mailbox.job.prepared.sampling.top_logprobs = Some(1);
+        let (raw_tx, raw_rx) = mpsc::channel(16);
+        let task = tokio::spawn(postprocess::run_async_postprocessor(
+            Arc::clone(&codec),
+            Arc::from("test-model"),
+            mailbox.job,
+            Arc::clone(&activity),
+            raw_rx,
+        ));
+        let ids = codec.tokenizer.encode("hello", false).unwrap();
+        let scores = ids
+            .get_ids()
+            .iter()
+            .map(|&token| orinfer_engine::sampling::TokenLogprob {
+                token,
+                logprob: -0.5,
+                top: vec![(token, -0.5)],
+            })
+            .collect();
+        raw_tx
+            .send(postprocess::RawEvent::Tokens(pipeline::Tokens {
+                tokens: ids.get_ids().to_vec(),
+                scores,
+            }))
+            .await
+            .unwrap();
+        raw_tx
+            .send(postprocess::RawEvent::Finish {
+                exhausted: false,
+                prefix: Default::default(),
+                speculation: Default::default(),
+            })
+            .await
+            .unwrap();
+        drop(raw_tx);
+        let mut chunks = Vec::new();
+        let mut completed = false;
+        while let Some(ev) = client_rx.recv().await {
+            match ev {
+                ModelEvent::Chunk(s) => chunks.push(serde_json::from_str::<Value>(&s).unwrap()),
+                ModelEvent::Complete(_) => {
+                    completed = true;
+                    break;
+                }
+                _ => panic!("unexpected event"),
+            }
+        }
+        task.await.unwrap();
+        assert!(completed);
+        assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+        let text: String = chunks
+            .iter()
+            .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(text, "hello");
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c["choices"][0]["logprobs"]["content"].is_array())
+        );
+        assert!(chunks.last().unwrap()["usage"]["completion_tokens"] == ids.len());
+        assert_eq!(activity.http_counters.completed.load(Ordering::Relaxed), 1);
+
+        // Verify disconnect closes raw_tx promptly.
+        let (mailbox, client_rx) = self::mailbox();
+        let (raw_tx, raw_rx) = mpsc::channel(16);
+        let task = tokio::spawn(postprocess::run_async_postprocessor(
+            Arc::clone(&codec),
+            Arc::from("test-model"),
+            mailbox.job,
+            Arc::clone(&activity),
+            raw_rx,
+        ));
+        drop(client_rx);
+        task.await.unwrap();
+        assert!(raw_tx.is_closed());
     }
 }

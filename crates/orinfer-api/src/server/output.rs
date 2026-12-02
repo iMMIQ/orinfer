@@ -1,7 +1,11 @@
 //! Incremental model tool/reasoning formats into shared Chat Completions deltas.
 mod dsml;
-use serde_json::{Map, Value, json};
-use std::{collections::BTreeMap, sync::OnceLock};
+mod qwen;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, OnceLock},
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum ToolFormat {
@@ -10,11 +14,48 @@ pub enum ToolFormat {
     DeepSeekV41,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputDelta {
+    Content(String),
+    Reasoning(String),
+    ToolCallStart {
+        index: usize,
+        id: String,
+        name: String,
+    },
+    ToolCallArgs {
+        index: usize,
+        arguments: String,
+    },
+}
+impl OutputDelta {
+    #[cfg(test)]
+    pub fn into_value(self) -> Value {
+        match self {
+            Self::Content(text) => json!({"content": text}),
+            Self::Reasoning(text) => json!({"reasoning_content": text}),
+            Self::ToolCallStart { index, id, name } => {
+                json!({"tool_calls":[{"index":index,"id":id,"type":"function","function":{"name":name,"arguments":""}}]})
+            }
+            Self::ToolCallArgs { index, arguments } => {
+                json!({"tool_calls":[{"index":index,"function":{"arguments":arguments}}]})
+            }
+        }
+    }
+}
+
+pub type CompiledSchemas = Arc<BTreeMap<String, Arc<jsonschema::ValidatorMap>>>;
+
 #[derive(Default)]
-struct Schemas {
-    compiled: OnceLock<Result<BTreeMap<String, jsonschema::ValidatorMap>>>,
+pub struct Schemas {
+    compiled: OnceLock<Result<CompiledSchemas>>,
 }
 impl Schemas {
+    pub fn precompiled(compiled: CompiledSchemas) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(Ok(compiled));
+        Self { compiled: cell }
+    }
     fn get(
         &self,
         tools: &[Value],
@@ -22,7 +63,7 @@ impl Schemas {
         pointer: &str,
     ) -> Result<Option<&jsonschema::Validator>> {
         let compiled = self.compiled.get_or_init(|| {
-            tools
+            let map = tools
                 .iter()
                 .map(|tool| {
                     let name = tool["function"]["name"]
@@ -38,9 +79,10 @@ impl Schemas {
                         .offline()
                         .build_map(schema)
                         .map_err(|e| e.to_string())?;
-                    Ok((name.to_owned(), compiled))
+                    Ok((name.to_owned(), Arc::new(compiled)))
                 })
-                .collect()
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            Ok(Arc::new(map))
         });
         let compiled = compiled.as_ref().map_err(Clone::clone)?;
         Ok(compiled.get(name).and_then(|map| map.get(pointer)))
@@ -82,6 +124,7 @@ pub struct Output {
     format: ToolFormat,
     dsml_calls: bool,
     dsml_call: Option<dsml::Call>,
+    qwen_call: Option<qwen::Call>,
     schemas: Schemas,
     pending: String,
     controls: Option<Vec<std::ops::Range<usize>>>,
@@ -97,7 +140,7 @@ pub struct Output {
     call_prefix: String,
     streamed_call: Option<(String, String)>,
     cursor: usize,
-    content_spans: Vec<std::ops::Range<usize>>,
+    content_spans: VecDeque<std::ops::Range<usize>>,
     structured: bool,
     json_started: bool,
     constrained_tools: bool,
@@ -108,6 +151,7 @@ impl Output {
             format: ToolFormat::Qwen,
             dsml_calls: false,
             dsml_call: None,
+            qwen_call: None,
             schemas: Schemas::default(),
             pending: String::new(),
             controls: None,
@@ -123,11 +167,14 @@ impl Output {
             call_prefix: id.into(),
             streamed_call: None,
             cursor: 0,
-            content_spans: vec![],
+            content_spans: VecDeque::new(),
             structured: false,
             json_started: false,
             constrained_tools: false,
         }
+    }
+    pub fn precompiled_schemas(&mut self, schemas: CompiledSchemas) {
+        self.schemas = Schemas::precompiled(schemas);
     }
     pub fn structured_json(&mut self, enabled: bool) {
         self.structured = enabled;
@@ -141,7 +188,19 @@ impl Output {
     pub fn token_boundaries(&mut self) {
         self.controls = Some(Vec::new());
     }
+    #[cfg(test)]
     pub fn push_token(&mut self, text: &str, special: Option<&str>) -> Result<Vec<Value>> {
+        Ok(self
+            .push_token_typed(text, special)?
+            .into_iter()
+            .map(OutputDelta::into_value)
+            .collect())
+    }
+    pub fn push_token_typed(
+        &mut self,
+        text: &str,
+        special: Option<&str>,
+    ) -> Result<Vec<OutputDelta>> {
         if let (Some(controls), Some(spelling)) = (&mut self.controls, special) {
             let start = text
                 .strip_suffix(spelling)
@@ -149,9 +208,35 @@ impl Output {
                 .len();
             controls.push(self.pending.len() + start..self.pending.len() + text.len());
         }
-        self.push(text, false)
+        self.push_typed(text, false)
     }
+    #[cfg(test)]
     pub fn push(&mut self, text: &str, final_chunk: bool) -> Result<Vec<Value>> {
+        Ok(self
+            .push_typed(text, final_chunk)?
+            .into_iter()
+            .map(OutputDelta::into_value)
+            .collect())
+    }
+    pub fn push_typed(&mut self, text: &str, final_chunk: bool) -> Result<Vec<OutputDelta>> {
+        // Fast path: plain text with no pending prefix, no stops, no markers, no tool state.
+        if !self.stopped
+            && !self.in_tool
+            && !self.dsml_calls
+            && self.stops.is_empty()
+            && self.pending.is_empty()
+            && self.controls.as_ref().is_none_or(Vec::is_empty)
+            && !text.is_empty()
+            && !(self.structured && !self.reasoning && !self.json_started)
+            && (self.json_started
+                || (!text.contains('<')
+                    && (self.format != ToolFormat::DeepSeekV41 || !text.contains('\n'))))
+        {
+            let mut deltas = Vec::with_capacity(1);
+            self.emit_text(text, &mut deltas);
+            self.cursor += text.len();
+            return Ok(deltas);
+        }
         self.pending.push_str(text);
         let mut deltas = vec![];
         loop {
@@ -215,33 +300,58 @@ impl Output {
                 continue;
             }
             if self.in_tool {
-                let end = call_end(&self.pending);
-                if stop.is_some_and(|(at, _)| end.is_none_or(|end| at < end)) {
-                    self.pending.clear();
-                    self.stopped = true;
-                    break;
+                let limit = stop.map_or(self.pending.len(), |(at, _)| at);
+                let qwen_call = self.qwen_call.get_or_insert_with(qwen::Call::default);
+                let event = qwen_call.advance(
+                    &self.pending,
+                    limit,
+                    &self.tools,
+                    &self.schemas,
+                    self.constrained_tools,
+                )?;
+                match event {
+                    Some(qwen::Event::Begin(name)) => {
+                        self.stream_call(&name, "", &mut deltas)?;
+                        continue;
+                    }
+                    Some(qwen::Event::Arguments(fragment)) => {
+                        self.argument_delta(&fragment, &mut deltas)?;
+                        continue;
+                    }
+                    Some(qwen::Event::End {
+                        raw_end,
+                        validated_json,
+                    }) => {
+                        let (name, arguments) = self
+                            .streamed_call
+                            .as_ref()
+                            .ok_or("Tool call ended before function name")?;
+                        let final_args = validated_json.as_deref().unwrap_or(arguments.as_str());
+                        if self.constrained_tools && validated_json.is_none() {
+                            let value: Value =
+                                serde_json::from_str(final_args).map_err(|e| e.to_string())?;
+                            self.schemas.validate(&self.tools, name, &value)?;
+                        }
+                        self.calls.push(json!({
+                            "id": format!("call_{}_{}", self.call_prefix, self.calls.len()),
+                            "type": "function",
+                            "function": {"name": name, "arguments": final_args}
+                        }));
+                        self.drain(raw_end + "</tool_call>".len());
+                        self.in_tool = false;
+                        self.qwen_call = None;
+                        self.streamed_call = None;
+                        continue;
+                    }
+                    None => {
+                        if stop.is_some() {
+                            self.pending.clear();
+                            self.qwen_call = None;
+                            self.stopped = true;
+                        }
+                        break;
+                    }
                 }
-                if let Some((name, arguments)) =
-                    partial_call(&self.pending, &self.tools, &self.schemas)?
-                {
-                    self.stream_call(&name, &arguments, &mut deltas)?;
-                }
-                if let Some(end) = end {
-                    let call = parse_call(
-                        &self.pending[..end],
-                        &self.tools,
-                        &format!("call_{}_{}", self.call_prefix, self.calls.len()),
-                        self.constrained_tools,
-                        &self.schemas,
-                    )?;
-                    self.stream_call(&call.name, &call.arguments, &mut deltas)?;
-                    self.calls.push(call.into_value());
-                    self.drain(end + "</tool_call>".len());
-                    self.in_tool = false;
-                    self.streamed_call = None;
-                    continue;
-                }
-                break;
             }
             let markers: &[&str] = if self.format == ToolFormat::DeepSeekV41
                 && !self.tools.is_empty()
@@ -298,7 +408,10 @@ impl Output {
                     "<tool_call>" if self.reasoning => {
                         return Err("Tool call inside reasoning".into());
                     }
-                    "<tool_call>" => self.in_tool = true,
+                    "<tool_call>" => {
+                        self.qwen_call = Some(qwen::Call::default());
+                        self.in_tool = true;
+                    }
                     "<think>" => self.reasoning = true,
                     "</think>" => self.reasoning = false,
                     _ => unreachable!(),
@@ -337,18 +450,18 @@ impl Output {
         }
         Ok(deltas)
     }
-    fn emit_text(&mut self, text: &str, deltas: &mut Vec<Value>) {
+    fn emit_text(&mut self, text: &str, deltas: &mut Vec<OutputDelta>) {
         if text.is_empty() {
             return;
         }
         if self.reasoning {
             self.reasoning_content.push_str(text);
-            deltas.push(json!({"reasoning_content":text}));
+            deltas.push(OutputDelta::Reasoning(text.to_owned()));
         } else {
             self.content_spans
-                .push(self.cursor..self.cursor + text.len());
+                .push_back(self.cursor..self.cursor + text.len());
             self.content.push_str(text);
-            deltas.push(json!({"content":text}));
+            deltas.push(OutputDelta::Content(text.to_owned()));
         }
     }
     fn drain(&mut self, bytes: usize) {
@@ -363,11 +476,7 @@ impl Output {
         self.cursor += bytes;
     }
     pub fn take_content_span(&mut self) -> Option<std::ops::Range<usize>> {
-        if self.content_spans.is_empty() {
-            None
-        } else {
-            Some(self.content_spans.remove(0))
-        }
+        self.content_spans.pop_front()
     }
     pub fn is_reasoning(&self) -> bool {
         self.reasoning
@@ -375,7 +484,12 @@ impl Output {
     pub fn processed_bytes(&self) -> usize {
         self.cursor
     }
-    fn stream_call(&mut self, name: &str, arguments: &str, deltas: &mut Vec<Value>) -> Result<()> {
+    fn stream_call(
+        &mut self,
+        name: &str,
+        arguments: &str,
+        deltas: &mut Vec<OutputDelta>,
+    ) -> Result<()> {
         let index = self.calls.len();
         let previous = if let Some((previous_name, previous)) = &self.streamed_call {
             if previous_name != name || !arguments.starts_with(previous) {
@@ -383,7 +497,11 @@ impl Output {
             }
             previous.len()
         } else {
-            deltas.push(json!({"tool_calls":[{"index":index,"id":format!("call_{}_{}",self.call_prefix,index),"type":"function","function":{"name":name,"arguments":""}}]}));
+            deltas.push(OutputDelta::ToolCallStart {
+                index,
+                id: format!("call_{}_{}", self.call_prefix, index),
+                name: name.to_owned(),
+            });
             self.streamed_call = Some((name.into(), String::new()));
             0
         };
@@ -392,24 +510,38 @@ impl Output {
         }
         Ok(())
     }
-    fn argument_delta(&mut self, fragment: &str, deltas: &mut Vec<Value>) -> Result<()> {
+    fn argument_delta(&mut self, fragment: &str, deltas: &mut Vec<OutputDelta>) -> Result<()> {
         let (_, arguments) = self
             .streamed_call
             .as_mut()
             .ok_or("Tool argument before name")?;
         arguments.push_str(fragment);
-        deltas.push(
-            json!({"tool_calls":[{"index":self.calls.len(),"function":{"arguments":fragment}}]}),
-        );
+        deltas.push(OutputDelta::ToolCallArgs {
+            index: self.calls.len(),
+            arguments: fragment.to_owned(),
+        });
         Ok(())
     }
+    #[cfg(test)]
     pub fn finish(
         &mut self,
         exhausted: bool,
         choice: &Value,
         parallel: bool,
     ) -> Result<Vec<Value>> {
-        let deltas = self.push("", true)?;
+        Ok(self
+            .finish_typed(exhausted, choice, parallel)?
+            .into_iter()
+            .map(OutputDelta::into_value)
+            .collect())
+    }
+    pub fn finish_typed(
+        &mut self,
+        exhausted: bool,
+        choice: &Value,
+        parallel: bool,
+    ) -> Result<Vec<OutputDelta>> {
+        let deltas = self.push_typed("", true)?;
         if self.in_tool {
             if let Some((name, arguments)) = &self.streamed_call {
                 // Preserve exactly the prefix already delivered by SSE. A length
@@ -421,6 +553,7 @@ impl Output {
                         "type":"function","function":{"name":name,"arguments":arguments}}),
                     );
                     self.in_tool = false;
+                    self.qwen_call = None;
                     self.incomplete_call = true;
                     self.streamed_call = None;
                 } else {
@@ -469,23 +602,13 @@ impl Output {
         }
     }
 }
+#[cfg(test)]
 fn json_value_end(text: &str) -> Option<usize> {
     let mut parser = serde_json::Deserializer::from_str(text).into_iter::<Value>();
     parser.next()?.ok()?;
     Some(parser.byte_offset())
 }
-fn call_end(body: &str) -> Option<usize> {
-    let trimmed = body.trim_start();
-    if trimmed.starts_with('{') {
-        let prefix = body.len() - trimmed.len();
-        let end = json_value_end(trimmed)? + prefix;
-        let tail = body[end..].trim_start();
-        tail.starts_with("</tool_call>")
-            .then_some(body.len() - tail.len())
-    } else {
-        body.find("</tool_call>")
-    }
-}
+#[cfg(test)]
 fn json_fields(body: &str) -> Option<(Option<String>, Option<&str>)> {
     let mut rest = body.trim_start().strip_prefix('{')?.trim_start();
     let mut name = None;
@@ -528,85 +651,19 @@ fn parameter_value(
     };
     Ok(parsed)
 }
-fn partial_call(
-    body: &str,
-    tools: &[Value],
-    schemas: &Schemas,
-) -> Result<Option<(String, String)>> {
-    let body = body.trim_start();
-    if body.starts_with('{') {
-        if let Some((Some(name), arguments)) = json_fields(body) {
-            return Ok(Some((name, arguments.unwrap_or("").into())));
-        }
-        return Ok(None);
-    }
-    let Some(rest) = body.strip_prefix("<function=") else {
-        return Ok(None);
-    };
-    let Some((name, mut rest)) = rest.split_once('>') else {
-        return Ok(None);
-    };
-    let tool = tools
-        .iter()
-        .find(|t| t["function"]["name"] == name)
-        .unwrap_or(&Value::Null);
-    let mut arguments = String::from("{");
-    let mut count = 0;
-    rest = rest.trim_start();
-    while let Some(rest_value) = rest.strip_prefix("<parameter=") {
-        let Some((key, raw_value)) = rest_value.split_once('>') else {
-            break;
-        };
-        let schema = &tool["function"]["parameters"]["properties"][key];
-        let complete = raw_value.find("</parameter>");
-        if complete.is_none() && schema["type"] != "string" {
-            break;
-        }
-        let value = if let Some(end) = complete {
-            &raw_value[..end]
-        } else {
-            let tag = "</parameter>";
-            let hold = (1..tag.len())
-                .filter(|&n| raw_value.ends_with(&tag[..n]))
-                .max()
-                .unwrap_or(0);
-            &raw_value[..raw_value.len() - hold]
-        };
-        let value = value.strip_prefix('\n').unwrap_or(value);
-        let value = value.strip_suffix('\n').unwrap_or(value);
-        if count > 0 {
-            arguments.push(',');
-        }
-        arguments.push_str(&serde_json::to_string(key).map_err(|e| e.to_string())?);
-        arguments.push(':');
-        if let Some(end) = complete {
-            let pointer = format!("#/properties/{}", key.replace('~', "~0").replace('/', "~1"));
-            arguments.push_str(
-                &parameter_value(value, schema, schemas.get(tools, name, &pointer)?)?.to_string(),
-            );
-            rest = raw_value[end + "</parameter>".len()..].trim_start();
-            count += 1;
-        } else {
-            let encoded = serde_json::to_string(value).map_err(|e| e.to_string())?;
-            arguments.push_str(&encoded[..encoded.len() - 1]);
-            return Ok(Some((name.into(), arguments)));
-        }
-    }
-    if rest.starts_with("</function>") {
-        arguments.push('}');
-    }
-    Ok(Some((name.into(), arguments)))
-}
+#[cfg(test)]
 struct ParsedCall {
     id: String,
     name: String,
     arguments: String,
 }
+#[cfg(test)]
 impl ParsedCall {
     fn into_value(self) -> Value {
         json!({"id": self.id, "type": "function", "function": {"name": self.name, "arguments": self.arguments}})
     }
 }
+#[cfg(test)]
 fn parse_call(
     body: &str,
     tools: &[Value],
@@ -650,7 +707,7 @@ fn parse_call(
     }
     let schema = &tool["function"]["parameters"];
     let mut rest = rest.trim_start();
-    let mut arguments = Map::new();
+    let mut arguments = serde_json::Map::new();
     while let Some(parameters) = rest.strip_prefix("<parameter=") {
         let (key, value) = parameters
             .split_once('>')

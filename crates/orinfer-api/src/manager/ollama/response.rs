@@ -247,19 +247,23 @@ impl StreamState {
             if !part.ends_with(b"\n") {
                 continue;
             }
-            let line = std::str::from_utf8(&self.buffer)
-                .map_err(|e| e.to_string())?
-                .trim_end_matches(['\r', '\n'])
-                .to_owned();
-            self.buffer.clear();
-            if line.is_empty() {
-                if !self.data.is_empty() {
-                    let data = std::mem::take(&mut self.data);
-                    self.event(data.trim_end_matches('\n'))?;
+            let maybe_event = {
+                let line = std::str::from_utf8(&self.buffer)
+                    .map_err(|e| e.to_string())?
+                    .trim_end_matches(['\r', '\n']);
+                if line.is_empty() {
+                    (!self.data.is_empty()).then(|| std::mem::take(&mut self.data))
+                } else {
+                    if let Some(data) = line.strip_prefix("data:") {
+                        self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
+                        self.data.push('\n');
+                    }
+                    None
                 }
-            } else if let Some(data) = line.strip_prefix("data:") {
-                self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
-                self.data.push('\n');
+            };
+            self.buffer.clear();
+            if let Some(data) = maybe_event {
+                self.event(data.trim_end_matches('\n'))?;
             }
         }
         Ok(())
@@ -297,13 +301,19 @@ impl StreamState {
             self.finish = Some(finish.into());
         }
         let delta = &choice["delta"];
-        let mut output = base(self.kind, &self.model, false);
         if let Some(tools) = delta["tool_calls"].as_array() {
             for tool in tools {
                 let index = tool["index"]
                     .as_u64()
                     .ok_or("Missing streamed tool index")? as usize;
-                self.tool_bytes = self.tool_bytes.saturating_add(tool.to_string().len());
+                let id_str = tool.get("id").and_then(Value::as_str);
+                let name_str = tool.pointer("/function/name").and_then(Value::as_str);
+                let args_str = tool.pointer("/function/arguments").and_then(Value::as_str);
+                let delta_bytes = 32usize
+                    .saturating_add(id_str.map_or(0, str::len))
+                    .saturating_add(name_str.map_or(0, str::len))
+                    .saturating_add(args_str.map_or(0, str::len));
+                self.tool_bytes = self.tool_bytes.saturating_add(delta_bytes);
                 if self.tool_bytes > LIMIT {
                     return Err("Streamed tool calls exceed 1 MiB".into());
                 }
@@ -311,40 +321,50 @@ impl StreamState {
                     .tools
                     .entry(index)
                     .or_insert_with(|| json!({"id":"","function":{"name":"","arguments":""}}));
-                for (path, field) in [
-                    ("/id", "id"),
-                    ("/function/name", "name"),
-                    ("/function/arguments", "arguments"),
-                ] {
-                    if let Some(text) = tool.pointer(path).and_then(Value::as_str) {
-                        let target = if field == "id" {
-                            &mut entry[field]
-                        } else {
-                            &mut entry["function"][field]
-                        };
-                        if let Value::String(value) = target {
-                            value.push_str(text);
-                        }
-                    }
+                if let Some(text) = id_str
+                    && let Value::String(value) = &mut entry["id"]
+                {
+                    value.push_str(text);
+                }
+                if let Some(text) = name_str
+                    && let Value::String(value) = &mut entry["function"]["name"]
+                {
+                    value.push_str(text);
+                }
+                if let Some(text) = args_str
+                    && let Value::String(value) = &mut entry["function"]["arguments"]
+                {
+                    value.push_str(text);
                 }
             }
         }
-        message(
-            &mut output,
-            &json!({"content":delta["content"],"reasoning_content":delta["reasoning_content"]}),
-            self.kind,
-        )?;
-        if let Some(logprobs) = choice.pointer("/logprobs/content") {
+        let content_str = delta["content"].as_str().filter(|s| !s.is_empty());
+        let reasoning_str = delta["reasoning_content"]
+            .as_str()
+            .filter(|s| !s.is_empty());
+        let logprobs = choice.pointer("/logprobs/content");
+        if content_str.is_none() && reasoning_str.is_none() && logprobs.is_none() {
+            return Ok(());
+        }
+        let mut output = base(self.kind, &self.model, false);
+        let target = match self.kind {
+            Kind::Chat => &mut output["message"],
+            Kind::Generate => &mut output,
+        };
+        if let Some(text) = content_str {
+            target[if self.kind == Kind::Chat {
+                "content"
+            } else {
+                "response"
+            }] = json!(text);
+        }
+        if let Some(thinking) = reasoning_str {
+            target["thinking"] = json!(thinking);
+        }
+        if let Some(logprobs) = logprobs {
             output["logprobs"] = logprobs.clone();
         }
-        if delta["content"].as_str().is_some_and(|s| !s.is_empty())
-            || delta["reasoning_content"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty())
-            || output.get("logprobs").is_some()
-        {
-            self.queue.push_back(output);
-        }
+        self.queue.push_back(output);
         Ok(())
     }
 }

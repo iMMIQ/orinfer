@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    os::{fd::AsRawFd, unix::fs::PermissionsExt},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::{
         Arc, Mutex as SyncMutex,
@@ -24,15 +25,32 @@ use std::{
 };
 use tokio::{
     process::{Child, Command},
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, Notify, RwLock, Semaphore},
 };
 
 type Result<T> = std::result::Result<T, String>;
+const MEMINFO_CACHE_TTL: Duration = Duration::from_millis(50);
+
+fn open_pidfd(pid: u32) -> Option<OwnedFd> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: SYS_pidfd_open with flags=0 is a pure Linux kernel syscall
+        // returning a new owned file descriptor or -1 on error (e.g. ENOSYS).
+        let fd =
+            unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint) };
+        if fd >= 0 {
+            // SAFETY: fd was freshly returned by SYS_pidfd_open and is exclusively owned here.
+            return Some(unsafe { OwnedFd::from_raw_fd(fd as std::os::fd::RawFd) });
+        }
+    }
+    None
+}
 
 struct Runner {
     key: String,
     model: String,
     child: Mutex<Child>,
+    pidfd: Option<OwnedFd>,
     client: reqwest::Client,
     active: AtomicUsize,
     last_used: SyncMutex<Instant>,
@@ -42,7 +60,39 @@ struct Runner {
     directory: PathBuf,
     pid: u32,
     batch: bool,
+    notify: Arc<Notify>,
 }
+impl Runner {
+    /// Non-blocking, lock-free exit check via Linux pidfd when available.
+    fn is_dead_fast(&self) -> Option<bool> {
+        let fd = self.pidfd.as_ref()?;
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to one valid pollfd with a live OwnedFd; timeout 0 is non-blocking.
+        let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ret >= 0 {
+            Some(ret > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
+        } else {
+            None
+        }
+    }
+    async fn is_dead(&self) -> Result<bool> {
+        if let Some(dead) = self.is_dead_fast() {
+            return Ok(dead);
+        }
+        Ok(self
+            .child
+            .lock()
+            .await
+            .try_wait()
+            .map_err(|e| e.to_string())?
+            .is_some())
+    }
+}
+
 #[derive(Default)]
 struct BudgetTotals {
     requests: usize,
@@ -57,22 +107,28 @@ struct MemoryBudget {
     bytes: usize,
     kind: BudgetKind,
     total: Arc<SyncMutex<BudgetTotals>>,
+    notify: Arc<Notify>,
 }
 impl Drop for MemoryBudget {
     fn drop(&mut self) {
-        let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
-        let used = match self.kind {
-            BudgetKind::Request => &mut total.requests,
-            BudgetKind::Loading => &mut total.loading,
-        };
-        *used = used.saturating_sub(self.bytes);
+        {
+            let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+            let used = match self.kind {
+                BudgetKind::Request => &mut total.requests,
+                BudgetKind::Loading => &mut total.loading,
+            };
+            *used = used.saturating_sub(self.bytes);
+        }
+        self.notify.notify_waiters();
     }
 }
 struct Lease(Arc<Runner>, Option<MemoryBudget>);
 impl Drop for Lease {
     fn drop(&mut self) {
         *self.0.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-        self.0.active.fetch_sub(1, Ordering::AcqRel);
+        if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.notify.notify_waiters();
+        }
     }
 }
 enum Acquisition {
@@ -83,33 +139,24 @@ struct Manager {
     config: ManagerConfig,
     directory: PathBuf,
     executable: PathBuf,
-    records: Mutex<BTreeMap<String, ModelRecord>>,
-    runners: Mutex<BTreeMap<String, Arc<Runner>>>,
+    api_key: Option<Arc<str>>,
+    records: RwLock<BTreeMap<String, ModelRecord>>,
+    registry_io: Mutex<()>,
+    runners: RwLock<BTreeMap<String, Arc<Runner>>>,
     failures: Mutex<BTreeMap<String, (Instant, String)>>,
     transition: Semaphore,
     requests: Arc<Semaphore>,
     body_memory: Arc<Semaphore>,
     budgets: Arc<SyncMutex<BudgetTotals>>,
+    mem_cache: SyncMutex<Option<(Instant, usize)>>,
     gpu_owner: SyncMutex<Option<File>>,
+    state_notify: Arc<Notify>,
+    http_counters: Arc<crate::http::HttpCounters>,
     stopping: AtomicBool,
 }
 
 pub(crate) fn locked_file(path: &std::path::Path) -> Result<File> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    // SAFETY: The live descriptor stays owned until model teardown completes.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(format!("Resource lock is busy: {}", path.display()));
-    }
-    Ok(file)
+    crate::http::locked_file(path)
 }
 fn private_directory(path: &std::path::Path) -> Result<()> {
     fs::create_dir_all(path).map_err(|e| e.to_string())?;
@@ -134,17 +181,44 @@ fn available_bytes() -> Result<usize> {
         .and_then(|kb| kb.checked_mul(1024))
         .ok_or_else(|| "Cannot read unified memory availability".into())
 }
+/// Zero-allocation SHA-256 identity over execution-relevant profile fields
+/// (ignores alias name and `default_request_params`).
 fn runner_key(record: &ModelRecord) -> String {
-    let mut options = record.options.clone();
-    options.default_request_params.clear();
-    orinfer_engine::artifact::sha256(
-        &serde_json::to_vec(&(
-            record.identity.as_str(),
-            record.execution_package.as_str(),
-            options,
-        ))
-        .unwrap(),
-    )
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut feed = |s: &str| {
+        hasher.update((s.len() as u64).to_le_bytes());
+        hasher.update(s.as_bytes());
+    };
+    feed(&record.identity);
+    feed(&record.execution_package);
+    let o = &record.options;
+    feed(&o.cuda_graph);
+    feed(&o.mtp_drafts);
+    feed(&o.resident_experts);
+    for n in [
+        o.prefix_cache_mib,
+        o.kv_offload_mib,
+        o.max_active_requests,
+        o.max_batch_tokens,
+        o.max_speculative_tokens,
+        o.memory_reserve_mib,
+        o.preprocess_workers,
+        o.preprocess_memory_mib,
+        o.image_cache_mib,
+        o.request_body_mib,
+    ] {
+        hasher.update((n as u64).to_le_bytes());
+    }
+    hasher.update(o.prefill_budget_ms.to_bits().to_le_bytes());
+    hasher.update(o.target_tpot_ms.to_bits().to_le_bytes());
+    hasher.update([
+        u8::from(o.load_workers.is_some()),
+        u8::from(o.verify_weights),
+        u8::from(o.prompt_lookup),
+    ]);
+    hasher.update((o.load_workers.unwrap_or(0) as u64).to_le_bytes());
+    hex::encode(hasher.finalize())
 }
 
 fn retryable(message: &str) -> bool {
@@ -157,6 +231,24 @@ fn retryable(message: &str) -> bool {
 }
 
 impl Manager {
+    /// Atomically mutate and persist `models.json` off the async executor
+    /// without holding the `records` RwLock across `fsync`.
+    async fn update_records<T, F>(&self, mutate: F) -> Result<T>
+    where
+        F: FnOnce(&mut BTreeMap<String, ModelRecord>) -> Result<T>,
+    {
+        let _io = self.registry_io.lock().await;
+        let mut updated = self.records.read().await.clone();
+        let outcome = mutate(&mut updated)?;
+        let data_dir = self.config.data_dir.clone();
+        let snapshot = updated.clone();
+        tokio::task::spawn_blocking(move || registry::write(&data_dir, &snapshot))
+            .await
+            .map_err(|e| e.to_string())??;
+        *self.records.write().await = updated;
+        Ok(outcome)
+    }
+
     async fn acquire(self: &Arc<Self>, name: &str) -> Result<(Lease, ModelRecord)> {
         let manager = Arc::clone(self);
         let name = name.to_owned();
@@ -169,6 +261,8 @@ impl Manager {
                 if reply.is_closed() {
                     return;
                 }
+                // Register wakeup before checking state so we never miss a transition.
+                let notified = manager.state_notify.notified();
                 // Ready models can accept work while another model starts or
                 // unloads. Only lifecycle changes need the transition permit.
                 let result = match manager.ready(&name).await {
@@ -196,6 +290,7 @@ impl Manager {
                         drop(budget);
                         if result.is_ok() {
                             lease.0.loading.store(false, Ordering::Release);
+                            manager.state_notify.notify_waiters();
                         }
                         result.map(|()| (lease, record))
                     }
@@ -211,6 +306,7 @@ impl Manager {
                 }
                 tokio::select! {
                     _ = reply.closed() => return,
+                    _ = notified => {}
                     _ = tokio::time::sleep(Duration::from_millis(100)) => {}
                 }
             }
@@ -223,14 +319,15 @@ impl Manager {
         }
         let record = self
             .records
-            .lock()
+            .read()
             .await
             .get(name)
             .cloned()
             .ok_or_else(|| format!("Unknown model: {name}"))?;
+        let key = runner_key(&record);
         let lease = {
-            let runners = self.runners.lock().await;
-            let Some(runner) = runners.get(&runner_key(&record)) else {
+            let runners = self.runners.read().await;
+            let Some(runner) = runners.get(&key) else {
                 return Ok(None);
             };
             if runner.loading.load(Ordering::Acquire) {
@@ -242,20 +339,13 @@ impl Manager {
             if runner.draining.load(Ordering::Acquire) {
                 return Err("Model is draining".into());
             }
-            // Claiming a lease and marking a worker for eviction share this
-            // lock, so an idle eviction cannot race a newly active request.
+            // Claiming a lease (read lock) and marking a worker for eviction
+            // (write lock in claim_idle/remove_runner) are mutually exclusive,
+            // so idle eviction cannot race a newly active request.
             runner.active.fetch_add(1, Ordering::AcqRel);
             Lease(Arc::clone(runner), None)
         };
-        let exited = lease
-            .0
-            .child
-            .lock()
-            .await
-            .try_wait()
-            .map_err(|e| e.to_string())?
-            .is_some();
-        if exited {
+        if lease.0.is_dead().await? {
             return Ok(None);
         }
         Ok(Some((lease, record)))
@@ -268,7 +358,7 @@ impl Manager {
         }
         let record = self
             .records
-            .lock()
+            .read()
             .await
             .get(name)
             .cloned()
@@ -276,7 +366,7 @@ impl Manager {
         let key = runner_key(&record);
         // Only an exited worker can remain after the ready check. Startup and
         // sweep also hold transition, so no replacement can be removed here.
-        self.runners.lock().await.remove(&key);
+        self.runners.write().await.remove(&key);
         if let Some((at, message)) = self.failures.lock().await.get(&key)
             && at.elapsed() < Duration::from_secs(10)
         {
@@ -287,7 +377,7 @@ impl Manager {
             Ok((runner, budget)) => {
                 runner.active.store(1, Ordering::Release);
                 self.runners
-                    .lock()
+                    .write()
                     .await
                     .insert(key.clone(), Arc::clone(&runner));
                 self.failures.lock().await.remove(&key);
@@ -307,25 +397,39 @@ impl Manager {
     }
 
     async fn start(&self, record: &ModelRecord, key: &str) -> Result<(Arc<Runner>, MemoryBudget)> {
-        let actual = orinfer_engine::artifact::sha256(
-            &fs::read(record.path.join("cache/model.json")).map_err(|e| e.to_string())?,
-        );
-        if actual != record.identity {
-            return Err("Model identity changed; import the new version before loading".into());
-        }
+        let model_json = record.path.join("cache/model.json");
+        let expected_identity = record.identity.clone();
+        tokio::task::spawn_blocking(move || {
+            let actual = orinfer_engine::artifact::sha256(
+                &fs::read(&model_json).map_err(|e| e.to_string())?,
+            );
+            if actual != expected_identity {
+                return Err("Model identity changed; import the new version before loading".into());
+            }
+            Ok::<_, String>(())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         self.reserve_space(record).await?;
         let budget = self.reserve_budget(record.load_bytes, BudgetKind::Loading)?;
         let directory = self.directory.join(&key[..16]);
-        private_directory(&directory)?;
-        let socket = directory.join("worker.sock");
-        if socket.exists() {
-            fs::remove_file(&socket).map_err(|e| e.to_string())?;
-        }
-        let log = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(directory.join("worker.log"))
-            .map_err(|e| e.to_string())?;
+        let prep_dir = directory.clone();
+        let (socket, log, log_out) = tokio::task::spawn_blocking(move || -> Result<_> {
+            private_directory(&prep_dir)?;
+            let socket = prep_dir.join("worker.sock");
+            if socket.exists() {
+                fs::remove_file(&socket).map_err(|e| e.to_string())?;
+            }
+            let log = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(prep_dir.join("worker.log"))
+                .map_err(|e| e.to_string())?;
+            let log_out = log.try_clone().map_err(|e| e.to_string())?;
+            Ok((socket, log, log_out))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         let mut options = record.options.clone();
         // Alias-specific sampling defaults are applied by the gateway.
         options.default_request_params.clear();
@@ -341,7 +445,7 @@ impl Manager {
             .arg(directory.join("gpu.lock"))
             .args(options.arguments())
             .stdin(std::process::Stdio::null())
-            .stdout(log.try_clone().map_err(|e| e.to_string())?)
+            .stdout(log_out)
             .stderr(log);
         let client = reqwest::Client::builder()
             .no_proxy()
@@ -351,11 +455,13 @@ impl Manager {
             .map_err(|e| e.to_string())?;
         let child = command.spawn().map_err(|e| e.to_string())?;
         let pid = child.id().ok_or("Worker did not start")?;
+        let pidfd = open_pidfd(pid);
         Ok((
             Arc::new(Runner {
                 key: key.into(),
                 model: record.name.clone(),
                 child: Mutex::new(child),
+                pidfd,
                 client,
                 active: AtomicUsize::new(0),
                 last_used: SyncMutex::new(Instant::now()),
@@ -365,6 +471,7 @@ impl Manager {
                 loading: AtomicBool::new(true),
                 directory,
                 pid,
+                notify: Arc::clone(&self.state_notify),
             }),
             budget,
         ))
@@ -427,15 +534,28 @@ impl Manager {
         );
         Ok(())
     }
+    fn invalidate_memory_cache(&self) {
+        *self.mem_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     fn memory_headroom(&self) -> Result<usize> {
         let reserve = self
             .config
             .memory_reserve_mib
             .checked_mul(1 << 20)
             .ok_or("Memory reserve overflow")?;
-        Ok(available_bytes()?.saturating_sub(reserve))
+        let now = Instant::now();
+        if let Some((at, bytes)) = *self.mem_cache.lock().unwrap_or_else(|e| e.into_inner())
+            && now.saturating_duration_since(at) < MEMINFO_CACHE_TTL
+        {
+            return Ok(bytes.saturating_sub(reserve));
+        }
+        let bytes = available_bytes()?;
+        *self.mem_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, bytes));
+        Ok(bytes.saturating_sub(reserve))
     }
     fn reserve_budget(&self, bytes: usize, kind: BudgetKind) -> Result<MemoryBudget> {
+        // Read /proc/meminfo (with short TTL cache) outside the global budgets lock.
+        let headroom = self.memory_headroom()?;
         let mut total = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
         // Keep pending loads fully reserved until ready, even while their
         // partial allocations already appear in MemAvailable. This errs on
@@ -445,7 +565,7 @@ impl Manager {
             .checked_add(total.loading)
             .and_then(|n| n.checked_add(bytes))
             .ok_or("Global memory budget overflow")?;
-        if self.memory_headroom()? < proposed {
+        if headroom < proposed {
             return Err("Insufficient unified memory for allocation budget".into());
         }
         match kind {
@@ -456,20 +576,22 @@ impl Manager {
             bytes,
             kind,
             total: Arc::clone(&self.budgets),
+            notify: Arc::clone(&self.state_notify),
         })
     }
     async fn reserve_space(&self, record: &ModelRecord) -> Result<()> {
         loop {
-            let runners: Vec<_> = self.runners.lock().await.values().cloned().collect();
+            let runner_count = self.runners.read().await.len();
             let count_full = self
                 .config
                 .max_loaded_models
-                .is_some_and(|n| runners.len() >= n);
+                .is_some_and(|n| runner_count >= n);
+            let headroom = self.memory_headroom()?;
             let fits = {
                 // Both request state and overlapping loads reserve against one
                 // ledger. A final atomic reservation in start() rechecks races.
                 let total = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
-                self.memory_headroom()?
+                headroom
                     .saturating_sub(total.requests)
                     .saturating_sub(total.loading)
                     >= record.load_bytes
@@ -490,10 +612,11 @@ impl Manager {
         }
         Ok(())
     }
-    // Caller holds transition. Claim under the same lock as ready(), before
-    // waiting for process teardown; keep_alive never prevents pressure eviction.
+    // Caller holds transition. Take write lock on `runners` (mutually exclusive
+    // with `ready()`'s read lock) before waiting for process teardown; keep_alive
+    // never prevents pressure eviction.
     async fn claim_idle(&self) -> Option<Arc<Runner>> {
-        let runners = self.runners.lock().await;
+        let runners = self.runners.write().await;
         let victim = runners
             .values()
             .filter(|r| {
@@ -506,13 +629,13 @@ impl Manager {
         victim.draining.store(true, Ordering::Release);
         Some(victim)
     }
-    async fn reserve_request_with_eviction(
+    async fn reserve_request_with_eviction_tokens(
         &self,
         record: &ModelRecord,
-        request: &Value,
+        max_output_tokens: Option<u64>,
         input_bytes: usize,
     ) -> Result<MemoryBudget> {
-        match self.reserve_request(record, request, input_bytes) {
+        match self.reserve_request_tokens(record, max_output_tokens, input_bytes) {
             Ok(budget) => return Ok(budget),
             Err(error) if !error.starts_with("Insufficient unified memory") => return Err(error),
             Err(_) => {}
@@ -526,7 +649,7 @@ impl Manager {
             if self.stopping.load(Ordering::Acquire) {
                 return Err("Service is stopping".into());
             }
-            let error = match self.reserve_request(record, request, input_bytes) {
+            let error = match self.reserve_request_tokens(record, max_output_tokens, input_bytes) {
                 Ok(budget) => return Ok(budget),
                 Err(error) if error.starts_with("Insufficient unified memory") => error,
                 Err(error) => return Err(error),
@@ -537,7 +660,8 @@ impl Manager {
             self.remove_runner(&victim).await?;
         }
     }
-    fn reserve_request(
+    #[cfg(test)]
+    async fn reserve_request_with_eviction(
         &self,
         record: &ModelRecord,
         request: &Value,
@@ -546,8 +670,17 @@ impl Manager {
         let output = request
             .get("max_completion_tokens")
             .or_else(|| request.get("max_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(8192);
+            .and_then(Value::as_u64);
+        self.reserve_request_with_eviction_tokens(record, output, input_bytes)
+            .await
+    }
+    fn reserve_request_tokens(
+        &self,
+        record: &ModelRecord,
+        max_output_tokens: Option<u64>,
+        input_bytes: usize,
+    ) -> Result<MemoryBudget> {
+        let output = max_output_tokens.unwrap_or(8192);
         let tokens = input_bytes
             .saturating_add(usize::try_from(output).unwrap_or(usize::MAX))
             .min(record.max_context);
@@ -557,6 +690,19 @@ impl Manager {
             .and_then(|n| n.checked_add(record.sequence_bytes))
             .ok_or("Request memory estimate overflow")?;
         self.reserve_budget(bytes, BudgetKind::Request)
+    }
+    #[cfg(test)]
+    fn reserve_request(
+        &self,
+        record: &ModelRecord,
+        request: &Value,
+        input_bytes: usize,
+    ) -> Result<MemoryBudget> {
+        let output = request
+            .get("max_completion_tokens")
+            .or_else(|| request.get("max_tokens"))
+            .and_then(Value::as_u64);
+        self.reserve_request_tokens(record, output, input_bytes)
     }
     fn command(&self) -> Command {
         let mut command = Command::new(&self.executable);
@@ -582,7 +728,7 @@ impl Manager {
 
     async fn remove_runner(&self, runner: &Arc<Runner>) -> Result<()> {
         {
-            let _runners = self.runners.lock().await;
+            let _runners = self.runners.write().await;
             runner.draining.store(true, Ordering::Release);
         }
         let mut child = runner.child.lock().await;
@@ -600,7 +746,7 @@ impl Manager {
                 }
             }
         }
-        let mut runners = self.runners.lock().await;
+        let mut runners = self.runners.write().await;
         if runners
             .get(&runner.key)
             .is_some_and(|current| Arc::ptr_eq(current, runner))
@@ -609,11 +755,13 @@ impl Manager {
             let _ = fs::remove_file(runner.directory.join("worker.sock"));
         }
         drop(runners);
+        self.invalidate_memory_cache();
         self.release_gpu_if_idle().await;
+        self.state_notify.notify_waiters();
         Ok(())
     }
     async fn release_gpu_if_idle(&self) {
-        if self.runners.lock().await.is_empty() {
+        if self.runners.read().await.is_empty() {
             self.gpu_owner
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -623,7 +771,7 @@ impl Manager {
     async fn stop(&self, name: &str, force: bool) -> Result<()> {
         let record = self
             .records
-            .lock()
+            .read()
             .await
             .get(name)
             .cloned()
@@ -634,7 +782,7 @@ impl Manager {
             .await
             .map_err(|_| "Service is stopping")?;
         let runner = {
-            let runners = self.runners.lock().await;
+            let runners = self.runners.write().await;
             let Some(runner) = runners.get(&runner_key(&record)).cloned() else {
                 return Ok(());
             };
@@ -643,26 +791,36 @@ impl Manager {
         };
         drop(transition);
         let at = Instant::now();
-        while !force && runner.active.load(Ordering::Acquire) != 0 {
-            if at.elapsed() > Duration::from_secs(30) {
-                let _transition = self
-                    .transition
-                    .acquire()
-                    .await
-                    .map_err(|_| "Service is stopping")?;
-                let runners = self.runners.lock().await;
-                if runners
-                    .get(&runner.key)
-                    .is_some_and(|current| Arc::ptr_eq(current, &runner))
-                {
-                    runner.draining.store(false, Ordering::Release);
+        if !force {
+            loop {
+                let notified = self.state_notify.notified();
+                if runner.active.load(Ordering::Acquire) == 0 {
+                    break;
                 }
-                return Err(
-                    "Model still has active requests; stop again after completion or use --force"
-                        .into(),
-                );
+                if at.elapsed() > Duration::from_secs(30) {
+                    let _transition = self
+                        .transition
+                        .acquire()
+                        .await
+                        .map_err(|_| "Service is stopping")?;
+                    let runners = self.runners.write().await;
+                    if runners
+                        .get(&runner.key)
+                        .is_some_and(|current| Arc::ptr_eq(current, &runner))
+                    {
+                        runner.draining.store(false, Ordering::Release);
+                    }
+                    self.state_notify.notify_waiters();
+                    return Err(
+                        "Model still has active requests; stop again after completion or use --force"
+                            .into(),
+                    );
+                }
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                }
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         let _transition = self
             .transition
@@ -675,21 +833,14 @@ impl Manager {
         let Ok(_transition) = self.transition.try_acquire() else {
             return;
         };
-        let runners: Vec<_> = self.runners.lock().await.values().cloned().collect();
+        let runners: Vec<_> = self.runners.read().await.values().cloned().collect();
         for runner in runners {
-            let exited = runner
-                .child
-                .lock()
-                .await
-                .try_wait()
-                .ok()
-                .flatten()
-                .is_some();
+            if runner.loading.load(Ordering::Acquire) || runner.batch {
+                continue;
+            }
+            let exited = runner.is_dead().await.unwrap_or(false);
             let expired = {
-                if runner.loading.load(Ordering::Acquire) {
-                    continue;
-                }
-                let runners = self.runners.lock().await;
+                let runners = self.runners.write().await;
                 if !runners
                     .get(&runner.key)
                     .is_some_and(|current| Arc::ptr_eq(current, &runner))
@@ -716,8 +867,8 @@ impl Manager {
         }
     }
     async fn status(&self) -> Value {
-        let runners: Vec<_> = self.runners.lock().await.values().cloned().collect();
-        let records = self.records.lock().await;
+        let runners: Vec<_> = self.runners.read().await.values().cloned().collect();
+        let records = self.records.read().await;
         json!(runners.iter().map(|r| json!({"model":r.model,"pid":r.pid,"active_requests":r.active.load(Ordering::Acquire),
             "state":if r.draining.load(Ordering::Acquire) {"draining"} else if r.loading.load(Ordering::Acquire) {"loading"} else if r.batch {"batch"} else {"ready"},
             "estimated_load_bytes":records.values().find(|record| runner_key(record)==r.key).map(|record| record.load_bytes),
@@ -746,14 +897,19 @@ pub fn run(mut config: ManagerConfig) -> Result<()> {
         config,
         directory,
         executable: std::env::current_exe().map_err(|e| e.to_string())?,
-        records: Mutex::new(records),
-        runners: Mutex::new(BTreeMap::new()),
+        api_key: crate::http::api_key(),
+        records: RwLock::new(records),
+        registry_io: Mutex::new(()),
+        runners: RwLock::new(BTreeMap::new()),
         failures: Mutex::new(BTreeMap::new()),
         transition: Semaphore::new(1),
         requests: Arc::new(Semaphore::new(128)),
         body_memory: Arc::new(Semaphore::new(body_memory_mib)),
         budgets: Arc::new(SyncMutex::new(BudgetTotals::default())),
+        mem_cache: SyncMutex::new(None),
         gpu_owner: SyncMutex::new(None),
+        state_notify: Arc::new(Notify::new()),
+        http_counters: Arc::new(crate::http::HttpCounters::default()),
         stopping: AtomicBool::new(false),
     });
     let runtime = tokio::runtime::Builder::new_multi_thread()

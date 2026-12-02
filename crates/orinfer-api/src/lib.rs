@@ -2,6 +2,7 @@
 mod config;
 pub mod embeddings;
 mod encoder_service;
+pub(crate) mod http;
 pub mod manager;
 pub mod reranking;
 mod server;
