@@ -163,12 +163,9 @@ impl ModelRuntime {
                 };
                 executed_stages = batch;
                 self.scheduler_statistics.layered_prefill_iterations += batch;
-                for s in stage..stage + batch {
-                    self.execution.submit_program_rows(
-                        &frame.plan.stages[s],
-                        chunk,
-                        ExecutionPhase::Prefill,
-                    )?;
+                for program in &frame.plan.stages[stage..stage + batch] {
+                    self.execution
+                        .submit_program_rows(program, chunk, ExecutionPhase::Prefill)?;
                 }
                 frame.next += batch;
                 if frame.next == frame.plan.stages.len() {

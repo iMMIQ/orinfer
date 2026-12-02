@@ -2,25 +2,25 @@
   "schema": 1,
   "minimum_age_days": 7,
   "files": {
-    ".github/workflows/check.yml": "a7878911a0b192c652f80fc9b225641bb86beea6a061c3de462b890ef60b13a5",
-    "Cargo.lock": "2957bebfd6a685ba22ed562c321194a6797fa80c96430231c122bfcedf4ca91c",
-    "Cargo.toml": "4d46fffdeab8316849a9440fbd6b6b2da8bc03724291b9fe69342ad37f2c7b1a",
-    "crates/orinfer-api/Cargo.toml": "a39839e02152526c8da39b0f06ae83a96be90194456742bc93eabead03be75d2",
-    "crates/orinfer-ascend/Cargo.toml": "edc455759cc748f116f684ffd2270f1bdcbfe6c1aa4496658a3afed5b9febfc9",
-    "crates/orinfer-cli/Cargo.toml": "0558e894ff2959994d17172ad99e0cd1f55a39350f9cbfe8affa271fb635ca22",
-    "crates/orinfer-cuda/Cargo.toml": "fa50de81f496e6ad651180f1e7c79088616a04423228eae41836cc5de077299b",
-    "crates/orinfer-engine-core/Cargo.toml": "fba9e045afc7979234e85e47861e6014f0b44e3cdcfb0e24da4cb4bb9ce59ac9",
-    "crates/orinfer-engine/Cargo.toml": "3b204a5a8a4248b5145ffa62a8840e6e9f47854343241063b221237a85d3a9d2",
+    ".github/workflows/check.yml": "2393985d35585065a42c0d221f5b3c87d8c7ba4462e740fe97e50ffd52e6aaf6",
+    "Cargo.lock": "5c1fd0caa9e06d1d59f6160fa1aac43faf6b25b06303654ef828036e3f186c6f",
+    "Cargo.toml": "b3e8c491298a7907a7ca042d2dfc468e180d537d97c8d35e38e08d2ba45ece57",
+    "crates/orinfer-api/Cargo.toml": "54108016dc7424864c37ece062d59decb3ef0fa3cd7d200c156357ab07cbd7f9",
+    "crates/orinfer-ascend/Cargo.toml": "f54ebffb272a6490138b286b023c5c6e2d7cf8437a5cd6fef1f62e42dd23e5d4",
+    "crates/orinfer-cli/Cargo.toml": "9ec462457778adb10c3a67fcf0c3964864b1b1994161e8bfb5ef3d1808461344",
+    "crates/orinfer-cuda/Cargo.toml": "51d170e9459b3d8310a4902bb12e5aad81742433140929bf01ab62ca52ec60a6",
+    "crates/orinfer-engine-core/Cargo.toml": "dd5c4cc530773edbe90b22e8ac34cdc3093891ce782bea9d2e5d828587830377",
+    "crates/orinfer-engine/Cargo.toml": "a56b5ebe2a3873fb324bd990189369ee9baba226ab1c99f90c28dad48d04ccb8",
     "crates/orinfer-model-sdk/Cargo.toml": "323944334f5b805b04a56e63d4fd87cb9d3b95a7d3099611a0f6656a90c8b086",
     "crates/orinfer-models/Cargo.toml": "a6350bd3f1b4e68c7e11d5c58ce85dab3f454210e272b9b2c7dc8064ecf79615",
     "pyproject.toml": "68990c48d3f67709570e261f6e92c7191babee6ed99e6bc1cd6ef0f66e1b6573",
-    "rust-toolchain.toml": "7553618f800829444096beea3dce84c3d07585efda504c19adb6787369bbd9e8",
+    "rust-toolchain.toml": "2005a6440b4cf56de43085410f26315d73dece6d34a6d32920669f65f33062c4",
     "tools/build/jetson_wheels.json": "435e70191f25563446812566da873e69200bd0471958b0adaa021026fc5ab4b4",
     "tools/environments/ascend/Dockerfile": "bd7f5808824f17306b0bfc3752bd658610fce22126aa8ee151c44952a131b5ca",
     "tools/environments/ascend/run.sh": "7224e8691b1c9ea554b5ff1f8c804199b041704161fcc690879b7ed498fff37c",
     "tools/environments/cuda/pyproject.toml": "bf54ce26ccae8d16047dcb8e88994b03e045bf41e16fd86be734f3b7fe1bbbb4",
-    "tools/environments/cuda/uv.lock": "f6fec2783cfde97806852f74dbb5294b446b66ecdd0ec41c0160b623358532e0",
-    "uv.lock": "e4f8da42a34050730d8fdf224cb4d8b48c92f59f3526f7b21b85d0b14230b2c8"
+    "tools/environments/cuda/uv.lock": "6bb60314bf19cadee4d29e85eebc2246a7ba80985dcc5acc6a06fceb45f3d9d7",
+    "uv.lock": "e0b83eb2a1c432031be0cc942a2c6cae9721f2b17a607a1adab251195a4b85c1"
   },
   "releases": {
     "action/actions/cache@v5.1.0": {
@@ -35,9 +35,9 @@
       "published": "2026-10-22T02:56:04Z",
       "url": "https://api.github.com/repos/actions/setup-python/releases/tags/v7.1.0"
     },
-    "action/astral-sh/setup-uv@v10.3.3": {
-      "published": "2026-10-28T14:35:19Z",
-      "url": "https://api.github.com/repos/astral-sh/setup-uv/releases/tags/v10.3.3"
+    "action/astral-sh/setup-uv@v10.4.0": {
+      "published": "2026-11-20T14:06:19Z",
+      "url": "https://api.github.com/repos/astral-sh/setup-uv/releases/tags/v10.4.0"
     },
     "ascend/tilelang-wheel": {
       "published": "2026-09-09T07:20:07Z",
@@ -51,8 +51,8 @@
       "published": "2025-06-09T22:31:53Z",
       "url": "https://index.crates.io/ad/le/adler2"
     },
-    "cargo/ahash@0.8.12": {
-      "published": "2025-05-08T05:05:32Z",
+    "cargo/ahash@0.8.14": {
+      "published": "2026-11-25T08:49:47Z",
       "url": "https://index.crates.io/ah/as/ahash"
     },
     "cargo/aho-corasick@1.1.5": {
@@ -83,8 +83,8 @@
       "published": "2026-03-13T18:59:28Z",
       "url": "https://index.crates.io/an/st/anstyle"
     },
-    "cargo/anyhow@1.0.104": {
-      "published": "2026-07-18T20:59:37Z",
+    "cargo/anyhow@1.0.105": {
+      "published": "2026-11-23T06:21:21Z",
       "url": "https://index.crates.io/an/yh/anyhow"
     },
     "cargo/atomic-waker@1.1.2": {
@@ -155,8 +155,8 @@
       "published": "2025-11-02T17:53:51Z",
       "url": "https://index.crates.io/bo/rr/borrow-or-share"
     },
-    "cargo/bumpalo@3.20.3": {
-      "published": "2026-05-22T14:59:11Z",
+    "cargo/bumpalo@3.20.4": {
+      "published": "2026-11-13T19:44:09Z",
       "url": "https://index.crates.io/bu/mp/bumpalo"
     },
     "cargo/bytecount@0.6.9": {
@@ -175,16 +175,16 @@
       "published": "2024-04-07T19:09:06Z",
       "url": "https://index.crates.io/by/te/byteorder-lite"
     },
-    "cargo/bytes@1.12.1": {
-      "published": "2026-07-08T10:01:28Z",
+    "cargo/bytes@1.12.2": {
+      "published": "2026-11-17T20:58:59Z",
       "url": "https://index.crates.io/by/te/bytes"
     },
     "cargo/castaway@0.2.4": {
       "published": "2025-07-12T16:49:05Z",
       "url": "https://index.crates.io/ca/st/castaway"
     },
-    "cargo/cc@1.11.0": {
-      "published": "2026-11-02T08:45:33Z",
+    "cargo/cc@1.11.3": {
+      "published": "2026-11-20T11:48:48Z",
       "url": "https://index.crates.io/2/cc"
     },
     "cargo/cfg-if@1.0.5": {
@@ -199,20 +199,20 @@
       "published": "2026-08-27T17:51:13Z",
       "url": "https://index.crates.io/ch/ac/chacha20"
     },
-    "cargo/clap@4.6.7": {
-      "published": "2026-09-14T18:40:28Z",
+    "cargo/clap@4.6.10": {
+      "published": "2026-11-24T21:41:19Z",
       "url": "https://index.crates.io/cl/ap/clap"
     },
-    "cargo/clap_builder@4.6.7": {
-      "published": "2026-09-14T18:40:26Z",
+    "cargo/clap_builder@4.6.10": {
+      "published": "2026-11-24T21:41:17Z",
       "url": "https://index.crates.io/cl/ap/clap_builder"
     },
-    "cargo/clap_derive@4.6.7": {
-      "published": "2026-09-14T18:40:23Z",
+    "cargo/clap_derive@4.6.9": {
+      "published": "2026-11-20T01:40:57Z",
       "url": "https://index.crates.io/cl/ap/clap_derive"
     },
-    "cargo/clap_lex@1.1.1": {
-      "published": "2026-09-14T18:40:24Z",
+    "cargo/clap_lex@1.1.2": {
+      "published": "2026-11-16T23:54:38Z",
       "url": "https://index.crates.io/cl/ap/clap_lex"
     },
     "cargo/cmake@0.1.58": {
@@ -231,8 +231,8 @@
       "published": "2026-05-27T03:28:38Z",
       "url": "https://index.crates.io/co/mp/compact_str"
     },
-    "cargo/const-oid@0.10.2": {
-      "published": "2026-01-07T23:11:57Z",
+    "cargo/const-oid@0.10.3": {
+      "published": "2026-11-10T17:17:10Z",
       "url": "https://index.crates.io/co/ns/const-oid"
     },
     "cargo/core-foundation-sys@0.8.7": {
@@ -251,8 +251,8 @@
       "published": "2026-08-26T18:39:59Z",
       "url": "https://index.crates.io/cp/uf/cpufeatures"
     },
-    "cargo/crc32fast@1.5.4": {
-      "published": "2026-11-01T20:23:57Z",
+    "cargo/crc32fast@1.5.6": {
+      "published": "2026-11-24T11:18:29Z",
       "url": "https://index.crates.io/cr/c3/crc32fast"
     },
     "cargo/crossbeam-deque@0.8.8": {
@@ -335,8 +335,8 @@
       "published": "2026-10-06T18:29:04Z",
       "url": "https://index.crates.io/ei/th/either"
     },
-    "cargo/email_address@0.2.9": {
-      "published": "2024-07-31T22:44:11Z",
+    "cargo/email_address@0.2.10": {
+      "published": "2026-11-16T19:58:10Z",
       "url": "https://index.crates.io/em/ai/email_address"
     },
     "cargo/encoding_rs@0.8.44": {
@@ -347,8 +347,8 @@
       "published": "2026-10-13T23:06:49Z",
       "url": "https://index.crates.io/eq/ui/equivalent"
     },
-    "cargo/errno@0.3.14": {
-      "published": "2025-09-09T04:35:15Z",
+    "cargo/errno@0.3.15": {
+      "published": "2026-11-12T09:54:35Z",
       "url": "https://index.crates.io/er/rn/errno"
     },
     "cargo/esaxx-rs@0.1.10": {
@@ -363,8 +363,8 @@
       "published": "2025-12-13T03:45:38Z",
       "url": "https://index.crates.io/fa/nc/fancy-regex"
     },
-    "cargo/fancy-regex@0.19.2": {
-      "published": "2026-09-13T02:28:32Z",
+    "cargo/fancy-regex@0.20.2": {
+      "published": "2026-11-11T21:09:13Z",
       "url": "https://index.crates.io/fa/nc/fancy-regex"
     },
     "cargo/fastrand@2.5.0": {
@@ -375,16 +375,16 @@
       "published": "2024-12-06T03:16:12Z",
       "url": "https://index.crates.io/fd/ef/fdeflate"
     },
-    "cargo/filetime@0.2.29": {
-      "published": "2026-05-12T22:38:22Z",
+    "cargo/filetime@0.2.30": {
+      "published": "2026-11-16T21:02:27Z",
       "url": "https://index.crates.io/fi/le/filetime"
     },
     "cargo/find-msvc-tools@0.1.15": {
       "published": "2026-10-19T07:39:37Z",
       "url": "https://index.crates.io/fi/nd/find-msvc-tools"
     },
-    "cargo/flate2@1.1.10": {
-      "published": "2026-08-28T04:35:22Z",
+    "cargo/flate2@1.1.11": {
+      "published": "2026-11-06T09:20:41Z",
       "url": "https://index.crates.io/fl/at/flate2"
     },
     "cargo/fluent-uri@0.4.1": {
@@ -399,8 +399,8 @@
       "published": "2025-08-23T19:14:01Z",
       "url": "https://index.crates.io/fo/ld/foldhash"
     },
-    "cargo/form_urlencoded@1.2.2": {
-      "published": "2025-08-21T08:47:43Z",
+    "cargo/form_urlencoded@1.2.3": {
+      "published": "2026-11-20T23:02:49Z",
       "url": "https://index.crates.io/fo/rm/form_urlencoded"
     },
     "cargo/fraction@0.17.0": {
@@ -459,8 +459,8 @@
       "published": "2025-11-20T16:47:18Z",
       "url": "https://index.crates.io/ha/sh/hashbrown"
     },
-    "cargo/hashbrown@0.17.1": {
-      "published": "2026-05-09T04:35:04Z",
+    "cargo/hashbrown@0.17.2": {
+      "published": "2026-11-22T01:08:02Z",
       "url": "https://index.crates.io/ha/sh/hashbrown"
     },
     "cargo/heck@0.5.0": {
@@ -507,8 +507,8 @@
       "published": "2026-09-24T17:47:59Z",
       "url": "https://index.crates.io/hy/pe/hyper-util"
     },
-    "cargo/hyper@1.12.0": {
-      "published": "2026-10-06T15:57:18Z",
+    "cargo/hyper@1.13.0": {
+      "published": "2026-11-23T21:22:31Z",
       "url": "https://index.crates.io/hy/pe/hyper"
     },
     "cargo/icu_collections@2.4.0": {
@@ -575,8 +575,8 @@
       "published": "2024-12-31T12:32:06Z",
       "url": "https://index.crates.io/it/er/itertools"
     },
-    "cargo/itoa@1.0.18": {
-      "published": "2026-03-20T00:12:37Z",
+    "cargo/itoa@1.0.19": {
+      "published": "2026-11-09T01:42:29Z",
       "url": "https://index.crates.io/it/oa/itoa"
     },
     "cargo/jni-macros@0.22.4": {
@@ -603,16 +603,16 @@
       "published": "2026-10-30T06:15:06Z",
       "url": "https://index.crates.io/js/-s/js-sys"
     },
-    "cargo/jsonschema-regex@0.60.2": {
-      "published": "2026-10-26T22:26:23Z",
+    "cargo/jsonschema-regex@0.63.1": {
+      "published": "2026-11-23T10:21:52Z",
       "url": "https://index.crates.io/js/on/jsonschema-regex"
     },
-    "cargo/jsonschema-value@0.60.2": {
-      "published": "2026-10-26T22:26:20Z",
+    "cargo/jsonschema-value@0.63.1": {
+      "published": "2026-11-23T10:21:49Z",
       "url": "https://index.crates.io/js/on/jsonschema-value"
     },
-    "cargo/jsonschema@0.60.2": {
-      "published": "2026-10-26T22:27:27Z",
+    "cargo/jsonschema@0.63.1": {
+      "published": "2026-11-23T10:22:59Z",
       "url": "https://index.crates.io/js/on/jsonschema"
     },
     "cargo/lazy_static@1.5.1": {
@@ -623,8 +623,8 @@
       "published": "2026-10-16T22:56:46Z",
       "url": "https://index.crates.io/li/bc/libc"
     },
-    "cargo/libloading@0.9.0": {
-      "published": "2025-11-05T23:15:12Z",
+    "cargo/libloading@0.9.1": {
+      "published": "2026-11-13T14:41:56Z",
       "url": "https://index.crates.io/li/bl/libloading"
     },
     "cargo/linux-raw-sys@0.12.1": {
@@ -679,20 +679,20 @@
       "published": "2026-03-11T12:04:41Z",
       "url": "https://index.crates.io/mi/cr/micromap"
     },
-    "cargo/mime@0.3.17": {
-      "published": "2023-03-20T15:05:04Z",
+    "cargo/mime@0.3.18": {
+      "published": "2026-11-05T13:59:51Z",
       "url": "https://index.crates.io/mi/me/mime"
     },
     "cargo/mime_guess@2.0.5": {
       "published": "2024-06-29T07:32:21Z",
       "url": "https://index.crates.io/mi/me/mime_guess"
     },
-    "cargo/minijinja-contrib@3.0.5": {
-      "published": "2026-10-29T23:48:37Z",
+    "cargo/minijinja-contrib@3.1.0": {
+      "published": "2026-11-07T19:29:38Z",
       "url": "https://index.crates.io/mi/ni/minijinja-contrib"
     },
-    "cargo/minijinja@3.0.5": {
-      "published": "2026-10-29T23:48:31Z",
+    "cargo/minijinja@3.1.0": {
+      "published": "2026-11-07T19:29:30Z",
       "url": "https://index.crates.io/mi/ni/minijinja"
     },
     "cargo/minimal-lexical@0.2.1": {
@@ -707,8 +707,8 @@
       "published": "2026-03-13T00:19:26Z",
       "url": "https://index.crates.io/mi/ni/miniz_oxide"
     },
-    "cargo/mio@1.2.4": {
-      "published": "2026-10-03T16:33:10Z",
+    "cargo/mio@1.2.5": {
+      "published": "2026-11-13T17:07:23Z",
       "url": "https://index.crates.io/3/m/mio"
     },
     "cargo/monostate-impl@0.1.18": {
@@ -803,8 +803,8 @@
       "published": "2025-08-21T08:46:50Z",
       "url": "https://index.crates.io/pe/rc/percent-encoding"
     },
-    "cargo/pin-project-lite@0.2.17": {
-      "published": "2026-02-27T15:19:08Z",
+    "cargo/pin-project-lite@0.2.18": {
+      "published": "2026-11-19T16:48:32Z",
       "url": "https://index.crates.io/pi/n-/pin-project-lite"
     },
     "cargo/pkg-config@0.3.34": {
@@ -863,8 +863,8 @@
       "published": "2026-02-03T09:53:46Z",
       "url": "https://index.crates.io/r-/ef/r-efi"
     },
-    "cargo/rand@0.10.3": {
-      "published": "2026-09-20T06:37:47Z",
+    "cargo/rand@0.10.4": {
+      "published": "2026-11-15T13:54:26Z",
       "url": "https://index.crates.io/ra/nd/rand"
     },
     "cargo/rand@0.9.5": {
@@ -883,8 +883,8 @@
       "published": "2026-01-13T09:22:22Z",
       "url": "https://index.crates.io/ra/nd/rand_core"
     },
-    "cargo/rand_pcg@0.10.2": {
-      "published": "2026-04-11T13:36:48Z",
+    "cargo/rand_pcg@0.10.3": {
+      "published": "2026-11-18T14:23:33Z",
       "url": "https://index.crates.io/ra/nd/rand_pcg"
     },
     "cargo/rayon-cond@0.4.0": {
@@ -915,24 +915,24 @@
       "published": "2026-08-19T04:27:28Z",
       "url": "https://index.crates.io/re/f-/ref-cast"
     },
-    "cargo/referencing@0.60.2": {
-      "published": "2026-10-26T22:26:15Z",
+    "cargo/referencing@0.63.1": {
+      "published": "2026-11-23T10:21:44Z",
       "url": "https://index.crates.io/re/fe/referencing"
     },
-    "cargo/regex-automata@0.4.18": {
-      "published": "2026-08-04T13:10:37Z",
+    "cargo/regex-automata@0.4.19": {
+      "published": "2026-11-18T02:53:07Z",
       "url": "https://index.crates.io/re/ge/regex-automata"
     },
     "cargo/regex-lite@0.1.9": {
       "published": "2026-02-03T13:47:43Z",
       "url": "https://index.crates.io/re/ge/regex-lite"
     },
-    "cargo/regex-syntax@0.8.11": {
-      "published": "2026-06-09T15:00:25Z",
+    "cargo/regex-syntax@0.8.12": {
+      "published": "2026-11-18T02:52:58Z",
       "url": "https://index.crates.io/re/ge/regex-syntax"
     },
-    "cargo/regex@1.13.1": {
-      "published": "2026-07-15T20:19:35Z",
+    "cargo/regex@1.13.2": {
+      "published": "2026-11-18T02:53:15Z",
       "url": "https://index.crates.io/re/ge/regex"
     },
     "cargo/reqwest@0.13.5": {
@@ -943,8 +943,8 @@
       "published": "2025-03-11T19:42:03Z",
       "url": "https://index.crates.io/ri/ng/ring"
     },
-    "cargo/rubato@5.0.1": {
-      "published": "2026-10-01T07:02:32Z",
+    "cargo/rubato@5.1.0": {
+      "published": "2026-11-12T23:12:08Z",
       "url": "https://index.crates.io/ru/ba/rubato"
     },
     "cargo/rustc-hash@2.1.3": {
@@ -967,8 +967,8 @@
       "published": "2026-10-13T09:30:35Z",
       "url": "https://index.crates.io/ru/st/rustls-native-certs"
     },
-    "cargo/rustls-pki-types@1.15.1": {
-      "published": "2026-07-23T09:56:11Z",
+    "cargo/rustls-pki-types@1.16.0": {
+      "published": "2026-11-10T17:38:32Z",
       "url": "https://index.crates.io/ru/st/rustls-pki-types"
     },
     "cargo/rustls-platform-verifier-android@0.2.0": {
@@ -979,8 +979,8 @@
       "published": "2026-09-24T20:39:00Z",
       "url": "https://index.crates.io/ru/st/rustls-platform-verifier"
     },
-    "cargo/rustls-webpki@0.103.16": {
-      "published": "2026-10-20T08:58:28Z",
+    "cargo/rustls-webpki@0.103.17": {
+      "published": "2026-11-12T17:39:47Z",
       "url": "https://index.crates.io/ru/st/rustls-webpki"
     },
     "cargo/rustls@0.23.46": {
@@ -1075,8 +1075,8 @@
       "published": "2026-01-31T12:59:22Z",
       "url": "https://index.crates.io/sl/ab/slab"
     },
-    "cargo/smallvec@1.16.4": {
-      "published": "2026-10-23T17:08:24Z",
+    "cargo/smallvec@1.16.6": {
+      "published": "2026-11-18T08:09:40Z",
       "url": "https://index.crates.io/sm/al/smallvec"
     },
     "cargo/socket2@0.6.5": {
@@ -1171,8 +1171,8 @@
       "published": "2026-07-15T00:23:48Z",
       "url": "https://index.crates.io/3/s/syn"
     },
-    "cargo/syn@3.0.9": {
-      "published": "2026-10-12T15:04:09Z",
+    "cargo/syn@3.0.10": {
+      "published": "2026-11-09T05:53:12Z",
       "url": "https://index.crates.io/3/s/syn"
     },
     "cargo/sync_wrapper@1.0.2": {
@@ -1295,8 +1295,8 @@
       "published": "2021-07-13T22:13:26Z",
       "url": "https://index.crates.io/un/tr/untrusted"
     },
-    "cargo/url@2.5.8": {
-      "published": "2026-01-05T22:14:31Z",
+    "cargo/url@2.5.9": {
+      "published": "2026-11-20T23:03:07Z",
       "url": "https://index.crates.io/3/u/url"
     },
     "cargo/utf8_iter@1.1.0": {
@@ -1327,8 +1327,8 @@
       "published": "2022-12-28T03:06:21Z",
       "url": "https://index.crates.io/vs/im/vsimd"
     },
-    "cargo/walkdir@2.5.0": {
-      "published": "2024-03-01T17:55:09Z",
+    "cargo/walkdir@2.5.1": {
+      "published": "2026-11-21T03:06:27Z",
       "url": "https://index.crates.io/wa/lk/walkdir"
     },
     "cargo/want@0.3.2": {
@@ -1375,8 +1375,8 @@
       "published": "2024-03-01T10:51:46Z",
       "url": "https://index.crates.io/we/b-/web-time"
     },
-    "cargo/webpki-root-certs@1.0.11": {
-      "published": "2026-10-23T08:25:18Z",
+    "cargo/webpki-root-certs@1.0.12": {
+      "published": "2026-11-10T21:09:05Z",
       "url": "https://index.crates.io/we/bp/webpki-root-certs"
     },
     "cargo/winapi-util@0.1.11": {
@@ -1451,12 +1451,12 @@
       "published": "2026-10-22T08:51:34Z",
       "url": "https://index.crates.io/yo/ke/yoke"
     },
-    "cargo/zerocopy-derive@0.8.63": {
-      "published": "2026-10-13T20:01:58Z",
+    "cargo/zerocopy-derive@0.8.65": {
+      "published": "2026-11-24T20:07:24Z",
       "url": "https://index.crates.io/ze/ro/zerocopy-derive"
     },
-    "cargo/zerocopy@0.8.63": {
-      "published": "2026-10-13T20:03:04Z",
+    "cargo/zerocopy@0.8.65": {
+      "published": "2026-11-24T20:08:33Z",
       "url": "https://index.crates.io/ze/ro/zerocopy"
     },
     "cargo/zerofrom-derive@0.1.8": {
@@ -1467,8 +1467,8 @@
       "published": "2026-05-12T09:08:18Z",
       "url": "https://index.crates.io/ze/ro/zerofrom"
     },
-    "cargo/zeroize@1.9.1": {
-      "published": "2026-10-06T17:49:21Z",
+    "cargo/zeroize@1.9.2": {
+      "published": "2026-11-17T14:47:39Z",
       "url": "https://index.crates.io/ze/ro/zeroize"
     },
     "cargo/zerotrie@0.2.5": {
@@ -1483,8 +1483,8 @@
       "published": "2026-10-22T08:51:43Z",
       "url": "https://index.crates.io/ze/ro/zerovec"
     },
-    "cargo/zlib-rs@0.6.8": {
-      "published": "2026-09-15T13:10:00Z",
+    "cargo/zlib-rs@0.6.9": {
+      "published": "2026-11-24T10:21:02Z",
       "url": "https://index.crates.io/zl/ib/zlib-rs"
     },
     "cargo/zmij@1.0.23": {
@@ -1499,13 +1499,17 @@
       "published": "2026-03-26T21:57:53Z",
       "url": "https://index.crates.io/zu/ne/zune-jpeg"
     },
-    "rust/1.98.1": {
-      "published": "2026-09-03T23:59:59Z",
-      "url": "https://static.rust-lang.org/dist/channel-rust-1.98.1.toml"
+    "rust/1.100.0": {
+      "published": "2026-11-12T23:59:59Z",
+      "url": "https://static.rust-lang.org/dist/channel-rust-1.100.0.toml"
     },
-    "tools/environments/cuda/uv.lock/annotated-doc@0.0.5": {
-      "published": "2026-07-28T13:50:58.129724Z",
-      "url": "https://pypi.org/pypi/annotated-doc/0.0.5/json"
+    "tools/environments/cuda/uv.lock/annotated-doc@0.0.7": {
+      "published": "2026-11-18T11:06:55.181702Z",
+      "url": "https://pypi.org/pypi/annotated-doc/0.0.7/json"
+    },
+    "tools/environments/cuda/uv.lock/annotated-types@0.8.0": {
+      "published": "2026-07-23T20:16:13.995706Z",
+      "url": "https://pypi.org/pypi/annotated-types/0.8.0/json"
     },
     "tools/environments/cuda/uv.lock/anyio@4.16.0": {
       "published": "2026-11-01T11:20:07.282381Z",
@@ -1515,29 +1519,29 @@
       "published": "2026-06-09T18:17:31.680145Z",
       "url": "https://pypi.org/pypi/apache-tvm-ffi/0.1.12/json"
     },
-    "tools/environments/cuda/uv.lock/click@8.5.0": {
-      "published": "2026-08-26T13:33:14.560531Z",
-      "url": "https://pypi.org/pypi/click/8.5.0/json"
+    "tools/environments/cuda/uv.lock/click@8.5.1": {
+      "published": "2026-11-06T17:37:01.021167Z",
+      "url": "https://pypi.org/pypi/click/8.5.1/json"
     },
-    "tools/environments/cuda/uv.lock/cloudpickle@3.1.2": {
-      "published": "2025-11-03T09:25:26.604186Z",
-      "url": "https://pypi.org/pypi/cloudpickle/3.1.2/json"
+    "tools/environments/cuda/uv.lock/cloudpickle@3.1.3": {
+      "published": "2026-11-18T10:27:18.820726Z",
+      "url": "https://pypi.org/pypi/cloudpickle/3.1.3/json"
     },
-    "tools/environments/cuda/uv.lock/cuda-bindings@12.9.10": {
-      "published": "2026-10-15T14:12:01.260953Z",
-      "url": "https://pypi.org/pypi/cuda-bindings/12.9.10/json"
+    "tools/environments/cuda/uv.lock/cuda-bindings@12.9.11": {
+      "published": "2026-11-20T16:52:28.367965Z",
+      "url": "https://pypi.org/pypi/cuda-bindings/12.9.11/json"
     },
-    "tools/environments/cuda/uv.lock/cuda-pathfinder@1.8.5": {
-      "published": "2026-10-29T19:15:06.747373Z",
-      "url": "https://pypi.org/pypi/cuda-pathfinder/1.8.5/json"
+    "tools/environments/cuda/uv.lock/cuda-pathfinder@1.9.1": {
+      "published": "2026-11-19T04:26:29.241886Z",
+      "url": "https://pypi.org/pypi/cuda-pathfinder/1.9.1/json"
     },
-    "tools/environments/cuda/uv.lock/cuda-python@12.9.10": {
-      "published": "2026-10-15T14:19:36.449996Z",
-      "url": "https://pypi.org/pypi/cuda-python/12.9.10/json"
+    "tools/environments/cuda/uv.lock/cuda-python@12.9.11": {
+      "published": "2026-11-20T17:17:20.513813Z",
+      "url": "https://pypi.org/pypi/cuda-python/12.9.11/json"
     },
-    "tools/environments/cuda/uv.lock/filelock@4.2.7": {
-      "published": "2026-11-02T16:09:15.119537Z",
-      "url": "https://pypi.org/pypi/filelock/4.2.7/json"
+    "tools/environments/cuda/uv.lock/filelock@4.3.1": {
+      "published": "2026-11-23T18:01:13.656463Z",
+      "url": "https://pypi.org/pypi/filelock/4.3.1/json"
     },
     "tools/environments/cuda/uv.lock/fsspec@2026.9.0": {
       "published": "2026-09-18T17:50:42.825364Z",
@@ -1551,13 +1555,13 @@
       "published": "2026-10-30T10:04:33.741898Z",
       "url": "https://pypi.org/pypi/hf-xet/1.8.0/json"
     },
-    "tools/environments/cuda/uv.lock/httpcore2@2.16.0": {
-      "published": "2026-10-21T07:09:45.310470Z",
-      "url": "https://pypi.org/pypi/httpcore2/2.16.0/json"
+    "tools/environments/cuda/uv.lock/httpcore2@2.16.2": {
+      "published": "2026-11-16T10:12:19.491591Z",
+      "url": "https://pypi.org/pypi/httpcore2/2.16.2/json"
     },
-    "tools/environments/cuda/uv.lock/httpx2@2.16.0": {
-      "published": "2026-10-21T07:09:46.348194Z",
-      "url": "https://pypi.org/pypi/httpx2/2.16.0/json"
+    "tools/environments/cuda/uv.lock/httpx2@2.16.2": {
+      "published": "2026-11-16T10:12:20.490478Z",
+      "url": "https://pypi.org/pypi/httpx2/2.16.2/json"
     },
     "tools/environments/cuda/uv.lock/huggingface-hub@2.4.0": {
       "published": "2026-10-29T15:30:12.321608Z",
@@ -1571,9 +1575,9 @@
       "published": "2025-03-05T20:05:02.478302Z",
       "url": "https://pypi.org/pypi/jinja2/3.1.6/json"
     },
-    "tools/environments/cuda/uv.lock/markdown-it-py@4.2.0": {
-      "published": "2026-05-07T12:08:28.360612Z",
-      "url": "https://pypi.org/pypi/markdown-it-py/4.2.0/json"
+    "tools/environments/cuda/uv.lock/markdown-it-py@4.3.0": {
+      "published": "2026-11-10T16:18:30.467403Z",
+      "url": "https://pypi.org/pypi/markdown-it-py/4.3.0/json"
     },
     "tools/environments/cuda/uv.lock/markupsafe@3.0.4": {
       "published": "2026-10-02T23:07:22.290270Z",
@@ -1583,9 +1587,9 @@
       "published": "2022-08-14T12:40:10.846281Z",
       "url": "https://pypi.org/pypi/mdurl/0.1.2/json"
     },
-    "tools/environments/cuda/uv.lock/ml-dtypes@0.6.0": {
-      "published": "2026-08-13T14:14:40.215279Z",
-      "url": "https://pypi.org/pypi/ml-dtypes/0.6.0/json"
+    "tools/environments/cuda/uv.lock/ml-dtypes@0.7.0": {
+      "published": "2026-11-16T16:21:26.657301Z",
+      "url": "https://pypi.org/pypi/ml-dtypes/0.7.0/json"
     },
     "tools/environments/cuda/uv.lock/mpmath@1.3.0": {
       "published": "2023-03-07T16:47:11.061515Z",
@@ -1595,17 +1599,17 @@
       "published": "2026-09-21T16:45:16.974517Z",
       "url": "https://pypi.org/pypi/networkx/3.7/json"
     },
-    "tools/environments/cuda/uv.lock/numpy@2.5.4": {
-      "published": "2026-10-10T20:05:31.422199Z",
-      "url": "https://pypi.org/pypi/numpy/2.5.4/json"
+    "tools/environments/cuda/uv.lock/numpy@2.5.5": {
+      "published": "2026-11-15T21:32:28.607313Z",
+      "url": "https://pypi.org/pypi/numpy/2.5.5/json"
     },
-    "tools/environments/cuda/uv.lock/nvidia-nccl-cu12@2.32.3": {
-      "published": "2026-09-22T08:31:48.829969Z",
-      "url": "https://pypi.org/pypi/nvidia-nccl-cu12/2.32.3/json"
+    "tools/environments/cuda/uv.lock/nvidia-nccl-cu12@2.32.6": {
+      "published": "2026-11-11T04:22:49.917903Z",
+      "url": "https://pypi.org/pypi/nvidia-nccl-cu12/2.32.6/json"
     },
-    "tools/environments/cuda/uv.lock/packaging@26.3": {
-      "published": "2026-08-04T18:15:28.737071Z",
-      "url": "https://pypi.org/pypi/packaging/26.3/json"
+    "tools/environments/cuda/uv.lock/packaging@26.4": {
+      "published": "2026-11-23T21:44:11.152574Z",
+      "url": "https://pypi.org/pypi/packaging/26.4/json"
     },
     "tools/environments/cuda/uv.lock/pillow@13.0.0": {
       "published": "2026-10-16T22:18:09.718711Z",
@@ -1615,17 +1619,25 @@
       "published": "2026-01-28T18:15:29.342891Z",
       "url": "https://pypi.org/pypi/psutil/7.2.2/json"
     },
+    "tools/environments/cuda/uv.lock/pydantic-core@2.50.5": {
+      "published": "2026-11-19T12:56:38.067791Z",
+      "url": "https://pypi.org/pypi/pydantic-core/2.50.5/json"
+    },
+    "tools/environments/cuda/uv.lock/pydantic@2.14.4": {
+      "published": "2026-11-19T12:57:39.767682Z",
+      "url": "https://pypi.org/pypi/pydantic/2.14.4/json"
+    },
     "tools/environments/cuda/uv.lock/pygments@2.21.0": {
       "published": "2026-08-17T08:02:48.824391Z",
       "url": "https://pypi.org/pypi/pygments/2.21.0/json"
     },
-    "tools/environments/cuda/uv.lock/pyyaml@6.0.3": {
-      "published": "2025-09-25T21:33:16.546886Z",
-      "url": "https://pypi.org/pypi/pyyaml/6.0.3/json"
+    "tools/environments/cuda/uv.lock/pyyaml@6.0.4": {
+      "published": "2026-11-20T23:37:05.977886Z",
+      "url": "https://pypi.org/pypi/pyyaml/6.0.4/json"
     },
-    "tools/environments/cuda/uv.lock/regex@2026.9.29": {
-      "published": "2026-09-29T00:49:58.298089Z",
-      "url": "https://pypi.org/pypi/regex/2026.9.29/json"
+    "tools/environments/cuda/uv.lock/regex@2026.11.24": {
+      "published": "2026-11-25T03:28:00.709890Z",
+      "url": "https://pypi.org/pypi/regex/2026.11.24/json"
     },
     "tools/environments/cuda/uv.lock/rich@15.0.0": {
       "published": "2026-04-12T08:24:02.830783Z",
@@ -1671,21 +1683,25 @@
       "published": "2026-09-11T07:25:16.601180Z",
       "url": "https://pypi.org/pypi/tqdm/4.70.1/json"
     },
-    "tools/environments/cuda/uv.lock/transformers@5.22.1": {
-      "published": "2026-10-30T07:48:03.721714Z",
-      "url": "https://pypi.org/pypi/transformers/5.22.1/json"
+    "tools/environments/cuda/uv.lock/transformers@5.24.1": {
+      "published": "2026-11-24T16:11:46.481323Z",
+      "url": "https://pypi.org/pypi/transformers/5.24.1/json"
     },
     "tools/environments/cuda/uv.lock/truststore@0.10.5": {
       "published": "2026-10-12T22:27:31.808128Z",
       "url": "https://pypi.org/pypi/truststore/0.10.5/json"
     },
-    "tools/environments/cuda/uv.lock/typer@0.27.3": {
-      "published": "2026-10-06T17:24:16.610941Z",
-      "url": "https://pypi.org/pypi/typer/0.27.3/json"
+    "tools/environments/cuda/uv.lock/typer@0.29.2": {
+      "published": "2026-11-18T11:09:46.189829Z",
+      "url": "https://pypi.org/pypi/typer/0.29.2/json"
     },
     "tools/environments/cuda/uv.lock/typing-extensions@4.16.0": {
       "published": "2026-07-02T08:40:05.920538Z",
       "url": "https://pypi.org/pypi/typing-extensions/4.16.0/json"
+    },
+    "tools/environments/cuda/uv.lock/typing-inspection@0.4.5": {
+      "published": "2026-11-04T14:13:23.774299Z",
+      "url": "https://pypi.org/pypi/typing-inspection/0.4.5/json"
     },
     "tools/environments/cuda/uv.lock/z3-solver@4.15.4.0": {
       "published": "2025-10-29T18:12:03.062278Z",
@@ -1695,17 +1711,17 @@
       "published": "2026-11-01T11:20:07.282381Z",
       "url": "https://pypi.org/pypi/anyio/4.16.0/json"
     },
-    "uv.lock/click@8.5.0": {
-      "published": "2026-08-26T13:33:14.560531Z",
-      "url": "https://pypi.org/pypi/click/8.5.0/json"
+    "uv.lock/click@8.5.1": {
+      "published": "2026-11-06T17:37:01.021167Z",
+      "url": "https://pypi.org/pypi/click/8.5.1/json"
     },
     "uv.lock/colorama@0.4.6": {
       "published": "2022-10-25T02:36:22.414799Z",
       "url": "https://pypi.org/pypi/colorama/0.4.6/json"
     },
-    "uv.lock/filelock@4.2.7": {
-      "published": "2026-11-02T16:09:15.119537Z",
-      "url": "https://pypi.org/pypi/filelock/4.2.7/json"
+    "uv.lock/filelock@4.3.1": {
+      "published": "2026-11-23T18:01:13.656463Z",
+      "url": "https://pypi.org/pypi/filelock/4.3.1/json"
     },
     "uv.lock/fsspec@2026.9.0": {
       "published": "2026-09-18T17:50:42.825364Z",
@@ -1719,17 +1735,17 @@
       "published": "2026-10-30T10:04:33.741898Z",
       "url": "https://pypi.org/pypi/hf-xet/1.8.0/json"
     },
-    "uv.lock/httpcore2@2.16.0": {
-      "published": "2026-10-21T07:09:45.310470Z",
-      "url": "https://pypi.org/pypi/httpcore2/2.16.0/json"
+    "uv.lock/httpcore2@2.16.2": {
+      "published": "2026-11-16T10:12:19.491591Z",
+      "url": "https://pypi.org/pypi/httpcore2/2.16.2/json"
     },
     "uv.lock/httpx2-jsfetch@1.0": {
       "published": "2026-08-07T00:13:07.492048Z",
       "url": "https://pypi.org/pypi/httpx2-jsfetch/1.0/json"
     },
-    "uv.lock/httpx2@2.16.0": {
-      "published": "2026-10-21T07:09:46.348194Z",
-      "url": "https://pypi.org/pypi/httpx2/2.16.0/json"
+    "uv.lock/httpx2@2.16.2": {
+      "published": "2026-11-16T10:12:20.490478Z",
+      "url": "https://pypi.org/pypi/httpx2/2.16.2/json"
     },
     "uv.lock/huggingface-hub@2.4.0": {
       "published": "2026-10-29T15:30:12.321608Z",
@@ -1739,25 +1755,25 @@
       "published": "2026-09-17T14:11:04.752193Z",
       "url": "https://pypi.org/pypi/idna/3.20/json"
     },
-    "uv.lock/numpy@2.5.4": {
-      "published": "2026-10-10T20:05:31.422199Z",
-      "url": "https://pypi.org/pypi/numpy/2.5.4/json"
+    "uv.lock/numpy@2.5.5": {
+      "published": "2026-11-15T21:32:28.607313Z",
+      "url": "https://pypi.org/pypi/numpy/2.5.5/json"
     },
-    "uv.lock/packaging@26.3": {
-      "published": "2026-08-04T18:15:28.737071Z",
-      "url": "https://pypi.org/pypi/packaging/26.3/json"
+    "uv.lock/packaging@26.4": {
+      "published": "2026-11-23T21:44:11.152574Z",
+      "url": "https://pypi.org/pypi/packaging/26.4/json"
     },
     "uv.lock/pillow@13.0.0": {
       "published": "2026-10-16T22:18:09.718711Z",
       "url": "https://pypi.org/pypi/pillow/13.0.0/json"
     },
-    "uv.lock/pyyaml@6.0.3": {
-      "published": "2025-09-25T21:33:16.546886Z",
-      "url": "https://pypi.org/pypi/pyyaml/6.0.3/json"
+    "uv.lock/pyyaml@6.0.4": {
+      "published": "2026-11-20T23:37:05.977886Z",
+      "url": "https://pypi.org/pypi/pyyaml/6.0.4/json"
     },
-    "uv.lock/ruff@0.17.3": {
-      "published": "2026-10-27T00:34:05.914554Z",
-      "url": "https://pypi.org/pypi/ruff/0.17.3/json"
+    "uv.lock/ruff@0.17.6": {
+      "published": "2026-11-19T15:56:27.106209Z",
+      "url": "https://pypi.org/pypi/ruff/0.17.6/json"
     },
     "uv.lock/safetensors@0.8.0": {
       "published": "2026-06-09T07:52:28.895289Z",
@@ -1779,9 +1795,9 @@
       "published": "2026-07-02T08:40:05.920538Z",
       "url": "https://pypi.org/pypi/typing-extensions/4.16.0/json"
     },
-    "uv/0.13.7": {
-      "published": "2026-11-03T02:45:04Z",
-      "url": "https://api.github.com/repos/astral-sh/uv/releases/tags/0.13.7"
+    "uv/0.13.10": {
+      "published": "2026-11-24T21:15:44Z",
+      "url": "https://api.github.com/repos/astral-sh/uv/releases/tags/0.13.10"
     }
   }
 }

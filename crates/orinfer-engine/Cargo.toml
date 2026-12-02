@@ -27,7 +27,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-flate2 = "=1.1.10"
+flate2 = "=1.1.11"
 lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["encoder"] }
 safetensors.workspace = true
 tar = { version = "=0.4.46", default-features = false }

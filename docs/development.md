@@ -60,7 +60,7 @@ uv run --locked python -m tools.dev.workspace inventory
 
 ## 3. Toolchains & 7-Day Dependency Maturity Audit
 
-- **Rust**: Pinned to stable **1.98.1** in `rust-toolchain.toml` and `Cargo.toml`.
+- **Rust**: Pinned to stable **1.100.0** in `rust-toolchain.toml` and `Cargo.toml`.
 - **Python**: Managed by `uv` (`.python-version`):
   - CPU env: root `pyproject.toml` + `uv.lock` (`make python-env`).
   - CUDA offline env: `tools/environments/cuda/pyproject.toml` + `uv.lock` (`make cuda-env`).

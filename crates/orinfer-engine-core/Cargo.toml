@@ -24,7 +24,7 @@ safetensors.workspace = true
 orinfer-model-sdk.workspace = true
 orinfer-models.workspace = true
 tar = { version = "=0.4.46", default-features = false }
-flate2 = "=1.1.10"
+flate2 = "=1.1.11"
 tempfile = "=3.27.0"
 lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["std", "xz", "optimization"] }
 realfft = { version = "=3.5.1", default-features = false, features = ["neon"] }

@@ -9,7 +9,7 @@ These conventions apply across the repository. Explicit user instructions take p
 - **Primary Target**: Jetson AGX Orin 64GB (`aarch64` / CUDA SM87).
 - **Secondary Target**: Ascend 910B / A2 (CANN 9.2) via the shared backend-agnostic runtime (native ACL resources, async transfers, ACLNN W4A8 grouped matmul, TileLang-Ascend AOT pointer-table C ABI, ACL Graph, HCCL collectives). DSv4.1 Flash-1017 W4A8 (40 layers, TP8) runs through an experimental native provider integrated with HTTP/SSE, continuous batching, DSpark, and prefix cache while retaining native bench entrypoints.
 - **Online vs Offline Split**:
-  - **Rust** handles online loading, scheduling, APIs (`orinfer-api`), CLI (`orinfer-cli`), device execution (`orinfer-engine`, `orinfer-device`), and statically linked model adapters (`orinfer-models`, `orinfer-model-sdk`).
+  - **Rust** handles online loading, scheduling, APIs (`orinfer-api`), CLI (`orinfer-cli`), device execution (`orinfer-engine`, `orinfer-engine-core`, `orinfer-cuda`, `orinfer-ascend`), and statically linked model adapters (`orinfer-models`, `orinfer-model-sdk`).
   - **TileLang** (`kernels/cuda`, `kernels/ascend`, `kernels/shared`) is the sole source of production GPU/NPU kernels.
   - **Python** (`python/orinfer_build`, `tools/`, `tests/`) is strictly offline: quantization, compilation, tuning, reference checks, and validation.
 - **Execution Packages**:

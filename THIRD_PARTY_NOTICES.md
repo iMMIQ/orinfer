@@ -20,5 +20,5 @@ This repository is licensed under **LGPL-3.0-or-later** (see [LICENSE](LICENSE) 
    - Full license in `kernels/ascend/LICENSE.tilelang`. CANN and Catlass retain their upstream notices in the compiler image.
 
 5. **CANN HCOMM v9.2.0** (CANN Open Software License Agreement Version 2.0)
-   - The CANN 9.2 HCOMM Graph registry ABI declaration in `crates/orinfer-engine/native/ascend/hccl_graph_registry_abi.h` is adapted from [CANN HCOMM v9.2.0](https://gitcode.com/cann/hcomm/tree/v9.2.0), Copyright (c) 2025 Huawei Technologies Co., Ltd.
+   - The CANN 9.2 HCOMM Graph registry ABI declaration in `crates/orinfer-ascend/native/ascend/hccl_graph_registry_abi.h` is adapted from [CANN HCOMM v9.2.0](https://gitcode.com/cann/hcomm/tree/v9.2.0), Copyright (c) 2025 Huawei Technologies Co., Ltd.
    - Full license in `kernels/ascend/LICENSE.cann`. The optional Ascend adapter uses this declaration solely with the installed Huawei CANN runtime.

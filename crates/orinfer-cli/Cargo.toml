@@ -16,7 +16,7 @@ cuda = ["orinfer-api/cuda", "orinfer-engine/cuda"]
 ascend = ["orinfer-api/ascend", "orinfer-engine/ascend"]
 
 [dependencies]
-clap = { version = "=4.6.7", features = ["derive"] }
+clap = { version = "=4.6.10", features = ["derive"] }
 libc.workspace = true
 orinfer-api = { workspace = true, default-features = false }
 orinfer-engine = { workspace = true, default-features = false }

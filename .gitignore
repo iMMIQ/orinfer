@@ -2,6 +2,7 @@
 *.egg-info/
 /artifacts/*
 !/artifacts/.gitkeep
+/extra-info/
 __pycache__/
 *.py[cod]
 .venv/
