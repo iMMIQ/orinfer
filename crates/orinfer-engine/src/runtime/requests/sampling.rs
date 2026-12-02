@@ -207,66 +207,6 @@ impl ModelRuntime {
         }
         Ok((output, controls))
     }
-    #[allow(dead_code)]
-    pub(super) fn gpu_sampling_rows(
-        &self,
-        batch: &orinfer_model_sdk::model::BatchedSampling,
-        rows: &[SamplingRow<'_>],
-    ) -> Result<Vec<u32>> {
-        if rows.is_empty() || rows.len() > batch.capacity {
-            return Err("Sampling rows exceed capacity".into());
-        }
-        // Bound physical pages faulted in SamplingRowsScratch (13.5 MiB/row)
-        // while keeping 4-row decode and 11-row single-owner lookup single-launch.
-        const MAX_SCRATCH_CHUNK: usize = 20;
-        let chunk_size = MAX_SCRATCH_CHUNK.min(batch.capacity);
-        let mut output = Vec::with_capacity(rows.len() * 2);
-        for chunk_rows in rows.chunks(chunk_size) {
-            self.execution.upload_scratch_rows(
-                &batch.pointers,
-                &batch.scratch,
-                batch.stride,
-                self.manifest.vocab * 4,
-                &chunk_rows.iter().map(|r| r.source).collect::<Vec<_>>(),
-            )?;
-            #[cfg(test)]
-            profile::mark("sampling_table");
-            for (row, input) in chunk_rows.iter().enumerate() {
-                for (name, bytes) in inputs(
-                    input.history,
-                    input.options,
-                    input.step,
-                    input.mask,
-                    self.manifest.vocab,
-                    self.manifest.max_context,
-                )? {
-                    self.execution.upload_bytes_at(
-                        &batch.scratch,
-                        row * batch.stride + batch.offsets[name],
-                        &bytes,
-                    )?;
-                }
-            }
-            #[cfg(test)]
-            profile::mark("sampling_inputs");
-            self.execution.submit_program_rows_skipping(
-                &batch.program,
-                chunk_rows.len(),
-                sampling_rows_skip_prefix(chunk_rows),
-                ExecutionPhase::Decode,
-            )?;
-            #[cfg(test)]
-            profile::mark("sampling_submit");
-            output.extend(self.read_sampling_output(&batch.output, Some(chunk_rows.len()))?);
-            #[cfg(test)]
-            profile::mark("sampling_readback");
-            let mut stats = self.execution.batch_statistics();
-            stats.sampling_packets += 1;
-            stats.sampling_rows += chunk_rows.len();
-            self.execution.set_batch_statistics(stats);
-        }
-        Ok(output)
-    }
 
     /// Run GPU batched top-K/top-P shortlist extraction and return exact normalized
     /// sparse distributions for rows that completed on the shortlist fast path.

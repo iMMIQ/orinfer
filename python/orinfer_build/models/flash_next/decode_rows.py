@@ -166,7 +166,7 @@ def publish(package, manifest, compiler, *, data=None):
                 )
                 continue
 
-        # 1. BF16 HC down (320 x 10240, fused direct SiLU on M<=32!) and MoE router (512 x 2560, stages=4)
+        # 1. BF16 HC down (320 x 10240, splits=4) and MoE router (512 x 2560, stages=4)
         if old["symbol"] == "bf16_rows_kernel_kernel" and roles == {"A", "Weight", "Output"}:
             w = compiler.buffers[pointers["Weight"]["name"]]
             out = compiler.buffers[pointers["Output"]["name"]]
@@ -328,7 +328,8 @@ def publish(package, manifest, compiler, *, data=None):
                     )
                 continue
 
-        # 1c. Optimize flash_decode pre Q4 projections (6144/10240/12288 x 2560) across rows 4..31
+        # 1c. Optimize flash_decode pre Q4 projections (10240/12288 x 2560) across rows 5..31
+        # (6144 x 2560 attn_gate is specialized across rows 4..32 in Section 13 below.)
         if (
             is_flash
             and name.startswith("flash_decode/layer")
@@ -344,29 +345,7 @@ def publish(package, manifest, compiler, *, data=None):
                 and w["shape"][1] == 640
             ):
                 n_dim = w["shape"][0]
-                if n_dim in (6144, 10240, 12288):
-                    if n_dim == 6144:
-                        add_choice(
-                            old,
-                            "4-4",
-                            partial(
-                                q4_decode,
-                                4,
-                                n_dim,
-                                2560,
-                                algorithm="tensor_core",
-                                block_m=8,
-                                block_n=32,
-                                block_k=256,
-                                stages=1,
-                                output_dtype="float16",
-                                dynamic_rows=False,
-                            ),
-                            f"flash-pre-q4-tc-m8-n32-k256-s1-r4-{n_dim}",
-                            rows=4,
-                            symbolic=False,
-                            allow_replace=True,
-                        )
+                if n_dim in (10240, 12288):
                     add_choice(
                         old,
                         "5-7",
@@ -407,118 +386,45 @@ def publish(package, manifest, compiler, *, data=None):
                         symbolic=False,
                         allow_replace=True,
                     )
-                    if n_dim in (10240, 12288):
-                        add_choice(
-                            old,
-                            "9-15",
-                            partial(
-                                q4_decode,
-                                capacity,
-                                n_dim,
-                                2560,
-                                algorithm="tensor_core",
-                                block_m=16,
-                                block_n=32,
-                                block_k=256,
-                                stages=1,
-                                output_dtype="float16",
-                                dynamic_rows=True,
-                            ),
-                            f"flash-pre-q4-tc-m16-n32-k256-s1-{n_dim}-{capacity}",
-                            allow_replace=True,
-                        )
-                    else:
-                        add_choice(
-                            old,
-                            "9-15",
-                            partial(
-                                q4_decode,
-                                capacity,
-                                n_dim,
-                                2560,
-                                algorithm="tensor_core",
-                                block_m=16,
-                                block_n=64,
-                                block_k=128,
-                                stages=2,
-                                output_dtype="float16",
-                                dynamic_rows=True,
-                            ),
-                            f"flash-pre-q4-tc-m16-n64-k128-s2-{n_dim}-{capacity}",
-                            allow_replace=True,
-                        )
-                    if n_dim in (10240, 12288):
-                        add_choice(
-                            old,
-                            "17-31",
-                            partial(
-                                q4_decode,
-                                capacity,
-                                n_dim,
-                                2560,
-                                algorithm="tensor_core",
-                                block_m=32,
-                                block_n=64,
-                                block_k=256,
-                                stages=1,
-                                output_dtype="float16",
-                                dynamic_rows=True,
-                            ),
-                            f"flash-pre-q4-tc-m32-n64-k256-s1-{n_dim}-{capacity}",
-                            allow_replace=True,
-                        )
-                    elif f"{name}/rows/17-31" not in kernels:
-                        add_choice(
-                            old,
-                            "17-31",
-                            partial(
-                                q4_decode,
-                                capacity,
-                                n_dim,
-                                2560,
-                                algorithm="tensor_core",
-                                block_m=32,
-                                block_n=64,
-                                block_k=128,
-                                stages=2,
-                                output_dtype="float16",
-                                dynamic_rows=True,
-                            ),
-                            f"flash-pre-q4-tc-m32-n64-k128-s2-{n_dim}-{capacity}",
-                        )
+                    add_choice(
+                        old,
+                        "9-15",
+                        partial(
+                            q4_decode,
+                            capacity,
+                            n_dim,
+                            2560,
+                            algorithm="tensor_core",
+                            block_m=16,
+                            block_n=32,
+                            block_k=256,
+                            stages=1,
+                            output_dtype="float16",
+                            dynamic_rows=True,
+                        ),
+                        f"flash-pre-q4-tc-m16-n32-k256-s1-{n_dim}-{capacity}",
+                        allow_replace=True,
+                    )
+                    add_choice(
+                        old,
+                        "17-31",
+                        partial(
+                            q4_decode,
+                            capacity,
+                            n_dim,
+                            2560,
+                            algorithm="tensor_core",
+                            block_m=32,
+                            block_n=64,
+                            block_k=256,
+                            stages=1,
+                            output_dtype="float16",
+                            dynamic_rows=True,
+                        ),
+                        f"flash-pre-q4-tc-m32-n64-k256-s1-{n_dim}-{capacity}",
+                        allow_replace=True,
+                    )
                     continue
-
-        # 1d. Fill 1-CTA BASE fallback gap (17-31) on ssm_alpha / ssm_beta (48 x 2560 W8).
-        # Rows 1-16 are fused into ssm_alpha_beta_g_beta_fused in Section 9 below.
-        if (
-            is_flash
-            and name.startswith("flash_decode/layer")
-            and "/pre/" in name
-            and roles == {"A", "Weight", "WeightScale", "TokenScale", "Output"}
-        ):
-            w = compiler.buffers[pointers["Weight"]["name"]]
-            out = compiler.buffers[pointers["Output"]["name"]]
-            if w["dtype"] == "i8" and w["shape"] == [48, 2560] and out["dtype"] in ("f16", "f32"):
-                odtype = "float16" if out["dtype"] == "f16" else "float32"
-                add_choice(
-                    old,
-                    "17-31",
-                    partial(
-                        int8_projection.__wrapped__,
-                        capacity,
-                        48,
-                        2560,
-                        output_dtype=odtype,
-                        block_m=32,
-                        block_n=64,
-                        block_k=128,
-                        dynamic_rows=True,
-                        cache_scales=True,
-                    ),
-                    f"flash-pre-w8-tc-m32-n64-k128-48-2560-{odtype}-{capacity}",
-                    allow_replace=True,
-                )
-                continue
 
         # 2. Shared expert SwiGLU W8 (640 x 2560): flash_decode gaps + full draft_rows coverage
         if roles == {"A", "Gate", "Up", "GateScale", "UpScale", "TokenScale", "Output"}:
@@ -685,8 +591,8 @@ def publish(package, manifest, compiler, *, data=None):
                 )
 
     # 4. Dynamic HC fusions in flash_decode:
-    #    (a) 48 intra-layer post pairs: hc_combine + hc_norm + hc_ffn_inject -> 1 kernel
-    #    (b) 46 cross-layer chains (layers 1..46): moe_combine + hc_combine + hc_norm + hc_attn_inject -> 1 kernel
+    #    (a) 48 intra-layer post pairs: hc_combine + hc_norm -> hc_combine_norm_fast_4m
+    #    (b) 46 cross-layer chains (layers 1..46): moe_combine + hc_combine + hc_norm -> moe_combine_hc_norm_4m
     #    (c) draft_rows/post: hc_combine + hc_norm -> hc_combine_norm
     def is_combine_norm_pair(first_name, second_name):
         c_k = kernels.get(first_name)
@@ -1370,7 +1276,7 @@ def publish(package, manifest, compiler, *, data=None):
     if qr_fused != 49:
         raise ValueError(f"Expected 49 flash_decode quant+rot2560 fusions, found {qr_fused}")
 
-    # 9. Fuse GDN ssm_alpha+ssm_beta+g_beta (36L, rows/1-16) AND QSA attn_k+attn_v+index_qk (12L, rows/1-16)
+    # 9. Fuse GDN ssm_alpha+ssm_beta (36L, rows/1-32) AND QSA attn_k+attn_v+index_qk (12L, rows/1-32)
     gdn_ab_fused = 0
     qsa_kvi_count = 0
     w8_roles = {"A", "Weight", "WeightScale", "TokenScale", "Output"}
@@ -1521,8 +1427,8 @@ def publish(package, manifest, compiler, *, data=None):
     if qk_norm_prefill != 12:
         raise ValueError(f"Expected 12 prefill attn_qk_norm warp choices, found {qk_norm_prefill}")
 
-    # 11. Upgrade flash_decode M>=128/256 (mixed prefill) to native prefill speed:
-    #     (a) Q4 Dense unpack_q4 + int8_projection(64x128x128) on 256-1024 (132x, reuses FlashPrefillExpanded*)
+    # 11. Upgrade flash_decode M>=64/128 (mixed prefill) to native prefill speed:
+    #     (a) Q4 Dense q4_projection_swiz(128x128x128) on 64-1024 (132x)
     #     (b) shexp_down int8_projection(64x64x128) on 128-1024 (48x, fills 128..940 1D GEMV gap!)
     #     (c) Parallel MoE routing on 128-1024 (48x, replaces 1-CTA serial rows_route_metadata!)
     q4_ws = {
