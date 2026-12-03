@@ -1,6 +1,6 @@
 # DSv4.1 Ascend 910B Production Deployment
 
-This guide covers deploying **DeepSeek-V4.1 Flash-1017 W4A8** on **8× Ascend 910B (TP8)** with Orinfer **v0.4.6**.
+This guide covers deploying **DeepSeek-V4.1 Flash-1017 W4A8** on **8× Ascend 910B (TP8)** with Orinfer **v0.5.0**.
 
 ---
 
@@ -9,7 +9,7 @@ This guide covers deploying **DeepSeek-V4.1 Flash-1017 W4A8** on **8× Ascend 91
 - **OS & Runtime**: Linux `aarch64`, `glibc >= 2.34`, **CANN 9.2**, 8 dedicated Ascend 910B NPUs (TP8).
 - **Recommended Host**: ≥96 CPU cores and ≥1 TB host RAM when keeping Engram tables resident (~207 GiB) alongside 256 GiB CPU prefix cache offload.
 - **Supported Features**: OpenAI HTTP/SSE, continuous batching, DSpark speculative decoding (auto up to 5 drafts by default), device + CPU tiered prefix cache, DSML tool calling, thinking history, and single/multi-image vision (when paired with `vision.safetensors` and a vision-enabled execution package).
-- **Package Digest (A2 W4A8)**: `0a6c09f4722dfa655bdd2ae34acfa1301e70ff85ee933a6ac93009ac363af234` (compact `shared-json-v1` + `rope_f32_v1` A2 package shipped with v0.4.6, using unrotated `engram.cast_fp32`).
+- **Package Digest (A2 W4A8)**: `01b9852ebd2bfbc1a141443339c6d00ccfda1ec1293d650752c0903b59537a1b` (compact `shared-json-v1` + `rope_f32_v1` A2 package shipped with v0.5.0: M=6144 prefill, SP8 overlap, zero-TPipe Cube attention/dense/indexer/Engram fusions, and FRACTAL_NZ W8 `L15`/`L39`/DSpark banks).
 
 ---
 
@@ -18,31 +18,38 @@ This guide covers deploying **DeepSeek-V4.1 Flash-1017 W4A8** on **8× Ascend 91
 ### Install Engine & Execution Package
 
 ```bash
-tar -xf orinfer-v0.4.6-linux-aarch64.tar.xz
+tar -xf orinfer-v0.5.0-linux-aarch64.tar.xz
 bin/orinfer --version
 
 bin/orinfer package install \
-  orinfer-exec-deepseek-v41-flash-1017-w4a8-ascend910b-v0.4.6.tar.xz \
+  orinfer-exec-deepseek-v41-flash-1017-w4a8-ascend910b-v0.5.0.tar.xz \
   --cache /srv/orinfer/execution-cache
 ```
 
-### Download or Upgrade Model Weights (Unrotated v0.4.6 Format)
+### Download or Upgrade Model Weights (v0.5.0 EP8-Balanced & W8 FRACTAL_NZ Layout)
 
-Orinfer **v0.4.6** replaces the legacy rotated Engram kernels with `engram.cast_fp32` and requires the matching unrotated, activation-calibrated weights (`SmoothQuant + 262K Act-Order Hessian-GPTQ + L15/L39 W8`) published on `immiq/DeepSeek-V4.1-Flash-1017-Orinfer-A2-W4A8` (`main`). Legacy rotated weights (`v0.3.1`–`v0.4.4`) are not compatible with the `v0.4.6` execution package.
+Orinfer **v0.5.0** keeps the unrotated activation-calibrated weight values introduced in `v0.4.6` (`SmoothQuant + 262K Act-Order Hessian-GPTQ + L15/L39 W8`), applies lossless **EP8 load-balanced expert placement** across all 40 MoE layers (80 GPU W4 shards, `weights/shared/model-common.safetensors`, and `vision.safetensors` router biases), and repacks the **24 INT8 W8 shards** (~40 GiB) into native Ascend `FRACTAL_NZ` layout for higher Cube utilization:
 
-For existing deployments, the 96 host Engram table shards (`weights/host/*`, ~206 GiB) and `weights/dspark/embedding.safetensors` remain byte-identical and can be hardlinked into a new directory before pulling the updated GPU/shared/vision/draft shards and metadata:
+- `weights/gpu/rank-0{0..7}/layer-15-w8.safetensors` and `layer-39-w8.safetensors`: EP8-balanced standard INT8 `FRACTAL_NZ` (`[E, N/32, K/16, 16, 32]`).
+- `weights/dspark/rank-0{0..7}-layers-40-42.safetensors`: transposed INT8 `FRACTAL_NZ` (`[E, K/32, N/16, 16, 32]`).
+
+All **96 host Engram table shards** (`weights/host/*`, ~206 GiB) plus `weights/shared/embedding.safetensors`, `weights/dspark/embedding.safetensors`, and `weights/dspark/shared.safetensors` (~209 GiB total, 99 shards) remain byte-identical and can be hardlinked into a new directory before downloading the updated GPU/shared/vision/draft shards and metadata from `immiq/DeepSeek-V4.1-Flash-1017-Orinfer-A2-W4A8` (`main`). Legacy rotated weights (`v0.3.1`–`v0.4.4`) and `v0.4.6` ND W8 shards cannot be loaded directly by the `v0.5.0` execution package:
 
 ```bash
-mkdir -p /data/model/dsv41-v0.4.6/weights/dspark
-cp -al /data/model/current/weights/host /data/model/dsv41-v0.4.6/weights/host
-cp -al /data/model/current/weights/dspark/embedding.safetensors \
-  /data/model/dsv41-v0.4.6/weights/dspark/embedding.safetensors
+mkdir -p /data/model/dsv41-v0.5.0/weights/shared /data/model/dsv41-v0.5.0/weights/dspark
+cp -al /data/model/dsv41-v0.4.6/weights/host /data/model/dsv41-v0.5.0/weights/host
+cp -al /data/model/dsv41-v0.4.6/weights/shared/embedding.safetensors \
+  /data/model/dsv41-v0.5.0/weights/shared/embedding.safetensors
+cp -al /data/model/dsv41-v0.4.6/weights/dspark/embedding.safetensors \
+  /data/model/dsv41-v0.5.0/weights/dspark/embedding.safetensors
+cp -al /data/model/dsv41-v0.4.6/weights/dspark/shared.safetensors \
+  /data/model/dsv41-v0.5.0/weights/dspark/shared.safetensors
 
 hf download immiq/DeepSeek-V4.1-Flash-1017-Orinfer-A2-W4A8 \
-  --local-dir /data/model/dsv41-v0.4.6
+  --local-dir /data/model/dsv41-v0.5.0
 ```
 
-Run `bin/orinfer validate-model /data/model/dsv41-v0.4.6` to verify frontend, execution package (`0a6c09f4...`), and weight integrity.
+Run `bin/orinfer validate-model /data/model/dsv41-v0.5.0` to verify frontend, execution package (`01b9852e...`), and weight integrity.
 
 ---
 
@@ -60,7 +67,7 @@ export HCCL_OP_EXPANSION_MODE=AIV
 export HCCL_NPU_SOCKET_PORT_RANGE=auto
 export HCCL_EXEC_TIMEOUT=120
 
-bin/orinfer serve /data/model/dsv41-v0.4.6 \
+bin/orinfer serve /data/model/dsv41-v0.5.0 \
   --model deepseek-v4.1 \
   --listen 127.0.0.1:8088 \
   --mtp-drafts auto \
