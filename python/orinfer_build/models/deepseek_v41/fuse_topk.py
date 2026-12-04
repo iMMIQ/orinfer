@@ -115,10 +115,12 @@ def build(plan, output, workers=2, minimum=512, maximum=None, model_dir=None):
                 )
                 p = first["parameters"]
                 args = {k: v for k, v in p.items() if not k.startswith("_")}
+                args["active_guard"] = True
                 specs = [
                     deepcopy(first["operands"][0]),
                     dict(name="lengths", dtype="i32", shape=[p["_row_capacity"], 1], access="read"),
                     deepcopy(last["operands"][1]),
+                    dict(name="active", dtype="i32", shape=[1], access="read"),
                 ]
                 task = dict(
                     module="kernels.ascend.topk",
@@ -134,7 +136,12 @@ def build(plan, output, workers=2, minimum=512, maximum=None, model_dir=None):
                 launch = dict(
                     chain[0],
                     manifest=tasks[identity]["key"],
-                    buffers=[chain[0]["buffers"][0], lengths, chain[-1]["buffers"][1]],
+                    buffers=[
+                        chain[0]["buffers"][0],
+                        lengths,
+                        chain[-1]["buffers"][1],
+                        model["batch"]["active"],
+                    ],
                 )
                 body.append(launch)
                 changed += 1

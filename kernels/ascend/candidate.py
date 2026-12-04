@@ -69,7 +69,104 @@ def mask_scores(values, indices, row, start, lanes, block):
                     values[0, part * block + lane] = -T.infinity("float32")
 
 
-def select_blocks(rows, length, selected=2048, block_size=8, source_chunk=0):
+@T.macro
+def _select_blocks_row(
+    scores,
+    lengths,
+    out,
+    flat,
+    source,
+    block_scores,
+    current,
+    pairs,
+    empty,
+    merged,
+    positions,
+    halves,
+    integral,
+    ids,
+    ids_i32,
+    header,
+    mask,
+    row,
+    length,
+    selected,
+    block_size,
+    span,
+    source_chunk,
+):
+    live = T.min(length, T.max(0, lengths[row]))
+    T.tile.fill(header, 0)
+    header[0] = live
+    T.copy(header, out[row, :8])
+    if live <= span:
+        T.tile.createvecindex(ids, T.float32(0.0))
+    else:
+        T.tile.fill(current, -T.infinity("float32"))
+        T.tile.fill(empty, -T.infinity("float32"))
+        for chunk in T.serial(T.ceildiv(live, span)):
+            start = chunk * span
+            valid = T.min(span, live - start)
+            if source_chunk != 0:
+                T.tile.fill(block_scores, -T.infinity("float32"))
+                for part in T.serial(span // source_chunk):
+                    source_part = start // source_chunk + part
+                    if source_part < T.ceildiv(live, source_chunk):
+                        T.copy(
+                            scores[row, source_part, 1024:],
+                            block_scores[
+                                part * (source_chunk // block_size) : (part + 1)
+                                * (source_chunk // block_size)
+                            ],
+                        )
+            else:
+                T.tile.fill(flat, -T.infinity("float32"))
+                T.copy(scores[row, start : start + valid], flat[:valid])
+                for tail in T.serial(block_size):
+                    if valid + tail < T.ceildiv(valid, block_size) * block_size:
+                        flat[valid + tail] = -T.infinity("float32")
+                T.reduce_max(source, block_scores, dim=1)
+            # Bounded DMA zero-pads the complete UB destination.
+            # Mask whole padding blocks as well as the partial one.
+            T.tile.createvecindex(ids, T.float32(0.0))
+            T.tile.compare(mask, ids, T.cast(T.ceildiv(valid, block_size), "float32"), "LT")
+            T.tile.select(
+                block_scores,
+                mask,
+                block_scores,
+                -T.infinity("float32"),
+                "VSEL_TENSOR_SCALAR_MODE",
+            )
+            T.tile.topk(pairs, block_scores, selected, selected)
+            # Offset only odd (index) lanes; preserve block scores.
+            T.tile.createvecindex(positions, T.float32(0.0))
+            T.tile.mul(halves, positions, 0.5)
+            T.tile.cast(integral, halves, "CAST_FLOOR", 2 * selected)
+            T.tile.cast(halves, integral, "CAST_NONE", 2 * selected)
+            T.tile.mul(halves, halves, 2.0)
+            T.tile.sub(positions, positions, halves)
+            T.tile.mul(positions, positions, T.cast(chunk * selected, "float32"))
+            T.tile.add(pairs, pairs, positions)
+            if chunk == 0:
+                T.copy(pairs, current)
+            else:
+                T.tile.merge_sort(merged, current, pairs, empty, empty)
+                T.copy(merged[: 2 * selected], current)
+        T.tile.gather_mask(ids, current, "P1010")
+        # The reference publishes candidate IDs in address order.
+        T.tile.mul(block_scores, ids, -1.0)
+        T.tile.topk(pairs, block_scores, selected, selected)
+        T.tile.gather_mask(ids, pairs, "P0101")
+        T.tile.mul(ids, ids, -1.0)
+    T.tile.compare(mask, ids, T.cast(T.ceildiv(live, block_size), "float32"), "LT")
+    T.tile.select(ids, mask, ids, -1.0, "VSEL_TENSOR_SCALAR_MODE")
+    T.tile.compare(mask, ids, 0.0, "GE")
+    T.tile.select(ids, mask, ids, -1.0, "VSEL_TENSOR_SCALAR_MODE")
+    T.tile.cast(ids_i32, ids, "CAST_RINT", selected)
+    T.copy(ids_i32, out[row, 8:])
+
+
+def select_blocks(rows, length, selected=2048, block_size=8, source_chunk=0, active_guard=False):
     """Select by each block's maximum score; short histories keep every block.
 
     Only valid source scores are read, including the partial causal final block.
@@ -86,6 +183,61 @@ def select_blocks(rows, length, selected=2048, block_size=8, source_chunk=0):
         if source_chunk
         else (rows, length)
     )
+
+    if active_guard:
+
+        @T.prim_func
+        def main_guarded(
+            scores: T.Tensor(score_shape, "float32"),
+            lengths: T.Tensor((rows,), "int32"),
+            out: T.Tensor((rows, selected + 8), "int32"),
+            active: T.Tensor((1,), "int32"),
+        ):
+            with T.Kernel(T.ceildiv(rows, 2), is_npu=True) as (cid, vid):
+                flat = T.alloc_ub((span,), "float32")
+                source = _contiguous_view(flat, (selected, block_size))
+                block_scores = T.alloc_ub((selected,), "float32")
+                current = T.alloc_ub((2 * selected,), "float32")
+                pairs = T.alloc_ub((2 * selected,), "float32")
+                empty = T.alloc_ub((2 * selected,), "float32")
+                merged = T.alloc_ub((8 * selected,), "float32")
+                positions = T.alloc_ub((2 * selected,), "float32")
+                halves = T.alloc_ub((2 * selected,), "float32")
+                integral = T.alloc_ub((2 * selected,), "int32")
+                ids = T.alloc_ub((selected,), "float32")
+                ids_i32 = T.alloc_ub((selected,), "int32")
+                header = T.alloc_ub((8,), "int32")
+                mask = T.alloc_ub((selected // 8,), "uint8")
+                row = cid * 2 + vid
+                if row < rows:
+                    if active[0] != 0:
+                        _select_blocks_row(
+                            scores,
+                            lengths,
+                            out,
+                            flat,
+                            source,
+                            block_scores,
+                            current,
+                            pairs,
+                            empty,
+                            merged,
+                            positions,
+                            halves,
+                            integral,
+                            ids,
+                            ids_i32,
+                            header,
+                            mask,
+                            row,
+                            length,
+                            selected,
+                            block_size,
+                            span,
+                            source_chunk,
+                        )
+
+        return main_guarded.with_attr("orinfer.component_sources", ["kernels/ascend/kv_int8.py"])
 
     @T.prim_func
     def main(
@@ -110,77 +262,31 @@ def select_blocks(rows, length, selected=2048, block_size=8, source_chunk=0):
             mask = T.alloc_ub((selected // 8,), "uint8")
             row = cid * 2 + vid
             if row < rows:
-                live = T.min(length, T.max(0, lengths[row]))
-                T.tile.fill(header, 0)
-                header[0] = live
-                T.copy(header, out[row, :8])
-                if live <= span:
-                    T.tile.createvecindex(ids, T.float32(0.0))
-                else:
-                    T.tile.fill(current, -T.infinity("float32"))
-                    T.tile.fill(empty, -T.infinity("float32"))
-                    for chunk in T.serial(T.ceildiv(live, span)):
-                        start = chunk * span
-                        valid = T.min(span, live - start)
-                        if source_chunk != 0:
-                            T.tile.fill(block_scores, -T.infinity("float32"))
-                            for part in T.serial(span // source_chunk):
-                                source_part = start // source_chunk + part
-                                if source_part < T.ceildiv(live, source_chunk):
-                                    T.copy(
-                                        scores[row, source_part, 1024:],
-                                        block_scores[
-                                            part * (source_chunk // block_size) : (part + 1)
-                                            * (source_chunk // block_size)
-                                        ],
-                                    )
-                        else:
-                            T.tile.fill(flat, -T.infinity("float32"))
-                            T.copy(scores[row, start : start + valid], flat[:valid])
-                            for tail in T.serial(block_size):
-                                if valid + tail < T.ceildiv(valid, block_size) * block_size:
-                                    flat[valid + tail] = -T.infinity("float32")
-                            T.reduce_max(source, block_scores, dim=1)
-                        # Bounded DMA zero-pads the complete UB destination.
-                        # Mask whole padding blocks as well as the partial one.
-                        T.tile.createvecindex(ids, T.float32(0.0))
-                        T.tile.compare(
-                            mask, ids, T.cast(T.ceildiv(valid, block_size), "float32"), "LT"
-                        )
-                        T.tile.select(
-                            block_scores,
-                            mask,
-                            block_scores,
-                            -T.infinity("float32"),
-                            "VSEL_TENSOR_SCALAR_MODE",
-                        )
-                        T.tile.topk(pairs, block_scores, selected, selected)
-                        # Offset only odd (index) lanes; preserve block scores.
-                        T.tile.createvecindex(positions, T.float32(0.0))
-                        T.tile.mul(halves, positions, 0.5)
-                        T.tile.cast(integral, halves, "CAST_FLOOR", 2 * selected)
-                        T.tile.cast(halves, integral, "CAST_NONE", 2 * selected)
-                        T.tile.mul(halves, halves, 2.0)
-                        T.tile.sub(positions, positions, halves)
-                        T.tile.mul(positions, positions, T.cast(chunk * selected, "float32"))
-                        T.tile.add(pairs, pairs, positions)
-                        if chunk == 0:
-                            T.copy(pairs, current)
-                        else:
-                            T.tile.merge_sort(merged, current, pairs, empty, empty)
-                            T.copy(merged[: 2 * selected], current)
-                    T.tile.gather_mask(ids, current, "P1010")
-                    # The reference publishes candidate IDs in address order.
-                    T.tile.mul(block_scores, ids, -1.0)
-                    T.tile.topk(pairs, block_scores, selected, selected)
-                    T.tile.gather_mask(ids, pairs, "P0101")
-                    T.tile.mul(ids, ids, -1.0)
-                T.tile.compare(mask, ids, T.cast(T.ceildiv(live, block_size), "float32"), "LT")
-                T.tile.select(ids, mask, ids, -1.0, "VSEL_TENSOR_SCALAR_MODE")
-                T.tile.compare(mask, ids, 0.0, "GE")
-                T.tile.select(ids, mask, ids, -1.0, "VSEL_TENSOR_SCALAR_MODE")
-                T.tile.cast(ids_i32, ids, "CAST_RINT", selected)
-                T.copy(ids_i32, out[row, 8:])
+                _select_blocks_row(
+                    scores,
+                    lengths,
+                    out,
+                    flat,
+                    source,
+                    block_scores,
+                    current,
+                    pairs,
+                    empty,
+                    merged,
+                    positions,
+                    halves,
+                    integral,
+                    ids,
+                    ids_i32,
+                    header,
+                    mask,
+                    row,
+                    length,
+                    selected,
+                    block_size,
+                    span,
+                    source_chunk,
+                )
 
     return main.with_attr("orinfer.component_sources", ["kernels/ascend/kv_int8.py"])
 

@@ -189,11 +189,117 @@ def select_chunk(
     T.tile.gather(pairs, lanes, gather_offsets, 0)
 
 
-def local(rows, length, selected=512):
+@T.macro
+def _local_row(
+    scores,
+    lengths,
+    out,
+    x,
+    pairs,
+    positions,
+    mask,
+    lanes,
+    halves,
+    floor_int,
+    floor_float,
+    offsets,
+    gather_offsets,
+    selected_indices,
+    selected_values,
+    selected_mask,
+    row,
+    chunk,
+    block,
+    length,
+    selected,
+):
+    start = chunk * block
+    available = T.min(block, length - start)
+    valid = T.min(available, T.max(0, lengths[row] - start))
+    if valid > 0:
+        T.tile.fill(x, -T.infinity("float32"))
+        T.copy(scores[row, start : start + available], x[:available])
+    select_chunk(
+        x,
+        pairs,
+        positions,
+        mask,
+        lanes,
+        halves,
+        floor_int,
+        floor_float,
+        offsets,
+        gather_offsets,
+        selected_indices,
+        selected_values,
+        selected_mask,
+        valid,
+        start,
+        selected,
+        block,
+    )
+    T.copy(pairs, out[row, chunk, :])
+
+
+def local(rows, length, selected=512, active_guard=False):
     block = 4096 if selected <= 512 else 2048
     if selected not in (512, 2048) or length > 1 << 24:
         raise ValueError("A2 select supports K=512/2048 and exact FP32 indices below 2^24")
     chunks = (length + block - 1) // block
+
+    if active_guard:
+
+        @T.prim_func
+        def main_guarded(
+            scores: T.Tensor((rows, length), "float32"),
+            lengths: T.Tensor((rows,), "int32"),
+            out: T.Tensor((rows, chunks, 2 * selected), "float32"),
+            active: T.Tensor((1,), "int32"),
+        ):
+            with T.Kernel(T.ceildiv(rows * chunks, 2), is_npu=True) as (cid, vid):
+                x = T.alloc_ub((block,), "float32")
+                positions = T.alloc_ub((block,), "float32")
+                mask = T.alloc_ub((block // 8,), "uint8")
+                pairs = T.alloc_ub((2 * selected,), "float32")
+                lanes = T.alloc_ub((2 * selected,), "float32")
+                halves = T.alloc_ub((2 * selected,), "float32")
+                floor_int = T.alloc_ub((2 * selected,), "int32")
+                floor_float = T.alloc_ub((2 * selected,), "float32")
+                offsets = T.alloc_ub((2 * selected,), "float32")
+                gather_offsets = T.alloc_ub((2 * selected,), "uint32")
+                selected_indices = T.alloc_ub((selected,), "float32")
+                selected_values = T.alloc_ub((selected,), "float32")
+                selected_mask = T.alloc_ub((selected // 8,), "uint8")
+                index = cid * 2 + vid
+                row = index // chunks
+                chunk = index % chunks
+                if row < rows:
+                    if active[0] != 0:
+                        _local_row(
+                            scores,
+                            lengths,
+                            out,
+                            x,
+                            pairs,
+                            positions,
+                            mask,
+                            lanes,
+                            halves,
+                            floor_int,
+                            floor_float,
+                            offsets,
+                            gather_offsets,
+                            selected_indices,
+                            selected_values,
+                            selected_mask,
+                            row,
+                            chunk,
+                            block,
+                            length,
+                            selected,
+                        )
+
+        return main_guarded
 
     @T.prim_func
     def main(
@@ -219,13 +325,10 @@ def local(rows, length, selected=512):
             row = index // chunks
             chunk = index % chunks
             if row < rows:
-                start = chunk * block
-                available = T.min(block, length - start)
-                valid = T.min(available, T.max(0, lengths[row] - start))
-                if valid > 0:
-                    T.tile.fill(x, -T.infinity("float32"))
-                    T.copy(scores[row, start : start + available], x[:available])
-                select_chunk(
+                _local_row(
+                    scores,
+                    lengths,
+                    out,
                     x,
                     pairs,
                     positions,
@@ -239,12 +342,12 @@ def local(rows, length, selected=512):
                     selected_indices,
                     selected_values,
                     selected_mask,
-                    valid,
-                    start,
-                    selected,
+                    row,
+                    chunk,
                     block,
+                    length,
+                    selected,
                 )
-                T.copy(pairs, out[row, chunk, :])
 
     return main
 
@@ -306,7 +409,114 @@ def merge(rows, sources, selected=512, source_stride=0):
     return main
 
 
-def merge_tree(rows, sources, selected=512, leaf_size=4096, source_stride=0):
+@T.macro
+def _merge_tree_row(
+    candidates,
+    lengths,
+    out,
+    row,
+    sources,
+    selected,
+    leaf_size,
+    second_groups,
+    third_groups,
+    a,
+    b,
+    c,
+    d,
+    merged,
+    first_stage,
+    second_stage,
+    empty,
+):
+    row_len = T.min(sources * leaf_size, T.max(0, lengths[row, 0]))
+    if row_len <= 0:
+        # Padded tail rows (N % 8 != 0) and zero-length C2 token 0 have no
+        # causal keys. Emit canonical (-inf, -1) directly without reading
+        # candidates, which may alias scratch workspace for inactive rows.
+        T.tile.fill(empty, -T.infinity("float32"))
+        T.pipe_barrier("ALL")
+        for k_i in T.serial(selected):
+            empty[k_i * 2 + 1] = -1.0
+        T.pipe_barrier("ALL")
+        T.copy(empty, out[row, 0, :])
+        T.pipe_barrier("ALL")
+    else:
+        live = T.ceildiv(row_len, leaf_size)
+        if live < sources:
+            # The producer canonicalizes every inactive leaf to (-inf, -1).
+            # Merging four such leaves preserves this exact bit pattern.
+            T.copy(candidates[row, live, : 2 * selected], empty)
+        for parent in T.serial(second_groups):
+            if parent * 16 < live:
+                for child in T.serial(4):
+                    group = parent * 4 + child
+                    if group * 4 < live:
+                        merge_group(
+                            candidates,
+                            first_stage,
+                            row,
+                            0,
+                            group,
+                            child,
+                            sources,
+                            selected,
+                            a,
+                            b,
+                            c,
+                            d,
+                            merged,
+                        )
+                    else:
+                        T.copy(empty, first_stage[0, child, :])
+                merge_group(
+                    first_stage,
+                    second_stage,
+                    0,
+                    0,
+                    0,
+                    parent,
+                    4,
+                    selected,
+                    a,
+                    b,
+                    c,
+                    d,
+                    merged,
+                )
+            else:
+                T.copy(empty, second_stage[0, parent, :])
+        if second_groups == 1:
+            T.copy(second_stage[0, 0, :], out[row, 0, :])
+        elif second_groups <= 4:
+            merge_group(
+                second_stage, out, 0, row, 0, 0, second_groups, selected, a, b, c, d, merged
+            )
+        else:
+            for third in T.serial(third_groups):
+                if third * 64 < live:
+                    merge_group(
+                        second_stage,
+                        first_stage,
+                        0,
+                        0,
+                        third,
+                        third,
+                        second_groups,
+                        selected,
+                        a,
+                        b,
+                        c,
+                        d,
+                        merged,
+                    )
+                else:
+                    T.copy(empty, first_stage[0, third, :])
+            merge_group(first_stage, out, 0, row, 0, 0, third_groups, selected, a, b, c, d, merged)
+        T.pipe_barrier("ALL")
+
+
+def merge_tree(rows, sources, selected=512, leaf_size=4096, source_stride=0, active_guard=False):
     """Preserve the four-way tree, bypassing canonical empty causal subtrees."""
     if sources not in (16, 32, 64, 128) or selected < 32 or selected > 512 or selected % 32:
         raise ValueError(
@@ -316,6 +526,49 @@ def merge_tree(rows, sources, selected=512, leaf_size=4096, source_stride=0):
         raise ValueError("Invalid TopK leaf size")
     second_groups = (sources + 15) // 16
     third_groups = (second_groups + 3) // 4
+
+    if active_guard:
+
+        @T.prim_func
+        def main_guarded(
+            candidates: T.Tensor((rows, sources, source_stride or 2 * selected), "float32"),
+            lengths: T.Tensor((rows, 1), "int32"),
+            out: T.Tensor((rows, 1, 2 * selected), "float32"),
+            active: T.Tensor((1,), "int32"),
+        ):
+            with T.Kernel(T.ceildiv(rows, 2), is_npu=True) as (cid, vid):
+                a = T.alloc_ub((2 * selected,), "float32")
+                b = T.alloc_ub((2 * selected,), "float32")
+                c = T.alloc_ub((2 * selected,), "float32")
+                d = T.alloc_ub((2 * selected,), "float32")
+                merged = T.alloc_ub((8 * selected,), "float32")
+                first_stage = T.alloc_ub((1, 4, 2 * selected), "float32")
+                second_stage = T.alloc_ub((1, second_groups, 2 * selected), "float32")
+                empty = T.alloc_ub((2 * selected,), "float32")
+                row = cid * 2 + vid
+                if row < rows:
+                    if active[0] != 0:
+                        _merge_tree_row(
+                            candidates,
+                            lengths,
+                            out,
+                            row,
+                            sources,
+                            selected,
+                            leaf_size,
+                            second_groups,
+                            third_groups,
+                            a,
+                            b,
+                            c,
+                            d,
+                            merged,
+                            first_stage,
+                            second_stage,
+                            empty,
+                        )
+
+        return main_guarded
 
     @T.prim_func
     def main(
@@ -334,82 +587,25 @@ def merge_tree(rows, sources, selected=512, leaf_size=4096, source_stride=0):
             empty = T.alloc_ub((2 * selected,), "float32")
             row = cid * 2 + vid
             if row < rows:
-                live = T.max(
-                    1, T.ceildiv(T.min(sources * leaf_size, T.max(0, lengths[row, 0])), leaf_size)
+                _merge_tree_row(
+                    candidates,
+                    lengths,
+                    out,
+                    row,
+                    sources,
+                    selected,
+                    leaf_size,
+                    second_groups,
+                    third_groups,
+                    a,
+                    b,
+                    c,
+                    d,
+                    merged,
+                    first_stage,
+                    second_stage,
+                    empty,
                 )
-                if live < sources:
-                    # The producer canonicalizes every inactive leaf to (-inf, -1).
-                    # Merging four such leaves preserves this exact bit pattern.
-                    T.copy(candidates[row, live, : 2 * selected], empty)
-                for parent in T.serial(second_groups):
-                    if parent * 16 < live:
-                        for child in T.serial(4):
-                            group = parent * 4 + child
-                            if group * 4 < live:
-                                merge_group(
-                                    candidates,
-                                    first_stage,
-                                    row,
-                                    0,
-                                    group,
-                                    child,
-                                    sources,
-                                    selected,
-                                    a,
-                                    b,
-                                    c,
-                                    d,
-                                    merged,
-                                )
-                            else:
-                                T.copy(empty, first_stage[0, child, :])
-                        merge_group(
-                            first_stage,
-                            second_stage,
-                            0,
-                            0,
-                            0,
-                            parent,
-                            4,
-                            selected,
-                            a,
-                            b,
-                            c,
-                            d,
-                            merged,
-                        )
-                    else:
-                        T.copy(empty, second_stage[0, parent, :])
-                if second_groups == 1:
-                    T.copy(second_stage[0, 0, :], out[row, 0, :])
-                elif second_groups <= 4:
-                    merge_group(
-                        second_stage, out, 0, row, 0, 0, second_groups, selected, a, b, c, d, merged
-                    )
-                else:
-                    for third in T.serial(third_groups):
-                        if third * 64 < live:
-                            merge_group(
-                                second_stage,
-                                first_stage,
-                                0,
-                                0,
-                                third,
-                                third,
-                                second_groups,
-                                selected,
-                                a,
-                                b,
-                                c,
-                                d,
-                                merged,
-                            )
-                        else:
-                            T.copy(empty, first_stage[0, third, :])
-                    merge_group(
-                        first_stage, out, 0, row, 0, 0, third_groups, selected, a, b, c, d, merged
-                    )
-                T.pipe_barrier("ALL")
 
     return main
 

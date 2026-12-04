@@ -158,6 +158,7 @@ pub struct Runtime {
     speculation_policy: dspark::Policy,
     speculation: crate::mtp::Statistics,
     next_slot: usize,
+    pressure_offload_ready_at: Option<Instant>,
     health: HealthCounters,
 }
 #[derive(Default)]
@@ -433,6 +434,7 @@ impl Runtime {
             speculation_policy,
             speculation: Default::default(),
             next_slot: 1,
+            pressure_offload_ready_at: None,
             health: Default::default(),
         })
     }

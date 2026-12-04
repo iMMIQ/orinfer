@@ -27,6 +27,12 @@ pub struct HostBank {
     descriptor: RefCell<Option<Descriptor>>,
     device: RefCell<Weak<Allocation>>,
 }
+pub type DownloadRegion<T> = (T, usize, usize, usize);
+pub struct MissingDownload<T> {
+    pub regions: Vec<DownloadRegion<T>>,
+    pub valid: BTreeMap<usize, usize>,
+}
+
 impl HostBank {
     /// A completed immutable source can be reused while an active request or
     /// device cache keeps it resident. The CPU tier does not pin device memory.
@@ -77,11 +83,10 @@ impl HostBank {
         self.remember(&allocation)?;
         Ok(allocation)
     }
-    pub fn download<T: Clone>(
+    pub fn missing_regions<T: Clone>(
         &self,
-        regions: Vec<(T, usize, usize, usize)>,
-        transfer: impl FnOnce(&[(T, usize, usize, usize)], &mut [u8]) -> Result<()>,
-    ) -> Result<()> {
+        regions: Vec<DownloadRegion<T>>,
+    ) -> Result<MissingDownload<T>> {
         let mut valid = self.valid.borrow().clone();
         let mut missing = vec![];
         for (source, source_offset, offset, bytes) in regions {
@@ -119,9 +124,23 @@ impl HostBank {
                 cover(&mut valid, offset, end);
             }
         }
-        if !missing.is_empty() {
-            transfer(&missing, &mut self.bytes.borrow_mut())?;
-            *self.valid.borrow_mut() = valid;
+        Ok(MissingDownload {
+            regions: missing,
+            valid,
+        })
+    }
+    pub fn commit_valid(&self, valid: BTreeMap<usize, usize>) {
+        *self.valid.borrow_mut() = valid;
+    }
+    pub fn download<T: Clone>(
+        &self,
+        regions: Vec<(T, usize, usize, usize)>,
+        transfer: impl FnOnce(&[(T, usize, usize, usize)], &mut [u8]) -> Result<()>,
+    ) -> Result<()> {
+        let missing = self.missing_regions(regions)?;
+        if !missing.regions.is_empty() {
+            transfer(&missing.regions, &mut self.bytes.borrow_mut())?;
+            self.commit_valid(missing.valid);
         }
         Ok(())
     }
@@ -177,11 +196,7 @@ impl HostPool {
             self.banks.retain(|_, bank| bank.strong_count() != 0);
             self.prune_at = self.banks.len().saturating_mul(2).max(256);
         }
-        let mut storage = Vec::new();
-        storage
-            .try_reserve_exact(bytes)
-            .map_err(|e| e.to_string())?;
-        storage.resize(bytes, 0);
+        let storage = try_zeroed_vec(bytes)?;
         let bank = Rc::new(HostBank {
             bytes: RefCell::new(storage),
             valid: Default::default(),
@@ -191,6 +206,23 @@ impl HostPool {
         self.banks.insert(id, Rc::downgrade(&bank));
         Ok(bank)
     }
+}
+/// Allocate a zero-initialized host KV bank without forcing a redundant user-space
+/// `memset(0)` over fresh OS pages that DMA will immediately overwrite.
+fn try_zeroed_vec(bytes: usize) -> Result<Vec<u8>> {
+    if bytes == 0 {
+        return Ok(Vec::new());
+    }
+    let layout = std::alloc::Layout::from_size_align(bytes, 1).map_err(|e| e.to_string())?;
+    // SAFETY: `bytes > 0` and alignment 1 is a valid non-zero layout; `alloc_zeroed`
+    // uses the global allocator matching `Vec`'s deallocation contract.
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    if ptr.is_null() {
+        return Err(format!("Failed to allocate {bytes} bytes for host KV bank"));
+    }
+    // SAFETY: `ptr` was allocated via the global allocator with `layout` (size=bytes, align=1)
+    // and is fully zero-initialized for `bytes` elements.
+    Ok(unsafe { Vec::from_raw_parts(ptr, bytes, bytes) })
 }
 #[derive(Clone)]
 pub struct HostPiece {
@@ -580,5 +612,20 @@ mod tests {
             bank.materialize(foreign, |_, _| panic!("foreign DMA"))
                 .is_err()
         );
+    }
+    #[test]
+    fn host_pool_zeroed_vec_and_staged_valid_commit() {
+        let mut pool = HostPool::default();
+        let bank = pool.bank(101, 4096).unwrap();
+        assert_eq!(bank.bytes.borrow().len(), 4096);
+        assert!(bank.bytes.borrow().iter().all(|&b| b == 0));
+        let missing = bank.missing_regions(vec![(0u8, 0, 16, 32)]).unwrap();
+        assert_eq!(missing.regions, vec![(0u8, 0, 16, 32)]);
+        // Uncommitted download leaves missing set intact on retry.
+        let retry = bank.missing_regions(vec![(0u8, 0, 16, 32)]).unwrap();
+        assert_eq!(retry.regions, vec![(0u8, 0, 16, 32)]);
+        bank.commit_valid(missing.valid);
+        let after = bank.missing_regions(vec![(0u8, 0, 16, 32)]).unwrap();
+        assert!(after.regions.is_empty());
     }
 }

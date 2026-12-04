@@ -143,9 +143,15 @@ impl Runtime {
     }
     /// Reclaim device prefix entries under HBM pressure. When CPU host offload is
     /// configured (`--kv-offload-mib > 0`), demote reusable bounded victims to
-    /// host RAM while batch-discarding tiny or oversize COW leaves quickly.
+    /// host RAM while keeping active-serving synchronous offload overhead capped
+    /// via an adaptive cooldown (`<= 0.5%` duty cycle), batch-discarding urgent
+    /// overflow immediately so active requests do not stall behind PCIe D2H.
     pub(super) fn evict_for_pressure(&mut self, protected: Option<u64>) -> Result<bool> {
         if self.cache.host.budget == 0 {
+            return self.evict_fast_except(protected, 16, 64 << 20);
+        }
+        let now = Instant::now();
+        if !self.active.is_empty() && !pressure_offload_ready(self.pressure_offload_ready_at, now) {
             return self.evict_fast_except(protected, 16, 64 << 20);
         }
         let active = self.active_device_lineage();
@@ -157,7 +163,13 @@ impl Runtime {
             return Ok(false);
         };
         if self.should_offload_entry(first_key) {
-            return self.evict_except(protected);
+            let started = Instant::now();
+            let evicted = self.evict_except(protected)?;
+            if !self.active.is_empty() && evicted {
+                self.pressure_offload_ready_at =
+                    Some(next_pressure_offload_at(Instant::now(), started.elapsed()));
+            }
+            return Ok(evicted);
         }
         // Batch-evict consecutive non-offloadable entries without discarding
         // offload-eligible entries behind them.
@@ -202,7 +214,8 @@ impl Runtime {
         let Some(entry) = self.cache.device.entries.get(&key) else {
             return false;
         };
-        if entry.tokens.len() < 256 && entry.snapshot.output.is_none() {
+        let min_tokens = if self.active.is_empty() { 256 } else { 4096 };
+        if entry.tokens.len() < min_tokens && entry.snapshot.output.is_none() {
             return false;
         }
         let freed_device = self.cache.device.unique_bytes(key);
@@ -273,6 +286,19 @@ impl Runtime {
             .update_statistics(self.team.ranks(), &mut self.prefix);
         Ok(true)
     }
+}
+fn pressure_offload_ready(ready_at: Option<Instant>, now: Instant) -> bool {
+    ready_at.is_none_or(|deadline| now >= deadline)
+}
+/// Cap active-serving synchronous host offload to `<= 0.5%` wall-clock duty cycle
+/// (`cooldown = elapsed * 200`, bounded at `[200ms, 10s]`) so pressure evictions
+/// never stall an active continuous batch behind PCIe D2H transfers.
+fn next_pressure_offload_at(now: Instant, elapsed: std::time::Duration) -> Instant {
+    let cooldown = elapsed.saturating_mul(200).clamp(
+        std::time::Duration::from_millis(200),
+        std::time::Duration::from_secs(10),
+    );
+    now + cooldown
 }
 fn matched_tier(
     cache: &Tiered<Snapshot, Snapshot>,
@@ -415,5 +441,30 @@ mod tests {
         // `Resident::allocations` maps device/host bank IDs into even keys (`bank_id * 2`).
         assert!(!cache.host.contains_bank(bank_id));
         assert!(cache.host.contains_bank(bank_id.saturating_mul(2)));
+    }
+    #[test]
+    fn active_pressure_offload_cooldown_caps_duty_cycle() {
+        let now = Instant::now();
+        assert!(pressure_offload_ready(None, now));
+        let next = next_pressure_offload_at(now, std::time::Duration::from_millis(15));
+        assert_eq!(next.duration_since(now), std::time::Duration::from_secs(3));
+        assert!(!pressure_offload_ready(
+            Some(next),
+            now + std::time::Duration::from_secs(2)
+        ));
+        assert!(pressure_offload_ready(
+            Some(next),
+            now + std::time::Duration::from_secs(3)
+        ));
+        // Tiny offloads still hold a short floor; huge stalls clamp at 10s.
+        assert_eq!(
+            next_pressure_offload_at(now, std::time::Duration::from_micros(100))
+                .duration_since(now),
+            std::time::Duration::from_millis(200)
+        );
+        assert_eq!(
+            next_pressure_offload_at(now, std::time::Duration::from_secs(1)).duration_since(now),
+            std::time::Duration::from_secs(10)
+        );
     }
 }

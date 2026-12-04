@@ -216,7 +216,13 @@ def build(plan, output, model_dir, workers=4, index_chunk=1024):
                 ):
                     manifest, _ = register(
                         candidate.select_blocks,
-                        dict(rows=count, length=length, selected=selected, block_size=block),
+                        dict(
+                            rows=count,
+                            length=length,
+                            selected=selected,
+                            block_size=block,
+                            active_guard=True,
+                        ),
                         {"out"},
                     )
                     body.extend(
@@ -229,6 +235,7 @@ def build(plan, output, model_dir, workers=4, index_chunk=1024):
                                     columns[6]["buffer"],
                                     columns[5]["buffer"],
                                     candidate_name,
+                                    contract["active"],
                                 ],
                                 **launch,
                             ),
@@ -332,6 +339,7 @@ def build(plan, output, model_dir, workers=4, index_chunk=1024):
                             selected=selected,
                             block_size=block,
                             source_chunk=leaf_size,
+                            active_guard=True,
                         ),
                         {"out"},
                     )
@@ -339,7 +347,7 @@ def build(plan, output, model_dir, workers=4, index_chunk=1024):
                         dict(
                             op="kernel",
                             manifest=manifest,
-                            buffers=[partial, lengths, candidate_name],
+                            buffers=[partial, lengths, candidate_name, contract["active"]],
                             **launch,
                         )
                     )
@@ -347,14 +355,20 @@ def build(plan, output, model_dir, workers=4, index_chunk=1024):
                     following = define(prefix + kind + ".merged", count * 1024 * 4)
                     manifest, _ = register(
                         topk.merge_tree,
-                        dict(rows=count, sources=groups, leaf_size=leaf_size, source_stride=stride),
+                        dict(
+                            rows=count,
+                            sources=groups,
+                            leaf_size=leaf_size,
+                            source_stride=stride,
+                            active_guard=True,
+                        ),
                         {"out"},
                     )
                     body.append(
                         dict(
                             op="kernel",
                             manifest=manifest,
-                            buffers=[partial, lengths, following],
+                            buffers=[partial, lengths, following, contract["active"]],
                             **launch,
                         )
                     )

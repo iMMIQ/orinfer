@@ -24,6 +24,7 @@ impl HostSnapshot {
     ) -> Result<Self> {
         session.synchronize()?;
         let mut pieces = Vec::with_capacity(source.pieces.len());
+        let mut planned = Vec::new();
         for (id, bytes) in source.host_allocations() {
             let bank = pool.bank(id, bytes)?;
             let regions = source
@@ -39,18 +40,39 @@ impl HostSnapshot {
                     ))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            bank.download(regions, |regions, bytes| {
-                session.download_regions(regions, bytes)
-            })?;
-            bank.remember(
-                &source
-                    .pieces
-                    .iter()
-                    .find(|p| p.bank_id == id)
-                    .unwrap()
-                    .buffer
-                    .allocation,
-            )?;
+            let missing = bank.missing_regions(regions)?;
+            let allocation = source
+                .pieces
+                .iter()
+                .find(|p| p.bank_id == id)
+                .unwrap()
+                .buffer
+                .allocation
+                .clone();
+            planned.push((id, bytes, bank, missing.regions, missing.valid, allocation));
+        }
+        // Pipeline all missing regions across every bank in one double-buffered
+        // DMA pass instead of waiting synchronously per 2 MiB VMM page.
+        {
+            let mut guards = Vec::with_capacity(planned.len());
+            for (_, _, bank, missing, _, _) in &planned {
+                if !missing.is_empty() {
+                    guards.push((missing.as_slice(), bank.bytes.borrow_mut()));
+                }
+            }
+            if !guards.is_empty() {
+                let mut tasks: Vec<_> = guards
+                    .iter_mut()
+                    .map(|(regions, buf)| (*regions, buf.as_mut_slice()))
+                    .collect();
+                session.download_bank_regions(&mut tasks)?;
+            }
+        }
+        for (id, bytes, bank, missing, valid, allocation) in planned {
+            if !missing.is_empty() {
+                bank.commit_valid(valid);
+            }
+            bank.remember(&allocation)?;
             for piece in source.pieces.iter().filter(|p| p.bank_id == id) {
                 pieces.push(Piece {
                     name: piece.name.clone(),
