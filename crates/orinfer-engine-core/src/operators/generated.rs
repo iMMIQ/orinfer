@@ -75,7 +75,7 @@ fn sin_cos(phase: f32) -> (f32, f32) {
     (s as f32, c as f32)
 }
 fn dimensions(rows: usize, frequencies: &[u32]) -> Result<usize> {
-    if !(2..=262144).contains(&rows)
+    if !(2..=524288).contains(&rows)
         || frequencies.is_empty()
         || frequencies.len() > 256
         || frequencies.iter().any(|&f| {
@@ -226,8 +226,8 @@ pub fn encode_rope(cos: &Path, sin: &Path, columns: usize, output: &Path) -> Res
         return Err("RoPE cosine/sine geometry differs".into());
     }
     let rows = cos.len() / columns;
-    if !(128..=262144).contains(&rows) {
-        return Err("RoPE encoding requires 128..262144 positions".into());
+    if !(128..=524288).contains(&rows) {
+        return Err("RoPE encoding requires 128..524288 positions".into());
     }
     let points: BTreeSet<_> = (0..512)
         .map(|i| i * (rows - 1) / 511)
@@ -324,6 +324,8 @@ mod tests {
             extra.push(0);
             assert!(generate(128, &frequencies, component, extra.as_slice(), Vec::new()).is_err());
         }
+        assert!(dimensions(524288, &frequencies).is_ok());
+        assert!(dimensions(524289, &frequencies).is_err());
         assert!(dimensions(usize::MAX, &frequencies).is_err());
         assert!(dimensions(128, &[f32::NAN.to_bits()]).is_err());
     }

@@ -343,7 +343,7 @@ def build(plan, output, model_dir, workers=4, index_chunk=1024):
                             **launch,
                         )
                     )
-                if groups in (16, 32, 64):
+                if groups in (16, 32, 64, 128):
                     following = define(prefix + kind + ".merged", count * 1024 * 4)
                     manifest, _ = register(
                         topk.merge_tree,

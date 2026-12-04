@@ -161,7 +161,7 @@ pub fn validate_package(root: &Path, package: &provider::Package) -> Result<()> 
     if model.schema_version != 1
         || model.layers != 40
         || model.ranks.len() != 8
-        || !(128..=262144).contains(&model.capacity)
+        || !(128..=524288).contains(&model.capacity)
         || !model.capacity.is_multiple_of(32)
         || !(4..=4096).contains(&model.packet_cache_capacity)
     {

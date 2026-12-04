@@ -181,7 +181,7 @@ impl BatchPlanCache {
             || segments.len() > 128
             || segments
                 .iter()
-                .any(|s| !(1..=262144).contains(&s.tokens) || s.slot == usize::MAX)
+                .any(|s| !(1..=524288).contains(&s.tokens) || s.slot == usize::MAX)
         {
             return Err("Invalid batch segment geometry".into());
         }
@@ -208,7 +208,7 @@ impl BatchPlanCache {
         history: &[u32],
         mut upload: impl FnMut(&str, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        if !(1..=4096).contains(&tokens.len()) || history.len() > 262144 || program.len() > 256 {
+        if !(1..=4096).contains(&tokens.len()) || history.len() > 524288 || program.len() > 256 {
             return Err("Invalid model input preparation extent".into());
         }
         let uploads = self.adapter.prepare(program, tokens, history)?;
@@ -232,7 +232,7 @@ impl BatchPlanCache {
         mut upload: impl FnMut(usize, &str, &[u8]) -> Result<()>,
     ) -> Result<()> {
         for &(program, tokens, history) in items {
-            if !(1..=4096).contains(&tokens.len()) || history.len() > 262144 || program.len() > 256
+            if !(1..=4096).contains(&tokens.len()) || history.len() > 524288 || program.len() > 256
             {
                 return Err("Invalid model input preparation extent".into());
             }
@@ -297,7 +297,7 @@ pub fn visual_layout(
     images: &[crate::vision::ImageInput],
     capacity: usize,
 ) -> Result<(Vec<i32>, Vec<u32>)> {
-    if tokens.len() > capacity || capacity > 262144 || images.len() > 4096 {
+    if tokens.len() > capacity || capacity > 524288 || images.len() > 4096 {
         return Err("Invalid visual layout extent".into());
     }
     let grids: Vec<_> = images

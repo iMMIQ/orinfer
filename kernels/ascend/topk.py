@@ -308,11 +308,14 @@ def merge(rows, sources, selected=512, source_stride=0):
 
 def merge_tree(rows, sources, selected=512, leaf_size=4096, source_stride=0):
     """Preserve the four-way tree, bypassing canonical empty causal subtrees."""
-    if sources not in (16, 32, 64) or selected < 32 or selected > 512 or selected % 32:
-        raise ValueError("Fused TopK tree requires16/32/64 sources and32-aligned selected<=512")
+    if sources not in (16, 32, 64, 128) or selected < 32 or selected > 512 or selected % 32:
+        raise ValueError(
+            "Fused TopK tree requires 16/32/64/128 sources and 32-aligned selected<=512"
+        )
     if leaf_size not in (512, 1024, 2048, 4096):
         raise ValueError("Invalid TopK leaf size")
     second_groups = (sources + 15) // 16
+    third_groups = (second_groups + 3) // 4
 
     @T.prim_func
     def main(
@@ -379,9 +382,32 @@ def merge_tree(rows, sources, selected=512, leaf_size=4096, source_stride=0):
                         T.copy(empty, second_stage[0, parent, :])
                 if second_groups == 1:
                     T.copy(second_stage[0, 0, :], out[row, 0, :])
-                else:
+                elif second_groups <= 4:
                     merge_group(
                         second_stage, out, 0, row, 0, 0, second_groups, selected, a, b, c, d, merged
+                    )
+                else:
+                    for third in T.serial(third_groups):
+                        if third * 64 < live:
+                            merge_group(
+                                second_stage,
+                                first_stage,
+                                0,
+                                0,
+                                third,
+                                third,
+                                second_groups,
+                                selected,
+                                a,
+                                b,
+                                c,
+                                d,
+                                merged,
+                            )
+                        else:
+                            T.copy(empty, first_stage[0, third, :])
+                    merge_group(
+                        first_stage, out, 0, row, 0, 0, third_groups, selected, a, b, c, d, merged
                     )
                 T.pipe_barrier("ALL")
 

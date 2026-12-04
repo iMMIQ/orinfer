@@ -262,7 +262,7 @@ def main():
     if (
         args.swa_storage_rows < rows + 127
         or args.swa_storage_rows % 256
-        or not source["capacity"] <= args.capacity <= 262144
+        or not source["capacity"] <= args.capacity <= 524288
         or args.capacity % 256
     ):
         parser.error("Long context needs an aligned SWA ring covering one packet and its window")
