@@ -10,7 +10,13 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from tools.dev.dependencies import MINIMUM_AGE, Registry, timestamp, verify
+from tools.dev.dependencies import (
+    MINIMUM_AGE,
+    YANK_REPLACEMENT_WAIVERS,
+    Registry,
+    timestamp,
+    verify,
+)
 
 UTC = timezone.utc
 
@@ -34,6 +40,16 @@ class DependencyAgeTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "not aged 7 days"):
             verify(changed, self.files, self.now)
+        waived_name, waived_pub = next(iter(YANK_REPLACEMENT_WAIVERS.items()))
+        waived = deepcopy(self.record)
+        waived["releases"][waived_name] = dict(published=waived_pub)
+        verify(waived, self.files, timestamp(waived_pub) + timedelta(hours=1))
+        tampered = deepcopy(self.record)
+        tampered["releases"][waived_name] = dict(
+            published=(timestamp(waived_pub) + timedelta(seconds=1)).isoformat()
+        )
+        with self.assertRaisesRegex(ValueError, "not aged 7 days"):
+            verify(tampered, self.files, timestamp(waived_pub) + timedelta(hours=2))
 
     def test_changed_lock_or_manifest_requires_new_publication_proof(self):
         for files in [

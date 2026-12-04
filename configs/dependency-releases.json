@@ -3,8 +3,8 @@
   "minimum_age_days": 7,
   "files": {
     ".github/workflows/check.yml": "2393985d35585065a42c0d221f5b3c87d8c7ba4462e740fe97e50ffd52e6aaf6",
-    "Cargo.lock": "705cf8970abc81d23c34202c571eecbbbc2198f7a8e65ab79dac373ebddb792d",
-    "Cargo.toml": "4cc0df47957d3525e1cb701c4ef466740c94ea76e9b71fa596cc0ef1ccfff6f2",
+    "Cargo.lock": "6c8f707be0b9b0ce0d0e3ce1b8c0b31255b7a1bbe80fb78574ca0ac9cc52e7b0",
+    "Cargo.toml": "039be04c8f600e9a74b9bfd78f9dbc0cfa3216d05ea7bc485cab358011402c08",
     "crates/orinfer-api/Cargo.toml": "54108016dc7424864c37ece062d59decb3ef0fa3cd7d200c156357ab07cbd7f9",
     "crates/orinfer-ascend/Cargo.toml": "f54ebffb272a6490138b286b023c5c6e2d7cf8437a5cd6fef1f62e42dd23e5d4",
     "crates/orinfer-cli/Cargo.toml": "9ec462457778adb10c3a67fcf0c3964864b1b1994161e8bfb5ef3d1808461344",
@@ -13,14 +13,14 @@
     "crates/orinfer-engine/Cargo.toml": "a56b5ebe2a3873fb324bd990189369ee9baba226ab1c99f90c28dad48d04ccb8",
     "crates/orinfer-model-sdk/Cargo.toml": "323944334f5b805b04a56e63d4fd87cb9d3b95a7d3099611a0f6656a90c8b086",
     "crates/orinfer-models/Cargo.toml": "a6350bd3f1b4e68c7e11d5c58ce85dab3f454210e272b9b2c7dc8064ecf79615",
-    "pyproject.toml": "516b0622dcbe372cca5164a896d9e65c3d8d3ccdf03a6ed01853fd9e2a8d674f",
+    "pyproject.toml": "aef56ecf6d8a56503764b205ee821b7b4c834904039c628be8703d3a70ce42ac",
     "rust-toolchain.toml": "2005a6440b4cf56de43085410f26315d73dece6d34a6d32920669f65f33062c4",
     "tools/build/jetson_wheels.json": "435e70191f25563446812566da873e69200bd0471958b0adaa021026fc5ab4b4",
     "tools/environments/ascend/Dockerfile": "bd7f5808824f17306b0bfc3752bd658610fce22126aa8ee151c44952a131b5ca",
     "tools/environments/ascend/run.sh": "7224e8691b1c9ea554b5ff1f8c804199b041704161fcc690879b7ed498fff37c",
-    "tools/environments/cuda/pyproject.toml": "c7690c0791ae4053808c8f5708dc2ed838e0f17d3865baf24fc5227f59c133f0",
-    "tools/environments/cuda/uv.lock": "4666411f763a4022fa7a869d46978b8500eb91aff7d32967c76adb24970df37a",
-    "uv.lock": "94a0fcd869bd8d4741e32012821ae8d136a52f1f2f584ac7e3da458ef4d38224"
+    "tools/environments/cuda/pyproject.toml": "89f453f56066c764d71c7cea643f345597bd968ac6edfa12937f4942004b77c9",
+    "tools/environments/cuda/uv.lock": "17ed72fe5d982d427bdddee0db85b94a9b028726b9f5a72b0e02b2675dae169c",
+    "uv.lock": "63e370ea488b2e8aecc12ba9484f0166cad8403fc12e4ff1d79994395a17d7d4"
   },
   "releases": {
     "action/actions/cache@v5.1.0": {
@@ -803,8 +803,8 @@
       "published": "2025-08-21T08:46:50Z",
       "url": "https://index.crates.io/pe/rc/percent-encoding"
     },
-    "cargo/pin-project-lite@0.2.18": {
-      "published": "2026-11-19T16:48:32Z",
+    "cargo/pin-project-lite@0.2.19": {
+      "published": "2026-12-02T16:29:14Z",
       "url": "https://index.crates.io/pi/n-/pin-project-lite"
     },
     "cargo/pkg-config@0.3.34": {

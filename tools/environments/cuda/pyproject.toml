@@ -1,6 +1,6 @@
 [project]
 name = "orinfer-cuda-tools"
-version = "0.5.0"
+version = "0.5.1-rc1"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "orinfer-tools",

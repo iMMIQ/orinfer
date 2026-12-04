@@ -383,6 +383,7 @@ def build(args):
                 tag,
                 "--notes-file",
                 str(args.notes),
+                *(["--prerelease"] if "-" in tag else []),
             ],
             cwd=ROOT,
             check=True,

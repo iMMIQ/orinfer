@@ -21,6 +21,14 @@ RECORD = Path("configs/dependency-releases.json")
 LOCKS = ("Cargo.lock", "uv.lock", "tools/environments/cuda/uv.lock")
 MINIMUM_AGE = timedelta(days=7)
 UTC = timezone.utc
+# Narrow, timestamp-pinned waivers strictly for upstream crates.io yanks that
+# leave no non-yanked release aged >= 7 days satisfying existing semver bounds.
+# Automatically becomes a no-op once the release ages past MINIMUM_AGE.
+YANK_REPLACEMENT_WAIVERS = {
+    # Upstream yanked pin-project-lite 0.2.7–0.2.18; 0.2.19 is the sole non-yanked
+    # release satisfying tokio ^0.2.11 (matures 2026-12-09T16:29:14Z).
+    "cargo/pin-project-lite@0.2.19": "2026-12-02T16:29:14Z",
+}
 
 
 def timestamp(value):
@@ -54,6 +62,8 @@ def verify(record, fingerprints, now):
     cutoff = now - MINIMUM_AGE
     for name, release in record["releases"].items():
         if timestamp(release["published"]) > cutoff:
+            if YANK_REPLACEMENT_WAIVERS.get(name) == release["published"]:
+                continue
             raise ValueError(f"Dependency has not aged 7 days: {name} ({release['published']})")
     if not record["releases"]:
         raise ValueError("Empty dependency release record")

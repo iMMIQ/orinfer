@@ -1,6 +1,6 @@
 # DSv4.1 Ascend 910B Production Deployment
 
-This guide covers deploying **DeepSeek-V4.1 Flash-1017 W4A8** on **8× Ascend 910B (TP8)** with Orinfer **v0.5.0**.
+This guide covers deploying **DeepSeek-V4.1 Flash-1017 W4A8** on **8× Ascend 910B (TP8)** with Orinfer **v0.5.1-rc1** (512K context).
 
 ---
 
@@ -8,8 +8,8 @@ This guide covers deploying **DeepSeek-V4.1 Flash-1017 W4A8** on **8× Ascend 91
 
 - **OS & Runtime**: Linux `aarch64`, `glibc >= 2.34`, **CANN 9.2**, 8 dedicated Ascend 910B NPUs (TP8).
 - **Recommended Host**: ≥96 CPU cores and ≥1 TB host RAM when keeping Engram tables resident (~207 GiB) alongside 256 GiB CPU prefix cache offload.
-- **Supported Features**: OpenAI HTTP/SSE, continuous batching, DSpark speculative decoding (auto up to 5 drafts by default), device + CPU tiered prefix cache, DSML tool calling, thinking history, and single/multi-image vision (when paired with `vision.safetensors` and a vision-enabled execution package).
-- **Package Digest (A2 W4A8)**: `01b9852ebd2bfbc1a141443339c6d00ccfda1ec1293d650752c0903b59537a1b` (compact `shared-json-v1` + `rope_f32_v1` A2 package shipped with v0.5.0: M=6144 prefill, SP8 overlap, zero-TPipe Cube attention/dense/indexer/Engram fusions, and FRACTAL_NZ W8 `L15`/`L39`/DSpark banks).
+- **Supported Features**: **512K (`524,288` tokens)** context window, OpenAI HTTP/SSE, continuous batching, DSpark speculative decoding (auto up to 5 drafts by default), device + CPU tiered prefix cache, DSML tool calling, thinking history, and single/multi-image vision (when paired with `vision.safetensors` and a vision-enabled execution package).
+- **Package Digest (A2 W4A8, 512K)**: `53b93ea9e051b2a6f50dc7188580e55994bdf3810051bb9620cb9f3d2f284a63` (compact `shared-json-v1` + `rope_f32_v1` A2 package shipped with v0.5.1-rc1: 512K context, 128-way fused `topk.merge_tree`, M=6144 prefill, SP8 overlap, zero-TPipe Cube attention/dense/indexer/Engram fusions, and FRACTAL_NZ W8 `L15`/`L39`/DSpark banks; `11.04 GiB/card` idle free HBM after prewarming all 435 ACL Graphs).
 
 ---
 
@@ -18,17 +18,19 @@ This guide covers deploying **DeepSeek-V4.1 Flash-1017 W4A8** on **8× Ascend 91
 ### Install Engine & Execution Package
 
 ```bash
-tar -xf orinfer-v0.5.0-linux-aarch64.tar.xz
+tar -xf orinfer-v0.5.1-rc1-linux-aarch64.tar.xz
 bin/orinfer --version
 
 bin/orinfer package install \
-  orinfer-exec-deepseek-v41-flash-1017-w4a8-ascend910b-v0.5.0.tar.xz \
+  orinfer-exec-deepseek-v41-flash-1017-w4a8-ascend910b-v0.5.1-rc1.tar.xz \
   --cache /srv/orinfer/execution-cache
 ```
 
-### Download or Upgrade Model Weights (v0.5.0 EP8-Balanced & W8 FRACTAL_NZ Layout)
+### Model Weights (Byte-Identical to v0.5.0)
 
-Orinfer **v0.5.0** keeps the unrotated activation-calibrated weight values introduced in `v0.4.6` (`SmoothQuant + 262K Act-Order Hessian-GPTQ + L15/L39 W8`), applies lossless **EP8 load-balanced expert placement** across all 40 MoE layers (80 GPU W4 shards, `weights/shared/model-common.safetensors`, and `vision.safetensors` router biases), and repacks the **24 INT8 W8 shards** (~40 GiB) into native Ascend `FRACTAL_NZ` layout for higher Cube utilization:
+`v0.5.1-rc1` uses the exact same EP8-balanced & `FRACTAL_NZ` W8 weight shards as `v0.5.0` (zero weight re-download needed when upgrading from `v0.5.0`; update `cache/model.json` to `"execution_package": "53b93ea9e051b2a6f50dc7188580e55994bdf3810051bb9620cb9f3d2f284a63"` and `"max_context": 524288`).
+
+Orinfer **v0.5.x** keeps the unrotated activation-calibrated weight values introduced in `v0.4.6` (`SmoothQuant + 262K Act-Order Hessian-GPTQ + L15/L39 W8`), applies lossless **EP8 load-balanced expert placement** across all 40 MoE layers (80 GPU W4 shards, `weights/shared/model-common.safetensors`, and `vision.safetensors` router biases), and repacks the **24 INT8 W8 shards** (~40 GiB) into native Ascend `FRACTAL_NZ` layout for higher Cube utilization:
 
 - `weights/gpu/rank-0{0..7}/layer-15-w8.safetensors` and `layer-39-w8.safetensors`: EP8-balanced standard INT8 `FRACTAL_NZ` (`[E, N/32, K/16, 16, 32]`).
 - `weights/dspark/rank-0{0..7}-layers-40-42.safetensors`: transposed INT8 `FRACTAL_NZ` (`[E, K/32, N/16, 16, 32]`).
@@ -49,7 +51,7 @@ hf download immiq/DeepSeek-V4.1-Flash-1017-Orinfer-A2-W4A8 \
   --local-dir /data/model/dsv41-v0.5.0
 ```
 
-Run `bin/orinfer validate-model /data/model/dsv41-v0.5.0` to verify frontend, execution package (`01b9852e...`), and weight integrity.
+Run `bin/orinfer validate-model /data/model/dsv41-v0.5.0` to verify frontend, execution package (`53b93ea9...` for v0.5.1-rc1 512K, or `01b9852e...` for v0.5.0 262K), and weight integrity.
 
 ---
 
@@ -101,7 +103,7 @@ uv run --locked python -m tools.bench.dspark_costs \
 
 ## 4. Concurrency, Timeouts & Client Retry Policy
 
-- **Queue & Concurrency**: Default active cap is 32 requests (start interactive gateways around 16 concurrency); fixed queue depth is 128. Route long-context traffic through a separate gateway lane with higher client timeouts (e.g., 300 s interactive, 600 s+ long-context; 262K is the hard context cap, not a latency SLA).
+- **Queue & Concurrency**: Default active cap is 32 requests (start interactive gateways around 16 concurrency); fixed queue depth is 128. On 8× 910B3 (64 GiB/card, `9.54 GiB` net KV HBM after `1.50 GiB` workspace reserve), unshared active concurrency scales by context length: 32 active at ≤64K, 26 at 128K, 17 at 256K, 13–14 at ~364K, and 9–10 at full 512K (`984 MiB/req/card`); shared 512K prefixes reach the full 32 active slot cap via VMM page sharing, and excess requests queue cleanly without OOM. Route long-context traffic through a separate gateway lane with higher client timeouts (e.g., 300 s interactive, 600 s+ long-context; 512K is the hard context cap, not a latency SLA).
 - **Error Semantics**:
   - **Queue full**: HTTP `429` with `Retry-After: 1`.
   - **Queue deadline (`--queue-timeout-ms`)**: HTTP `408` (non-streaming) or SSE terminal error `request_queue_timeout` (`retryable=true`, `retry_after_ms=1000`). Use exponential backoff with bounded retries.
