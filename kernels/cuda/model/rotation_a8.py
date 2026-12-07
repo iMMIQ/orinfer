@@ -947,6 +947,295 @@ def rotate_pack_swiglu_k640_warp(
     return rotate_pack_a8
 
 
+_ROTATE_PACK_512_WARP_SOURCE = (
+    REGISTER_ROTATION_SOURCE
+    + r"""
+#include <cuda_fp16.h>
+__device__ __forceinline__ void orinfer_rotate_pack_512_warp_exact(
+    const void* __restrict__ X_v,
+    const void* __restrict__ Signs_v,
+    int M,
+    int row,
+    void* __restrict__ S_v,
+    void* __restrict__ Low_v,
+    void* __restrict__ High_v,
+    void* __restrict__ Sum_v,
+    float* __restrict__ s_buf
+) {
+    if (row >= M) return;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    const __half* xg = static_cast<const __half*>(X_v) + static_cast<size_t>(row) * 1024;
+    const __half* xu = xg + 512;
+    const signed char* Signs = static_cast<const signed char*>(Signs_v);
+    float* wb = s_buf + warp * 128;
+
+    float vals[16];
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        int c0 = b * 128 + lane * 4;
+        uint2 gv = *reinterpret_cast<const uint2*>(xg + c0);
+        uint2 uv = *reinterpret_cast<const uint2*>(xu + c0);
+        int sv = *reinterpret_cast<const int*>(Signs + c0);
+        const __half* gh = reinterpret_cast<const __half*>(&gv);
+        const __half* uh = reinterpret_cast<const __half*>(&uv);
+        const signed char* sp = reinterpret_cast<const signed char*>(&sv);
+        float4 sw;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float gate = __half2float(gh[j]);
+            float up = __half2float(uh[j]);
+            float e = expf(-fabsf(gate));
+            float sig = (gate >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
+            float prod = __half2float(__float2half_rn((gate * sig) * up));
+            (&sw.x)[j] = prod * static_cast<float>(sp[j]);
+        }
+        *reinterpret_cast<float4*>(wb + lane * 4) = sw;
+        __syncwarp();
+        vals[b * 4 + 0] = wb[lane];
+        vals[b * 4 + 1] = wb[lane + 32];
+        vals[b * 4 + 2] = wb[lane + 64];
+        vals[b * 4 + 3] = wb[lane + 96];
+        __syncwarp();
+    }
+    orinfer_fht128(vals, 16);
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        vals[i] = __half2float(__float2half_rn(vals[i] * 0.08838834764831845f));
+    }
+    float mx = orinfer_rotation_max(vals, 16);
+    float scale_f = (mx > 0.0f) ? fmaxf(__fdiv_rn(mx, 127.0f), 5.960464477539063e-8f) : 1.0f;
+    __half scale_h = __float2half_rn(scale_f);
+    if (lane == 0) static_cast<__half*>(S_v)[row] = scale_h;
+    float div = __half2float(scale_h);
+    float inv = __fdiv_rn(1.0f, div);
+
+    int q[16];
+    int qsum = 0;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        float ratio = vals[i] * inv;
+        float r = rintf(ratio);
+        if (fabsf(ratio - r) >= 0.5f - 6.103515625e-5f) {
+            ratio = __fdiv_rn(vals[i], div);
+            r = rintf(ratio);
+        }
+        int qi = static_cast<int>(fmaxf(-127.0f, fminf(127.0f, r)));
+        q[i] = qi;
+        qsum += qi;
+    }
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        qsum += __shfl_xor_sync(0xffffffffu, qsum, mask);
+    }
+    if (lane == 0) static_cast<int*>(Sum_v)[row] = qsum;
+
+    int pos = ((lane & 1) << 1) | ((lane & 2) >> 1) | (lane & 4);
+    int shift = pos * 4;
+    int src_lane = (lane & 3) * 8;
+    unsigned int* Low_out = static_cast<unsigned int*>(Low_v);
+    unsigned int* High_out = static_cast<unsigned int*>(High_v);
+    #pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        int q0 = q[g * 2];
+        int q1 = q[g * 2 + 1];
+        unsigned int lo0 = (static_cast<unsigned int>(q0) & 15u) << shift;
+        unsigned int hi0 = ((static_cast<unsigned int>(q0) >> 4) & 15u) << shift;
+        unsigned int lo1 = (static_cast<unsigned int>(q1) & 15u) << shift;
+        unsigned int hi1 = ((static_cast<unsigned int>(q1) >> 4) & 15u) << shift;
+        #pragma unroll
+        for (int mask = 1; mask <= 4; mask <<= 1) {
+            lo0 |= __shfl_xor_sync(0xffffffffu, lo0, mask);
+            hi0 |= __shfl_xor_sync(0xffffffffu, hi0, mask);
+            lo1 |= __shfl_xor_sync(0xffffffffu, lo1, mask);
+            hi1 |= __shfl_xor_sync(0xffffffffu, hi1, mask);
+        }
+        unsigned int p_lo0 = __shfl_sync(0xffffffffu, lo0, src_lane);
+        unsigned int p_lo1 = __shfl_sync(0xffffffffu, lo1, src_lane);
+        unsigned int p_hi0 = __shfl_sync(0xffffffffu, hi0, src_lane);
+        unsigned int p_hi1 = __shfl_sync(0xffffffffu, hi1, src_lane);
+        size_t base = (static_cast<size_t>(g) * M + row) * 8;
+        if (lane < 8) {
+            Low_out[base + lane] = (lane < 4) ? p_lo0 : p_lo1;
+        } else if (lane < 16) {
+            int c = lane - 8;
+            High_out[base + c] = (c < 4) ? p_hi0 : p_hi1;
+        }
+    }
+}
+"""
+)
+
+
+@orin_jit(pass_configs={"tl.disable_thread_storage_sync": True})
+def rotate_pack_swiglu_k512_warp(
+    M: int,
+    K: int = 512,
+    *,
+    dynamic_rows: bool = True,
+    rows_per_cta: int = 4,
+):
+    """Bit-exact warp-per-row SwiGLU + block128 FHT + K64-major A8 nibble pack (K=512)."""
+    if type(M) is not int or M <= 0 or K != 512 or rows_per_cta not in (2, 4, 8):
+        raise ValueError("Invalid warp-register SwiGLU K512 rotation geometry")
+    m = row_count(M, dynamic_rows)
+
+    @T.prim_func
+    def rotate_pack_a8(
+        X: T.Tensor((m, 2 * K), T.float16),
+        Signs: T.Tensor((K,), T.int8),
+        S: T.Tensor((m, 1), T.float16),
+        Low: T.Tensor((K // 64, m, 8), T.uint32),
+        High: T.Tensor((K // 64, m, 8), T.uint32),
+        Sum: T.Tensor((m,), T.int32),
+    ):
+        with T.Kernel(T.ceildiv(m, rows_per_cta), threads=rows_per_cta * 32) as by:
+            T.import_source(_ROTATE_PACK_512_WARP_SOURCE)
+            s_buf = T.alloc_shared((rows_per_cta, 128), T.float32)
+            tid = T.get_thread_binding()
+            row = by * rows_per_cta + (tid // 32)
+            T.call_extern(
+                "void",
+                "orinfer_rotate_pack_512_warp_exact",
+                T.access_ptr(X[0, 0], "r", m * 2 * K),
+                T.access_ptr(Signs[0], "r", K),
+                m,
+                row,
+                T.access_ptr(S[0, 0], "w", m),
+                T.access_ptr(Low[0, 0, 0], "w", (K // 64) * m * 8),
+                T.access_ptr(High[0, 0, 0], "w", (K // 64) * m * 8),
+                T.access_ptr(Sum[0], "w", m),
+                T.access_ptr(s_buf[0, 0], "rw", rows_per_cta * 128),
+            )
+
+    return rotate_pack_a8
+
+
+_ROTATE_SWIGLU_512_WARP_SOURCE = (
+    REGISTER_ROTATION_SOURCE
+    + r"""
+#include <cuda_fp16.h>
+__device__ __forceinline__ void orinfer_rotate_swiglu_512_warp_exact(
+    const void* __restrict__ X_v,
+    const void* __restrict__ Signs_v,
+    int M,
+    int row,
+    void* __restrict__ Q_v,
+    void* __restrict__ S_v,
+    float* __restrict__ s_buf
+) {
+    if (row >= M) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const __half* xg = static_cast<const __half*>(X_v) + static_cast<size_t>(row) * 1024;
+    const __half* xu = xg + 512;
+    const signed char* Signs = static_cast<const signed char*>(Signs_v);
+    float* wb = s_buf + warp * 128;
+
+    float vals[16];
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        int c0 = b * 128 + lane * 4;
+        uint2 gv = *reinterpret_cast<const uint2*>(xg + c0);
+        uint2 uv = *reinterpret_cast<const uint2*>(xu + c0);
+        int sv = *reinterpret_cast<const int*>(Signs + c0);
+        const __half* gh = reinterpret_cast<const __half*>(&gv);
+        const __half* uh = reinterpret_cast<const __half*>(&uv);
+        const signed char* sp = reinterpret_cast<const signed char*>(&sv);
+        float4 sw;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float gate = __half2float(gh[j]);
+            float up = __half2float(uh[j]);
+            float e = expf(-fabsf(gate));
+            float sig = (gate >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
+            float prod = __half2float(__float2half_rn((gate * sig) * up));
+            (&sw.x)[j] = prod * static_cast<float>(sp[j]);
+        }
+        *reinterpret_cast<float4*>(wb + lane * 4) = sw;
+        __syncwarp();
+        vals[b * 4 + 0] = wb[lane];
+        vals[b * 4 + 1] = wb[lane + 32];
+        vals[b * 4 + 2] = wb[lane + 64];
+        vals[b * 4 + 3] = wb[lane + 96];
+        __syncwarp();
+    }
+    orinfer_fht128(vals, 16);
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        vals[i] = __half2float(__float2half_rn(vals[i] * 0.08838834764831845f));
+    }
+    float mx = orinfer_rotation_max(vals, 16);
+    float scale_f = (mx > 0.0f) ? fmaxf(__fdiv_rn(mx, 127.0f), 5.960464477539063e-8f) : 1.0f;
+    __half scale_h = __float2half_rn(scale_f);
+    if (lane == 0) static_cast<__half*>(S_v)[row] = scale_h;
+    float div = __half2float(scale_h);
+    float inv = __fdiv_rn(1.0f, div);
+
+    signed char* qp = static_cast<signed char*>(Q_v) + static_cast<size_t>(row) * 512;
+    signed char* qb = reinterpret_cast<signed char*>(wb);
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float v = vals[b * 4 + j];
+            float ratio = v * inv;
+            float r = rintf(ratio);
+            if (fabsf(ratio - r) >= 0.5f - 6.103515625e-5f) {
+                r = rintf(__fdiv_rn(v, div));
+            }
+            qb[lane + j * 32] = static_cast<signed char>(static_cast<int>(fmaxf(-127.0f, fminf(127.0f, r))));
+        }
+        __syncwarp();
+        *reinterpret_cast<int*>(qp + b * 128 + lane * 4) = *reinterpret_cast<const int*>(qb + lane * 4);
+        __syncwarp();
+    }
+}
+"""
+)
+
+
+@orin_jit(pass_configs={"tl.disable_thread_storage_sync": True})
+def rotate_swiglu_k512_warp(
+    M: int,
+    K: int = 512,
+    *,
+    dynamic_rows: bool = True,
+    rows_per_cta: int = 4,
+):
+    """Bit-exact warp-per-row SwiGLU + block128 FHT + A8 output (K=512)."""
+    if type(M) is not int or M <= 0 or K != 512 or rows_per_cta not in (2, 4, 8):
+        raise ValueError("Invalid warp-register SwiGLU K512 rotation geometry")
+    m = row_count(M, dynamic_rows)
+
+    @T.prim_func
+    def rotate_swiglu_a8(
+        X: T.Tensor((m, 2 * K), T.float16),
+        Signs: T.Tensor((K,), T.int8),
+        Q: T.Tensor((m, K), T.int8),
+        S: T.Tensor((m, 1), T.float16),
+    ):
+        with T.Kernel(T.ceildiv(m, rows_per_cta), threads=rows_per_cta * 32) as by:
+            T.import_source(_ROTATE_SWIGLU_512_WARP_SOURCE)
+            s_buf = T.alloc_shared((rows_per_cta, 128), T.float32)
+            tid = T.get_thread_binding()
+            row = by * rows_per_cta + (tid // 32)
+            T.call_extern(
+                "void",
+                "orinfer_rotate_swiglu_512_warp_exact",
+                T.access_ptr(X[0, 0], "r", m * 2 * K),
+                T.access_ptr(Signs[0], "r", K),
+                m,
+                row,
+                T.access_ptr(Q[0, 0], "w", m * K),
+                T.access_ptr(S[0, 0], "w", m),
+                T.access_ptr(s_buf[0, 0], "rw", rows_per_cta * 128),
+            )
+
+    return rotate_swiglu_a8
+
+
 _FUSED_QUANT_ROT2560_SOURCE = (
     REGISTER_ROTATION_SOURCE
     + r"""
@@ -1088,6 +1377,156 @@ def fused_quant_rot2560_a8(M: int, dynamic_rows: bool = True):
                 T.access_ptr(QPlain[0, 0], "w", m * 2560),
                 T.access_ptr(SPlain[0, 0], "w", m),
                 T.access_ptr(QRot[0, 0], "w", m * 2560),
+                T.access_ptr(SRot[0, 0], "w", m),
+                row,
+                T.access_ptr(s_buf[0, 0], "rw", 512),
+                T.access_ptr(s_max[0], "rw", 8),
+            )
+
+    return fused_quant_rot_a8
+
+
+_FUSED_QUANT_ROT2048_SOURCE = (
+    REGISTER_ROTATION_SOURCE
+    + r"""
+#include <cuda_fp16.h>
+__device__ __forceinline__ void orinfer_fused_quant_rot2048(
+    const void* __restrict__ X_v,
+    const void* __restrict__ Signs_v,
+    void* __restrict__ Q_plain_v,
+    void* __restrict__ S_plain_v,
+    void* __restrict__ Q_rot_v,
+    void* __restrict__ S_rot_v,
+    int row,
+    float* __restrict__ s_buf,
+    float* __restrict__ s_max
+) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const __half* xp = static_cast<const __half*>(X_v) + static_cast<size_t>(row) * 2048;
+    const signed char* sp_all = static_cast<const signed char*>(Signs_v);
+    float* wb = s_buf + warp * 128;
+
+    float plain_v[16];
+    float rot_v[16];
+    float p_mx = 0.0f;
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        int blk = b * 4 + warp;
+        int c0 = blk * 128 + lane * 4;
+        uint2 xv = *reinterpret_cast<const uint2*>(xp + c0);
+        int sv = *reinterpret_cast<const int*>(sp_all + c0);
+        const __half* xh = reinterpret_cast<const __half*>(&xv);
+        const signed char* sp = reinterpret_cast<const signed char*>(&sv);
+        float4 sv4;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float f = __half2float(xh[j]);
+            plain_v[b * 4 + j] = f;
+            p_mx = fmaxf(p_mx, fabsf(f));
+            (&sv4.x)[j] = f * static_cast<float>(sp[j]);
+        }
+        *reinterpret_cast<float4*>(wb + lane * 4) = sv4;
+        __syncwarp();
+        rot_v[b * 4 + 0] = wb[lane];
+        rot_v[b * 4 + 1] = wb[lane + 32];
+        rot_v[b * 4 + 2] = wb[lane + 64];
+        rot_v[b * 4 + 3] = wb[lane + 96];
+        __syncwarp();
+    }
+    orinfer_fht128(rot_v, 16);
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        rot_v[i] = __half2float(__float2half_rn(rot_v[i] * 0.08838834764831845f));
+    }
+    float r_mx = orinfer_rotation_max(rot_v, 16);
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        p_mx = fmaxf(p_mx, __shfl_xor_sync(0xffffffffu, p_mx, mask));
+    }
+    if (lane == 0) {
+        s_max[warp] = p_mx;
+        s_max[4 + warp] = r_mx;
+    }
+    __syncthreads();
+    float tot_p = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+    float tot_r = fmaxf(fmaxf(s_max[4], s_max[5]), fmaxf(s_max[6], s_max[7]));
+    __half sp_h = __float2half_rn(
+        (tot_p > 0.0f) ? fmaxf(__fdiv_rn(tot_p, 127.0f), 5.960464477539063e-8f) : 1.0f
+    );
+    __half sr_h = __float2half_rn(
+        (tot_r > 0.0f) ? fmaxf(__fdiv_rn(tot_r, 127.0f), 5.960464477539063e-8f) : 1.0f
+    );
+    if (tid == 0) {
+        static_cast<__half*>(S_plain_v)[row] = sp_h;
+        static_cast<__half*>(S_rot_v)[row] = sr_h;
+    }
+    float p_div = __half2float(sp_h), p_inv = __fdiv_rn(1.0f, p_div);
+    float r_div = __half2float(sr_h), r_inv = __fdiv_rn(1.0f, r_div);
+
+    signed char* qp = static_cast<signed char*>(Q_plain_v) + static_cast<size_t>(row) * 2048;
+    signed char* qr = static_cast<signed char*>(Q_rot_v) + static_cast<size_t>(row) * 2048;
+    signed char* qb = reinterpret_cast<signed char*>(wb);
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        int blk = b * 4 + warp;
+        int c0 = blk * 128 + lane * 4;
+        signed char pq[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float v = plain_v[b * 4 + j];
+            float ratio = v * p_inv;
+            float r = rintf(ratio);
+            if (fabsf(ratio - r) >= 0.5f - 6.103515625e-5f) r = rintf(__fdiv_rn(v, p_div));
+            pq[j] = static_cast<signed char>(static_cast<int>(fmaxf(-127.0f, fminf(127.0f, r))));
+        }
+        *reinterpret_cast<int*>(qp + c0) = *reinterpret_cast<const int*>(pq);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float v = rot_v[b * 4 + j];
+            float ratio = v * r_inv;
+            float r = rintf(ratio);
+            if (fabsf(ratio - r) >= 0.5f - 6.103515625e-5f) r = rintf(__fdiv_rn(v, r_div));
+            qb[lane + j * 32] = static_cast<signed char>(static_cast<int>(fmaxf(-127.0f, fminf(127.0f, r))));
+        }
+        __syncwarp();
+        *reinterpret_cast<int*>(qr + c0) = *reinterpret_cast<const int*>(qb + lane * 4);
+        __syncwarp();
+    }
+}
+"""
+)
+
+
+@orin_jit(pass_configs={"tl.disable_thread_storage_sync": True})
+def fused_quant_rot2048_a8(M: int, dynamic_rows: bool = True):
+    """Fuse plain per-row A8 quantize + signed block128 WHT A8 quantize on K=2048."""
+    if type(M) is not int or M <= 0:
+        raise ValueError("Invalid fused quant+rotation rows")
+    m = row_count(M, dynamic_rows)
+
+    @T.prim_func
+    def fused_quant_rot_a8(
+        X: T.Tensor((m, 2048), T.float16),
+        Signs: T.Tensor((2048,), T.int8),
+        QPlain: T.Tensor((m, 2048), T.int8),
+        SPlain: T.Tensor((m, 1), T.float16),
+        QRot: T.Tensor((m, 2048), T.int8),
+        SRot: T.Tensor((m, 1), T.float16),
+    ):
+        with T.Kernel(m, threads=128) as row:
+            T.import_source(_FUSED_QUANT_ROT2048_SOURCE)
+            s_buf = T.alloc_shared((4, 128), T.float32)
+            s_max = T.alloc_shared((8,), T.float32)
+            T.call_extern(
+                "void",
+                "orinfer_fused_quant_rot2048",
+                T.access_ptr(X[0, 0], "r", m * 2048),
+                T.access_ptr(Signs[0], "r", 2048),
+                T.access_ptr(QPlain[0, 0], "w", m * 2048),
+                T.access_ptr(SPlain[0, 0], "w", m),
+                T.access_ptr(QRot[0, 0], "w", m * 2048),
                 T.access_ptr(SRot[0, 0], "w", m),
                 row,
                 T.access_ptr(s_buf[0, 0], "rw", 512),
@@ -1540,3 +1979,136 @@ def fused_rot2560_shexp_gate(M: int, dynamic_rows: bool = True):
                     )
 
     return fused_rot_shexp_gate
+
+
+_ROT_VEC4_SOURCE = r"""
+#include <cuda_fp16.h>
+template <int K, int WARPS>
+__device__ __forceinline__ void orinfer_rot_vec4_row(
+    const void* __restrict__ X_v,
+    const signed char* __restrict__ Signs,
+    signed char* __restrict__ Q,
+    void* __restrict__ S_v,
+    int row,
+    float* __restrict__ s_max
+) {
+    constexpr int BLOCKS_PER_WARP = (K / 128) / WARPS;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const __half* xr = static_cast<const __half*>(X_v) + static_cast<size_t>(row) * K;
+    float vals[BLOCKS_PER_WARP * 4];
+    float local_max = 0.0f;
+    #pragma unroll
+    for (int bi = 0; bi < BLOCKS_PER_WARP; ++bi) {
+        int blk = bi * WARPS + warp;
+        int col = blk * 128 + lane * 4;
+        uint2 xv = *reinterpret_cast<const uint2*>(xr + col);
+        int sv = *reinterpret_cast<const int*>(Signs + col);
+        const __half* xh = reinterpret_cast<const __half*>(&xv);
+        const signed char* sp = reinterpret_cast<const signed char*>(&sv);
+        float v0 = __half2float(xh[0]) * static_cast<float>(sp[0]);
+        float v1 = __half2float(xh[1]) * static_cast<float>(sp[1]);
+        float v2 = __half2float(xh[2]) * static_cast<float>(sp[2]);
+        float v3 = __half2float(xh[3]) * static_cast<float>(sp[3]);
+        float a0 = v0 + v1, a1 = v0 - v1, a2 = v2 + v3, a3 = v2 - v3;
+        v0 = a0 + a2; v1 = a1 + a3; v2 = a0 - a2; v3 = a1 - a3;
+        #pragma unroll
+        for (int mask = 1; mask <= 16; mask <<= 1) {
+            float o0 = __shfl_xor_sync(0xffffffffu, v0, mask);
+            float o1 = __shfl_xor_sync(0xffffffffu, v1, mask);
+            float o2 = __shfl_xor_sync(0xffffffffu, v2, mask);
+            float o3 = __shfl_xor_sync(0xffffffffu, v3, mask);
+            bool hi = (lane & mask) != 0;
+            v0 = hi ? (o0 - v0) : (v0 + o0);
+            v1 = hi ? (o1 - v1) : (v1 + o1);
+            v2 = hi ? (o2 - v2) : (v2 + o2);
+            v3 = hi ? (o3 - v3) : (v3 + o3);
+        }
+        v0 = __half2float(__float2half_rn(v0 * 0.08838834764831845f));
+        v1 = __half2float(__float2half_rn(v1 * 0.08838834764831845f));
+        v2 = __half2float(__float2half_rn(v2 * 0.08838834764831845f));
+        v3 = __half2float(__float2half_rn(v3 * 0.08838834764831845f));
+        vals[bi * 4 + 0] = v0;
+        vals[bi * 4 + 1] = v1;
+        vals[bi * 4 + 2] = v2;
+        vals[bi * 4 + 3] = v3;
+        local_max = fmaxf(local_max, fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
+    }
+    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 16));
+    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 8));
+    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 4));
+    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 2));
+    local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 1));
+    if (lane == 0) s_max[warp] = local_max;
+    __syncthreads();
+    float mx = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < WARPS; ++w) mx = fmaxf(mx, s_max[w]);
+    __half sh = __float2half_rn(
+        (mx > 0.0f) ? fmaxf(__fdiv_rn(mx, 127.0f), 5.960464477539063e-8f) : 1.0f
+    );
+    if (tid == 0) static_cast<__half*>(S_v)[row] = sh;
+    float div = __half2float(sh);
+    float inv = __fdiv_rn(1.0f, div);
+    signed char* qr = Q + static_cast<size_t>(row) * K;
+    #pragma unroll
+    for (int bi = 0; bi < BLOCKS_PER_WARP; ++bi) {
+        int blk = bi * WARPS + warp;
+        int col = blk * 128 + lane * 4;
+        signed char q4[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float v = vals[bi * 4 + j];
+            float ratio = v * inv;
+            float r = rintf(ratio);
+            if (fabsf(ratio - r) >= 0.5f - 6.103515625e-5f) r = rintf(__fdiv_rn(v, div));
+            q4[j] = static_cast<signed char>(static_cast<int>(fmaxf(-127.0f, fminf(127.0f, r))));
+        }
+        *reinterpret_cast<int*>(qr + col) = *reinterpret_cast<const int*>(q4);
+    }
+}
+__device__ __forceinline__ void orinfer_rot_vec4_512(
+    const void* X_v, const signed char* Signs, signed char* Q, void* S_v, int row, float* s_max
+) { orinfer_rot_vec4_row<512, 4>(X_v, Signs, Q, S_v, row, s_max); }
+__device__ __forceinline__ void orinfer_rot_vec4_2048(
+    const void* X_v, const signed char* Signs, signed char* Q, void* S_v, int row, float* s_max
+) { orinfer_rot_vec4_row<2048, 4>(X_v, Signs, Q, S_v, row, s_max); }
+__device__ __forceinline__ void orinfer_rot_vec4_4096(
+    const void* X_v, const signed char* Signs, signed char* Q, void* S_v, int row, float* s_max
+) { orinfer_rot_vec4_row<4096, 8>(X_v, Signs, Q, S_v, row, s_max); }
+"""
+
+
+@orin_jit(pass_configs={"tl.disable_thread_storage_sync": True})
+def rotate_activation_a8_vec4(M: int, K: int, *, dynamic_rows: bool = True):
+    """Zero-SMEM contiguous uint2/int register-FHT128 rotation + per-row A8 quantize."""
+    if type(M) is not int or M <= 0 or K not in (512, 2048, 4096):
+        raise ValueError("Invalid vec4 rotation A8 geometry")
+    warps = 8 if K == 4096 else 4
+    threads = warps * 32
+    fn_name = f"orinfer_rot_vec4_{K}"
+    m = row_count(M, dynamic_rows)
+
+    @T.prim_func
+    def rot_a8_v4(
+        X: T.Tensor((m, K), T.float16),
+        Signs: T.Tensor((K,), T.int8),
+        Q: T.Tensor((m, K), T.int8),
+        S: T.Tensor((m, 1), T.float16),
+    ):
+        with T.Kernel(m, threads=threads) as row:
+            T.import_source(_ROT_VEC4_SOURCE)
+            s_max = T.alloc_shared((warps,), T.float32)
+            T.call_extern(
+                "void",
+                fn_name,
+                T.access_ptr(X[0, 0], "r", m * K),
+                T.access_ptr(Signs[0], "r", K),
+                T.access_ptr(Q[0, 0], "w", m * K),
+                T.access_ptr(S[0, 0], "w", m),
+                row,
+                T.access_ptr(s_max[0], "rw", warps),
+            )
+
+    return rot_a8_v4

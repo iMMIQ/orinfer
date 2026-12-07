@@ -174,6 +174,7 @@ pub struct ChatCodec {
     pub tokenizer: Tokenizer,
     pub asset_hashes: std::collections::BTreeMap<String, String>,
     template: Environment<'static>,
+    qwen4_effort: bool,
     preserves_historical_thinking: bool,
     pub eos: BTreeSet<u32>,
     pub think_start_id: Option<u32>,
@@ -272,7 +273,13 @@ impl ChatCodec {
             .then(|| super::token_boundary::Boundary::new(&tokenizer))
             .transpose()?;
         let template = template
+            .replace("{%- generation -%}", "")
+            .replace("{%- generation %}", "")
+            .replace("{% generation -%}", "")
             .replace("{% generation %}", "")
+            .replace("{%- endgeneration -%}", "")
+            .replace("{%- endgeneration %}", "")
+            .replace("{% endgeneration -%}", "")
             .replace("{% endgeneration %}", "");
         environment
             .add_template_owned(
@@ -287,9 +294,10 @@ impl ChatCodec {
             // trie instead of building it on the first constrained request.
             grammar.prepare()?;
         }
+        let qwen4_effort = template.contains("('xhigh', 'high', 'low', 'off')");
         let preserves_historical_thinking = tool_format == ToolFormat::Qwen
             && tokenizer.token_to_id("<think>").is_some()
-            && Self::probe_historical_thinking(&environment);
+            && Self::probe_historical_thinking(&environment, qwen4_effort);
         let defaults = generation_defaults::Defaults::load(directory, &descriptor, &generation)?;
         let think_start_id = tokenizer.token_to_id("<think>");
         let think_end_id = tokenizer.token_to_id("</think>");
@@ -311,6 +319,7 @@ impl ChatCodec {
             tokenizer,
             asset_hashes,
             template: environment,
+            qwen4_effort,
             preserves_historical_thinking,
             eos,
             think_start_id,
@@ -341,19 +350,20 @@ impl ChatCodec {
                     .map(super::token_boundary::RegionTokenizer::cache_snapshot)
             })
     }
-    fn probe_historical_thinking(environment: &Environment<'_>) -> bool {
+    fn probe_historical_thinking(environment: &Environment<'_>, qwen4_effort: bool) -> bool {
         let messages = json!([
             {"role":"user","content":"a"},
             {"role":"assistant","reasoning_content":"r","content":"b"},
             {"role":"user","content":"c"}
         ]);
+        let probe_effort = if qwen4_effort { "high" } else { "medium" };
         environment
             .get_template("chat")
             .and_then(|template| {
                 template.render(context! {
                     messages => Serde(&messages), tools => Serde(&[] as &[Value]),
                     add_generation_prompt => false, enable_thinking => true, thinking => true,
-                    preserve_thinking => true, reasoning_effort => "medium",
+                    preserve_thinking => true, reasoning_effort => probe_effort,
                 })
             })
             .is_ok_and(|rendered| {
@@ -368,7 +378,7 @@ impl ChatCodec {
             request
                 .reasoning_effort
                 .as_ref()
-                .map_or(self.defaults.thinking, |s| s != "none"),
+                .map_or(self.defaults.thinking, |s| s != "none" && s != "off"),
         )
     }
 
@@ -622,23 +632,48 @@ impl ChatCodec {
         if max_tokens == 0 {
             return Err("max_completion_tokens: Output-token limit must be positive".into());
         }
-        let effort = match request.reasoning_effort.as_deref() {
-            None | Some("high" | "xhigh" | "max") => "xhigh",
-            Some("minimal" | "low") => "low",
-            Some("medium") => "medium",
-            Some("none") => "xhigh",
-            _ => {
-                return Err(
-                    "reasoning_effort: Expected none/minimal/low/medium/high/xhigh/max".into(),
-                );
-            }
-        };
-        if request.reasoning_effort.as_deref() == Some("none")
+        if matches!(request.reasoning_effort.as_deref(), Some("none" | "off"))
             && request.enable_thinking == Some(true)
         {
             return Err("enable_thinking: Conflicts with reasoning_effort=none".into());
         }
         let thinking = self.thinking(request);
+        let effort = if self.qwen4_effort {
+            if !thinking {
+                if !matches!(
+                    request.reasoning_effort.as_deref(),
+                    None | Some("none" | "off")
+                ) {
+                    return Err("enable_thinking: Conflicts with explicit reasoning_effort".into());
+                }
+                "off"
+            } else {
+                match request.reasoning_effort.as_deref() {
+                    None | Some("high" | "medium") => "high",
+                    Some("xhigh" | "max") => "xhigh",
+                    Some("minimal" | "low") => "low",
+                    Some("none" | "off") => "off",
+                    _ => {
+                        return Err(
+                            "reasoning_effort: Expected none/off/minimal/low/medium/high/xhigh/max"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        } else {
+            match request.reasoning_effort.as_deref() {
+                None | Some("high" | "xhigh" | "max") => "xhigh",
+                Some("minimal" | "low") => "low",
+                Some("medium") => "medium",
+                Some("none") => "xhigh",
+                _ => {
+                    return Err(
+                        "reasoning_effort: Expected none/minimal/low/medium/high/xhigh/max".into(),
+                    );
+                }
+            }
+        };
         Ok(ValidatedRequest {
             schema,
             explicit_limit,

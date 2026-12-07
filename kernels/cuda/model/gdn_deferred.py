@@ -145,13 +145,87 @@ def materialize(capacity, *, key_heads=16, value_heads=48, value_tile=16, thread
     return main
 
 
-def verification(capacity, *, key_heads=16, value_heads=48, tokens=8, value_tile=16, threads=32):
+def verification(
+    capacity, *, key_heads=16, value_heads=48, tokens=8, value_tile=16, threads=32, staged=False
+):
     """Verify from base plus pending updates without an intermediate writeback."""
     from tvm import tirx as tir
     from kernels.cuda.model.gdn_sequence import _gdn_sequence
     import inspect
 
     hk, hv, vt = key_heads, value_heads, value_tile
+    replay = pending_updates(capacity, hk, hv, vt)
+
+    if staged:
+        from kernels.shared.rows import row_count
+
+        DK, DV = 128, 128
+        q_scale = 128**-0.5
+        t_sym = row_count(tokens, True)
+
+        @T.prim_func
+        def main(
+            Q: T.Tensor((hk, t_sym, DK), T.float16),
+            K: T.Tensor((hk, t_sym, DK), T.float16),
+            V: T.Tensor((hv, t_sym, DV), T.float16),
+            G: T.Tensor((t_sym, hv), T.float32),
+            Beta: T.Tensor((t_sym, hv), T.float32),
+            State: T.Tensor((hv, DK, DV), T.float32),
+            Prefix: T.Tensor((t_sym, hv, DV), T.float32),
+            Out: T.Tensor((t_sym, hv * DV), T.float16),
+            LogK: T.Tensor((capacity, hk, 128), T.float16),
+            LogD: T.Tensor((capacity, hv, 128), T.float32),
+            LogG: T.Tensor((capacity, hv), T.float32),
+            Count: T.Tensor((hv, 128), T.int32),
+        ):
+            with T.Kernel(DV // vt, hv, threads=threads) as (bv, h):
+                kh = h // (hv // hk)
+                state = T.alloc_fragment((DK, vt), T.float32)
+                product = T.alloc_fragment((DK, vt), T.float32)
+                T.annotate_layout({buf: state_layout(vt, threads) for buf in (state, product)})
+                predicted = T.alloc_fragment((vt,), T.float32)
+                result = T.alloc_fragment((vt,), T.float32)
+                update = T.alloc_fragment((vt,), T.float32)
+                T.copy(State[h, 0:DK, bv * vt : (bv + 1) * vt], state)
+                replay(state, LogK, LogD, LogG, Count[h, bv * vt], h, bv)
+
+                qs = T.alloc_shared((tokens, DK), T.float16)
+                ks = T.alloc_shared((tokens, DK), T.float16)
+                vs = T.alloc_shared((tokens, vt), T.float16)
+                gs = T.alloc_shared((tokens,), T.float32)
+                bs = T.alloc_shared((tokens,), T.float32)
+                for t, i in T.Parallel(tokens, DK):
+                    if t < t_sym:
+                        qs[t, i] = Q[kh, t, i]
+                        ks[t, i] = K[kh, t, i]
+                for t, j in T.Parallel(tokens, vt):
+                    if t < t_sym:
+                        vs[t, j] = V[h, t, bv * vt + j]
+                for t in T.Parallel(tokens):
+                    if t < t_sym:
+                        gs[t] = T.exp(G[t, h])
+                        bs[t] = Beta[t, h]
+                T.sync_threads()
+
+                decay = T.alloc_local((1,), T.float32)
+                for t in T.serial(t_sym):
+                    decay[0] = gs[t]
+                    for i, j in T.Parallel(DK, vt):
+                        state[i, j] = state[i, j] * decay[0]
+                        product[i, j] = state[i, j] * T.cast(ks[t, i], T.float32)
+                    T.reduce_sum(product, predicted, dim=0)
+                    for j in T.Parallel(vt):
+                        update[j] = bs[t] * (T.cast(vs[t, j], T.float32) - predicted[j])
+                        Prefix[t, h, bv * vt + j] = update[j]
+                    for i, j in T.Parallel(DK, vt):
+                        state[i, j] = state[i, j] + T.cast(ks[t, i], T.float32) * update[j]
+                        product[i, j] = state[i, j] * (T.cast(qs[t, i], T.float32) * q_scale)
+                    T.reduce_sum(product, result, dim=0)
+                    for j in T.Parallel(vt):
+                        Out[t, h * DV + bv * vt + j] = result[j]
+
+        return main
+
     logs = [
         tir.decl_buffer(shape, dtype, name=name)
         for name, shape, dtype in [
@@ -162,7 +236,6 @@ def verification(capacity, *, key_heads=16, value_heads=48, tokens=8, value_tile
         ]
     ]
     logk, logd, logg, count = logs
-    replay = pending_updates(capacity, hk, hv, vt)
 
     @T.macro
     def initialize(state, Base, h, bv):

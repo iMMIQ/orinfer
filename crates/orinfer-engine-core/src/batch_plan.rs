@@ -95,9 +95,9 @@ impl BatchPlanCache {
                 })
             })
             .flatten();
-        let (plan, bindings) = if let Some(plan) = shaped {
+        let (plan, bindings, shared_plan) = if let Some(plan) = shaped {
             let (_, bindings) = self.batch_operation(segments, operation, false)?;
-            (plan, bindings)
+            (plan, bindings, true)
         } else {
             let (plan, bindings) = self.batch_operation(segments, operation, true)?;
             let commands = Commands {
@@ -105,9 +105,9 @@ impl BatchPlanCache {
                 owner_independent: plan.iter().all(|call| call.sequence.is_none()),
                 plan: Rc::new(plan),
             };
-            (commands, bindings)
+            (commands, bindings, false)
         };
-        let bytes = plan.bytes;
+        let bytes = if shared_plan { 0 } else { plan.bytes };
         let result = plan.plan.clone();
         let bindings = Rc::new(bindings);
         Self::retain(
@@ -151,7 +151,7 @@ impl BatchPlanCache {
     }
 
     fn retain(entries: &mut VecDeque<Entry>, mut entry: Entry) {
-        const BUDGET: usize = 16 << 20;
+        const BUDGET: usize = 32 << 20;
         entry.bytes += entry.bindings.len() * std::mem::size_of::<Option<(usize, String)>>()
             + entry
                 .bindings
@@ -162,7 +162,7 @@ impl BatchPlanCache {
         if entry.bytes <= BUDGET {
             entries
                 .retain(|old| old.operation != entry.operation || old.segments != entry.segments);
-            while entries.len() >= 32
+            while entries.len() >= 512
                 || entries.iter().map(|old| old.bytes).sum::<usize>() + entry.bytes > BUDGET
             {
                 entries.pop_front();

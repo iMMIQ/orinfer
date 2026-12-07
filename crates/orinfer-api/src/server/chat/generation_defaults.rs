@@ -50,10 +50,11 @@ impl Defaults {
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
+        let qwen4 = source.starts_with("qwen4-");
         let qwen38 = source.starts_with("qwen3.8-");
         let qwen35 = source == "qwen3.5-4b" || source.starts_with("qwen3.5-4b-");
         let index = source.starts_with("index-translate-");
-        let qwen = qwen38 || qwen35;
+        let qwen = qwen4 || qwen38 || qwen35;
         let deepseek = descriptor["metadata"]["chat_format"] == "deepseek_v41";
         let mut sampling = Options::default();
         if qwen {

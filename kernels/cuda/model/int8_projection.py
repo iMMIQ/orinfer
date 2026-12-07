@@ -27,6 +27,7 @@ def int8_projection(
     cache_scales: bool = False,
     threads: int = 128,
     stages: int = 2,
+    split_n: int = 0,
 ):
     if any(type(v) is not int or v <= 0 for v in (M, N, K)) or K % 64 or K * 128 * 128 > 2**31 - 1:
         raise ValueError("Invalid INT8 projection geometry")
@@ -50,8 +51,34 @@ def int8_projection(
         raise ValueError("INT8 output stride must contain the complete output row")
     nt = (N + block_n - 1) // block_n
     mt, project = tensor_core_tiles(
-        M, N, K, block_m, block_n, block_k, stages=stages, tail_m=tail_m, cache_scales=cache_scales
+        M,
+        N,
+        K,
+        block_m,
+        block_n,
+        block_k,
+        stages=stages,
+        tail_m=tail_m,
+        cache_scales=cache_scales,
+        split_n=split_n,
     )
+
+    if split_n:
+
+        @T.prim_func
+        def main_split(
+            A: T.Tensor((M, K), T.int8),
+            Weight: T.Tensor((N, K), T.int8),
+            WeightScale: T.Tensor((N,), T.float16),
+            TokenScale: T.Tensor((M,), T.float16),
+            Out1: T.Tensor((M, split_n), output_dtype),
+            Out2: T.Tensor((M, N - split_n), output_dtype),
+        ):
+            with T.Kernel(mt * nt, threads=threads) as pid:
+                by, bx = tile_coordinates(pid, mt, nt, group_m)
+                project(A, Weight, Weight, WeightScale, WeightScale, TokenScale, Out1, Out2, by, bx)
+
+        return main_split
 
     @T.prim_func
     def main(

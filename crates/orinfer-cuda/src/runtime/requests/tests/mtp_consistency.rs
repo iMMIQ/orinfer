@@ -4,6 +4,25 @@ use super::*;
 fn target_state(model: &mut ModelRuntime, request: &mut RequestState) -> BTreeMap<String, Vec<u8>> {
     model
         .with_request(request, |m, r| {
+            let materialize: Vec<_> = m
+                .manifest
+                .kernels
+                .iter()
+                .filter(|k| k.name.ends_with("/private/recurrent_materialize"))
+                .map(|k| crate::execution::Invocation {
+                    operation: crate::model::Operation::Kernel {
+                        name: k.name.clone(),
+                    },
+                    sequence: Some(r.slot),
+                    launch: None,
+                    views: BTreeMap::new(),
+                })
+                .collect();
+            let materialized = !materialize.is_empty();
+            if materialized {
+                m.execution
+                    .execute_batch(vec![], &materialize, false, false)?;
+            }
             let mut draft_state = std::collections::BTreeSet::new();
             if let Some(spec) = &m.manifest.mtp {
                 if let Some(kv) = &m.manifest.kv_cache {
@@ -23,10 +42,17 @@ fn target_state(model: &mut ModelRuntime, request: &mut RequestState) -> BTreeMa
                 .into_iter()
                 // Draft state has a different cursor during lazy catch-up.
                 // Compare live target state and the hidden row needed by the next bridge.
+                // After materializing deferred GDN logs, Count is zeroed and compared
+                // byte-for-byte while dead log payload tail slots are skipped.
                 .filter(|(name, _)| {
+                    let dead_gdn_log = materialized
+                        && (name.ends_with("_GdnLogKey")
+                            || name.ends_with("_GdnLogDelta")
+                            || name.ends_with("_GdnLogGate"));
                     ((name.starts_with('L') || name.starts_with("State_"))
                         && m.manifest.reset_buffers.contains(name)
-                        && !draft_state.contains(name))
+                        && !draft_state.contains(name)
+                        && !dead_gdn_log)
                         || name == &m.manifest.position
                         || m.manifest.mtp.as_ref().and_then(|s| s.hidden_ring.as_ref())
                             == Some(name)

@@ -305,6 +305,13 @@ impl ModelRuntime {
                     offset: (tokens - 1) % rows * row,
                     bytes: row,
                 }
+            } else if name == "MtpCondition" && b.shape.len() == 2 && b.shape[0] > 1 {
+                // Only row 0 of MtpCondition carries the bridged draft residual across steps.
+                let row = b.bytes()? / b.shape[0];
+                Range {
+                    offset: 0,
+                    bytes: row,
+                }
             } else {
                 Range {
                     offset: 0,

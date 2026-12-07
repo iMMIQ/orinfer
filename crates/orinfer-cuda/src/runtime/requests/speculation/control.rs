@@ -72,6 +72,7 @@ pub(in crate::runtime) struct Candidate {
     pub width: usize,
     pub expected_tokens: f64,
     pub prior_seconds: f64,
+    pub startup_s: f64,
     pub remaining_tokens: usize,
     /// Read from the selected owners' actual draft cursors for this round.
     pub warm_ready: bool,
@@ -91,7 +92,8 @@ fn select(
         .map(|c| {
             let shape = costs.arms.get(&c.width);
             let measured = shape.and_then(Cost::measured);
-            let hot = measured.map_or_else(|| prior(c), Cost::mean);
+            let hot = measured.map_or_else(|| prior(c), Cost::mean) + c.startup_s;
+            let upper = measured.map_or(hot, |s| s.upper() + c.startup_s);
             adaptive::Candidate {
                 id: c.width,
                 width: c.width,
@@ -99,7 +101,7 @@ fn select(
                 maximum_tokens: (input.batch * c.width) as f64,
                 remaining_tokens: c.remaining_tokens,
                 mean_s: hot,
-                upper_s: measured.map_or(hot, Cost::upper),
+                upper_s: upper,
                 transition_s: shape
                     .filter(|_| !c.warm_ready)
                     .map_or(0., |s| s.transition_s),
@@ -332,10 +334,22 @@ impl Controller {
                 self.budget.balance
             );
         }
+        let calibrated_profitable = candidates.iter().any(|c| {
+            profile.arms.get(&c.width).is_some_and(|arm| {
+                arm.calibrated()
+                    && c.expected_tokens > key.batch as f64
+                    && (arm.mean() + c.startup_s - fixed_s) / c.expected_tokens
+                        < ((normal - fixed_s) / key.batch as f64) * 0.98
+            })
+        });
         if key.batch >= 2 && key.sampling && key.prefill == 0 {
-            if matches!(decision, Some((_, false))) {
+            if matches!(decision, Some((_, false))) || calibrated_profitable {
                 self.concurrent_sampling_ordinary_streak = 0;
-            } else if decision.is_none() && has_tried_spec {
+            } else if decision.is_none()
+                && has_tried_spec
+                && !candidates.is_empty()
+                && candidates.iter().all(|c| c.warm_ready)
+            {
                 self.concurrent_sampling_ordinary_streak =
                     self.concurrent_sampling_ordinary_streak.saturating_add(1);
             }

@@ -516,6 +516,110 @@ def hc_up_mix(
 
 
 @orin_jit
+def hc_up_mix_from_partials(
+    M: int,
+    H: int,
+    rank: int,
+    *,
+    splits: int = 4,
+    streams: int = 4,
+    block_m: int = 8,
+    block_n: int = 32,
+    threads: int = 128,
+    stages: int = 2,
+    dynamic_rows: bool = False,
+):
+    """Fused HC down split-K reduction + SiLU + single-resident BF16 up-mix.
+
+    Consumes Partials[splits, M, rank] directly from bf16_projection_small(splits=4)
+    and multiplies against the single-resident BF16 up weight [streams*H, rank] via
+    128-bit cp.async loads and weight-left BF16 Tensor Core MMA. Preserves every FP16
+    rounding boundary bit-for-bit with hc_down_finish + hc_up_mix.
+    """
+    if (
+        any(type(x) is not int or x <= 0 for x in (M, H, rank, splits, streams, block_m, block_n))
+        or streams != 4
+        or splits not in (2, 4, 8)
+        or block_m not in (8, 16, 32)
+        or block_n not in (16, 32)
+        or H % block_n
+        or rank % 64
+        or threads not in (64, 128)
+    ):
+        raise ValueError("Invalid fused HC up-mix from partials geometry")
+    M = row_count(M, dynamic_rows)
+    weight_left = block_m == 8
+
+    @T.prim_func
+    def main(
+        Partials: T.Tensor((splits, M, rank), T.float32),
+        W: T.Tensor((streams * H, rank), T.bfloat16),
+        Normed: T.Tensor((M, streams, H), T.float16),
+        Out: T.Tensor((M, H), T.float16),
+    ):
+        with T.Kernel(T.ceildiv(M, block_m), H // block_n, threads=threads) as (by, bx):
+            T.import_source(HALF_MATH)
+            a = T.alloc_shared((block_m, 64), T.bfloat16)
+            w = T.alloc_shared((streams * block_n, 64), T.bfloat16)
+            shape = (streams * block_n, block_m) if weight_left else (block_m, streams * block_n)
+            acc = T.alloc_fragment(shape, T.float32)
+            rounded_up = T.alloc_shared(shape, T.float16)
+            total = T.alloc_fragment((block_m, block_n), T.float32)
+            T.clear(acc)
+            T.clear(total)
+            for kg in T.Pipelined(rank // 64, num_stages=stages):
+                for i, j in T.Parallel(block_m, 64, coalesced_width=T.int32(1)):
+                    row = by * block_m + i
+                    if row < M:
+                        col = kg * 64 + j
+                        s = (
+                            (Partials[0, row, col] + Partials[1, row, col])
+                            + (Partials[2, row, col] + Partials[3, row, col])
+                            if splits == 4
+                            else Partials[0, row, col] + Partials[1, row, col]
+                        )
+                        rounded = T.cast(s, T.float16)
+                        value = T.cast(
+                            T.cast(T.cast(rounded, T.float32) / streams, T.float16), T.float32
+                        )
+                        a[i, j] = T.cast(
+                            T.cast(value / (T.float32(1) + T.exp(-value)), T.float16), T.bfloat16
+                        )
+                    else:
+                        a[i, j] = T.bfloat16(0)
+                for branch in T.unroll(streams):
+                    T.copy(
+                        W[branch * H + bx * block_n, kg * 64],
+                        w[branch * block_n : (branch + 1) * block_n, :],
+                    )
+                if weight_left:
+                    T.gemm(w, a, acc, transpose_B=True)
+                else:
+                    T.gemm(a, w, acc, transpose_B=True)
+            T.copy(acc, rounded_up)
+            for branch in T.serial(streams):
+                for i, j in T.Parallel(block_m, block_n, coalesced_width=T.int32(1)):
+                    if by * block_m + i < M:
+                        up = (
+                            rounded_up[branch * block_n + j, i]
+                            if weight_left
+                            else rounded_up[i, branch * block_n + j]
+                        )
+                        gate = stream_sigmoid(T.cast(up, T.float32), "float16")
+                        product = T.cast(
+                            T.cast(gate, T.float32)
+                            * T.cast(Normed[by * block_m + i, branch, bx * block_n + j], T.float32),
+                            T.float16,
+                        )
+                        total[i, j] += T.cast(product, T.float32)
+            for i, j in T.Parallel(block_m, block_n, coalesced_width=T.int32(1)):
+                if by * block_m + i < M:
+                    Out[by * block_m + i, bx * block_n + j] = total[i, j] / streams
+
+    return main
+
+
+@orin_jit
 def hc_injection(
     M: int, N: int, K: int, dtype: str = "float16", dynamic_rows: bool = False, block_m: int = 1
 ):
@@ -1228,7 +1332,7 @@ __device__ __forceinline__ void orinfer_qsa_kvi_dp4a(
     const signed char* __restrict__ Wk, const void* __restrict__ WSk_v, void* __restrict__ Ok_v,
     const signed char* __restrict__ Wv, const void* __restrict__ WSv_v, void* __restrict__ Ov_v,
     const signed char* __restrict__ Wi, const void* __restrict__ WSi_v, void* __restrict__ Oi_v,
-    int M, int out_block, int row_block
+    int M, int out_block, int row_block, int K
 ) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1242,17 +1346,17 @@ __device__ __forceinline__ void orinfer_qsa_kvi_dp4a(
     int out_stride, out_col;
     if (g_out < 512) {
         out_col = g_out; out_stride = 512;
-        Wp = Wk + static_cast<size_t>(out_col) * 2560;
+        Wp = Wk + static_cast<size_t>(out_col) * K;
         ws = __half2float(static_cast<const __half*>(WSk_v)[out_col]);
         Op = static_cast<__half*>(Ok_v);
     } else if (g_out < 1024) {
         out_col = g_out - 512; out_stride = 512;
-        Wp = Wv + static_cast<size_t>(out_col) * 2560;
+        Wp = Wv + static_cast<size_t>(out_col) * K;
         ws = __half2float(static_cast<const __half*>(WSv_v)[out_col]);
         Op = static_cast<__half*>(Ov_v);
     } else {
         out_col = g_out - 1024; out_stride = 640;
-        Wp = Wi + static_cast<size_t>(out_col) * 2560;
+        Wp = Wi + static_cast<size_t>(out_col) * K;
         ws = __half2float(static_cast<const __half*>(WSi_v)[out_col]);
         Op = static_cast<__half*>(Oi_v);
     }
@@ -1260,13 +1364,14 @@ __device__ __forceinline__ void orinfer_qsa_kvi_dp4a(
     const __half* asp = static_cast<const __half*>(AS_v);
     int acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
     int acc4 = 0, acc5 = 0, acc6 = 0, acc7 = 0;
+    const int steps = K / 512;
     #pragma unroll
-    for (int step = 0; step < 5; ++step) {
+    for (int step = 0; step < steps; ++step) {
         int idx = step * 128 + lane * 4;
         int4 w4 = *reinterpret_cast<const int4*>(wi + idx);
         auto load_a = [&](int off) -> int4 {
             return *reinterpret_cast<const int4*>(
-                reinterpret_cast<const int*>(A + static_cast<size_t>(r0 + off) * 2560) + idx
+                reinterpret_cast<const int*>(A + static_cast<size_t>(r0 + off) * K) + idx
             );
         };
         acc0 = qsa_dp4a4(load_a(0), w4, acc0);
@@ -1299,23 +1404,23 @@ __device__ __forceinline__ void orinfer_qsa_kvi_dp4a(
 
 
 @orin_jit(pass_configs={"tl.disable_thread_storage_sync": True})
-def qsa_kvi_fused(M: int, dynamic_rows: bool = True):
+def qsa_kvi_fused(M: int, dynamic_rows: bool = True, K: int = 2560):
     """Fused QSA attn_k(512) + attn_v(512) + index_qk(640) W8 DP4A with spill-free BM=8 register tiles."""
-    if type(M) is not int or M <= 0:
-        raise ValueError("Invalid fused QSA KVI rows")
+    if type(M) is not int or M <= 0 or type(K) is not int or K <= 0 or K % 512 != 0:
+        raise ValueError("Invalid fused QSA KVI geometry")
     m = row_count(M, dynamic_rows)
 
     @T.prim_func
     def qsa_kvi_dp4a(
-        A: T.Tensor((m, 2560), T.int8),
+        A: T.Tensor((m, K), T.int8),
         AS: T.Tensor((m, 1), T.float16),
-        Wk: T.Tensor((512, 2560), T.int8),
+        Wk: T.Tensor((512, K), T.int8),
         WSk: T.Tensor((512,), T.float16),
         Ok: T.Tensor((m, 512), T.float16),
-        Wv: T.Tensor((512, 2560), T.int8),
+        Wv: T.Tensor((512, K), T.int8),
         WSv: T.Tensor((512,), T.float16),
         Ov: T.Tensor((m, 512), T.float16),
-        Wi: T.Tensor((640, 2560), T.int8),
+        Wi: T.Tensor((640, K), T.int8),
         WSi: T.Tensor((640,), T.float16),
         Oi: T.Tensor((m, 640), T.float16),
     ):
@@ -1324,20 +1429,21 @@ def qsa_kvi_fused(M: int, dynamic_rows: bool = True):
             T.call_extern(
                 "void",
                 "orinfer_qsa_kvi_dp4a",
-                T.access_ptr(A[0, 0], "r", m * 2560),
+                T.access_ptr(A[0, 0], "r", m * K),
                 T.access_ptr(AS[0, 0], "r", m),
-                T.access_ptr(Wk[0, 0], "r", 512 * 2560),
+                T.access_ptr(Wk[0, 0], "r", 512 * K),
                 T.access_ptr(WSk[0], "r", 512),
                 T.access_ptr(Ok[0, 0], "w", m * 512),
-                T.access_ptr(Wv[0, 0], "r", 512 * 2560),
+                T.access_ptr(Wv[0, 0], "r", 512 * K),
                 T.access_ptr(WSv[0], "r", 512),
                 T.access_ptr(Ov[0, 0], "w", m * 512),
-                T.access_ptr(Wi[0, 0], "r", 640 * 2560),
+                T.access_ptr(Wi[0, 0], "r", 640 * K),
                 T.access_ptr(WSi[0], "r", 640),
                 T.access_ptr(Oi[0, 0], "w", m * 640),
                 m,
                 ob,
                 rb,
+                K,
             )
 
     return qsa_kvi_dp4a
@@ -1425,6 +1531,20 @@ __device__ __forceinline__ void orinfer_mh_moe8_finish_store(
     }
     *reinterpret_cast<uint4*>(out_ptr) = ov;
 }
+__device__ __forceinline__ void orinfer_mh_comb8_inplace(
+    const float* blk8, void* hid_ptr, float gate
+) {
+    uint4 hv = *reinterpret_cast<const uint4*>(hid_ptr);
+    const __half* hh = reinterpret_cast<const __half*>(&hv);
+    uint4 ov;
+    __half* oh = reinterpret_cast<__half*>(&ov);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float inj = __half2float(__float2half_rn(blk8[i] * gate));
+        oh[i] = __float2half_rn(__half2float(hh[i]) + inj);
+    }
+    *reinterpret_cast<uint4*>(hid_ptr) = ov;
+}
 __device__ __forceinline__ void orinfer_mh_norm8_only(
     const float* vals8, float inv_rms, const void* w_ptr, void* normed_ptr
 ) {
@@ -1452,10 +1572,12 @@ __device__ __forceinline__ float orinfer_mh_wsum(float v) {
 def hc_combine_norm_fast_4m(
     M: int, H: int = 2560, streams: int = 4, eps: float = 1e-6, dynamic_rows: bool = True
 ):
-    """Vectorized uint4 HC combine + RMSNorm (4*M CTAs, 320 threads; keeps hc_inject on side stream)."""
-    if H != 2560 or streams != 4 or not 0 < eps < 1:
+    """Vectorized uint4 HC combine + RMSNorm (4*M CTAs, H/8 threads; keeps hc_inject on side stream)."""
+    if H not in (2048, 2560) or streams != 4 or not 0 < eps < 1:
         raise ValueError("Invalid fast 4M HC combine-norm geometry")
     m_sym = row_count(M, dynamic_rows)
+    threads = H // 8
+    warps = threads // 32
 
     @T.prim_func
     def hc_dec_combine_norm_4m(
@@ -1466,13 +1588,13 @@ def hc_combine_norm_fast_4m(
         Output: T.Tensor((m_sym, streams, H), T.float16),
         Normed: T.Tensor((m_sym, streams, H), T.float16),
     ):
-        with T.Kernel(m_sym, streams, threads=320) as (row, b):
+        with T.Kernel(m_sym, streams, threads=threads) as (row, b):
             T.import_source(_MOE_HC_DECODE_FUSED_SOURCE)
             tid = T.get_thread_binding()
             warp = tid // 32
             lane = tid % 32
             col = tid * 8
-            wred = T.alloc_shared((10,), T.float32)
+            wred = T.alloc_shared((warps,), T.float32)
             vals = T.alloc_local((8,), T.float32)
             gate = T.call_pure_extern(
                 "float32", "orinfer_mh_sig_f16_2x", T.cast(Inject[row, b], T.float32)
@@ -1490,19 +1612,11 @@ def hc_combine_norm_fast_4m(
             if lane == 0:
                 wred[warp] = ws
             T.sync_threads()
-            tot = (
-                wred[0]
-                + wred[1]
-                + wred[2]
-                + wred[3]
-                + wred[4]
-                + wred[5]
-                + wred[6]
-                + wred[7]
-                + wred[8]
-                + wred[9]
-            )
-            inv = T.rsqrt(tot / float(H) + eps)
+            tot = T.alloc_local((1,), T.float32)
+            tot[0] = 0.0
+            for w_idx in T.unroll(warps):
+                tot[0] += wred[w_idx]
+            inv = T.rsqrt(tot[0] / float(H) + eps)
             T.call_extern(
                 "void",
                 "orinfer_mh_norm8_only",
@@ -1524,11 +1638,13 @@ def moe_combine_hc_norm_4m(
     eps: float = 1e-6,
     dynamic_rows: bool = True,
 ):
-    """Fused moe_combine + HC combine + RMSNorm (4*M CTAs, 320 threads; keeps hc_inject on side stream)."""
-    if H != 2560 or top_k <= 0 or streams != 4 or not 0 < eps < 1:
+    """Fused moe_combine + HC combine + RMSNorm (4*M CTAs, H/8 threads; keeps hc_inject on side stream)."""
+    if H not in (2048, 2560) or top_k <= 0 or streams != 4 or not 0 < eps < 1:
         raise ValueError("Invalid fast 4M MoE+HC combine-norm geometry")
     m_sym = row_count(M, dynamic_rows)
     slots = m_sym * top_k
+    threads = H // 8
+    warps = threads // 32
 
     @T.prim_func
     def moe_hc_dec_combine_norm_4m(
@@ -1543,13 +1659,13 @@ def moe_combine_hc_norm_4m(
         Output: T.Tensor((m_sym, streams, H), T.float16),
         Normed: T.Tensor((m_sym, streams, H), T.float16),
     ):
-        with T.Kernel(m_sym, streams, threads=320) as (row, b):
+        with T.Kernel(m_sym, streams, threads=threads) as (row, b):
             T.import_source(_MOE_HC_DECODE_FUSED_SOURCE)
             tid = T.get_thread_binding()
             warp = tid // 32
             lane = tid % 32
             col = tid * 8
-            wred = T.alloc_shared((10,), T.float32)
+            wred = T.alloc_shared((warps,), T.float32)
             acc = T.alloc_local((8,), T.float32)
             blk = T.alloc_local((8,), T.float32)
             vals = T.alloc_local((8,), T.float32)
@@ -1591,19 +1707,11 @@ def moe_combine_hc_norm_4m(
             if lane == 0:
                 wred[warp] = ws
             T.sync_threads()
-            tot = (
-                wred[0]
-                + wred[1]
-                + wred[2]
-                + wred[3]
-                + wred[4]
-                + wred[5]
-                + wred[6]
-                + wred[7]
-                + wred[8]
-                + wred[9]
-            )
-            inv = T.rsqrt(tot / float(H) + eps)
+            tot = T.alloc_local((1,), T.float32)
+            tot[0] = 0.0
+            for w_idx in T.unroll(warps):
+                tot[0] += wred[w_idx]
+            inv = T.rsqrt(tot[0] / float(H) + eps)
             T.call_extern(
                 "void",
                 "orinfer_mh_norm8_only",
@@ -1618,11 +1726,12 @@ def moe_combine_hc_norm_4m(
 
 @orin_jit(pass_configs={"tl.disable_thread_storage_sync": True})
 def moe_combine_vec4(M: int, H: int = 2560, top_k: int = 10, dynamic_rows: bool = True):
-    """Vectorized uint4 MoE expert + gated shared expert combine (1 CTA/row, 320 threads)."""
-    if H != 2560 or top_k <= 0:
+    """Vectorized uint4 MoE expert + gated shared expert combine (1 CTA/row, H/8 threads)."""
+    if H not in (2048, 2560) or top_k <= 0:
         raise ValueError("Invalid vectorized MoE combine geometry")
     m_sym = row_count(M, dynamic_rows)
     slots = m_sym * top_k
+    threads = H // 8
 
     @T.prim_func
     def moe_combine_v4(
@@ -1633,7 +1742,7 @@ def moe_combine_vec4(M: int, H: int = 2560, top_k: int = 10, dynamic_rows: bool 
         SharedGate: T.Tensor((m_sym,), T.float16),
         SlotMap: T.Tensor((m_sym, top_k), T.int32),
     ):
-        with T.Kernel(m_sym, threads=320) as row:
+        with T.Kernel(m_sym, threads=threads) as row:
             T.import_source(_MOE_HC_DECODE_FUSED_SOURCE)
             tid = T.get_thread_binding()
             col = tid * 8
@@ -1662,3 +1771,253 @@ def moe_combine_vec4(M: int, H: int = 2560, top_k: int = 10, dynamic_rows: bool 
             )
 
     return moe_combine_v4
+
+
+@orin_jit(pass_configs={"tl.disable_thread_storage_sync": True})
+def moe_combine_hc_vec4(
+    M: int,
+    H: int = 2048,
+    top_k: int = 8,
+    streams: int = 4,
+    dynamic_rows: bool = True,
+):
+    """Fused vectorized uint4 MoE combine + in-place 4-stream HC residual injection."""
+    if H not in (2048, 2560) or top_k <= 0 or streams != 4:
+        raise ValueError("Invalid fused MoE+HC combine geometry")
+    m_sym = row_count(M, dynamic_rows)
+    slots = m_sym * top_k
+    threads = H // 8
+
+    @T.prim_func
+    def moe_combine_hc_v4(
+        Expert: T.Tensor((slots, H), T.float16),
+        SlotMap: T.Tensor((m_sym, top_k), T.int32),
+        Prob: T.Tensor((m_sym, top_k), T.float32),
+        Shared: T.Tensor((m_sym, H), T.float16),
+        SharedGate: T.Tensor((m_sym,), T.float16),
+        Hidden: T.Tensor((m_sym, streams, H), T.float16),
+        Inject: T.Tensor((m_sym, streams), T.float16),
+    ):
+        with T.Kernel(m_sym, threads=threads) as row:
+            T.import_source(_MOE_HC_DECODE_FUSED_SOURCE)
+            tid = T.get_thread_binding()
+            col = tid * 8
+            acc = T.alloc_local((8,), T.float32)
+            blk = T.alloc_local((8,), T.float32)
+            for i in T.unroll(8):
+                acc[i] = 0.0
+            for rank in T.serial(top_k):
+                sl = SlotMap[row, rank]
+                pr = Prob[row, rank]
+                if sl >= 0 and sl < slots:
+                    T.call_extern(
+                        "void",
+                        "orinfer_mh_moe8_accum",
+                        T.access_ptr(Expert[sl, col], "r", 8),
+                        pr,
+                        T.access_ptr(acc[0], "rw", 8),
+                    )
+            sg = 1.0 / (1.0 + T.exp(-T.cast(SharedGate[row], T.float32)))
+            T.call_extern(
+                "void",
+                "orinfer_mh_moe8_finish",
+                T.access_ptr(acc[0], "r", 8),
+                T.access_ptr(Shared[row, col], "r", 8),
+                sg,
+                T.access_ptr(blk[0], "w", 8),
+            )
+            for b in T.unroll(streams):
+                gate = T.call_pure_extern(
+                    "float32", "orinfer_mh_sig_f16_2x", T.cast(Inject[row, b], T.float32)
+                )
+                T.call_extern(
+                    "void",
+                    "orinfer_mh_comb8_inplace",
+                    T.access_ptr(blk[0], "r", 8),
+                    T.access_ptr(Hidden[row, b, col], "rw", 8),
+                    gate,
+                )
+
+    return moe_combine_hc_v4
+
+
+_W8_PAIR_FUSED_SOURCE = (
+    _QSA_KVI_FUSED_SOURCE
+    + r"""
+__device__ __forceinline__ void orinfer_w8_pair_dp4a(
+    const signed char* __restrict__ A,
+    const void* __restrict__ AS_v,
+    const signed char* __restrict__ W0, const void* __restrict__ WS0_v, void* __restrict__ O0_v,
+    const signed char* __restrict__ W1, const void* __restrict__ WS1_v, void* __restrict__ O1_v,
+    int M, int out_block, int row_block, int K, int N0, int N1, int S0, int S1, int off0, int off1
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r0 = row_block * 8;
+    const int m_live = (M - r0 < 8) ? (M - r0) : 8;
+    if (m_live <= 0) return;
+    const int g_out = out_block * 4 + warp;
+    const signed char* Wp;
+    float ws;
+    __half* Op;
+    int out_stride, out_col;
+    if (g_out < N0) {
+        int c = g_out;
+        out_col = off0 + c; out_stride = S0;
+        Wp = W0 + static_cast<size_t>(c) * K;
+        ws = __half2float(static_cast<const __half*>(WS0_v)[c]);
+        Op = static_cast<__half*>(O0_v);
+    } else if (g_out < N0 + N1) {
+        int c = g_out - N0;
+        out_col = off1 + c; out_stride = S1;
+        Wp = W1 + static_cast<size_t>(c) * K;
+        ws = __half2float(static_cast<const __half*>(WS1_v)[c]);
+        Op = static_cast<__half*>(O1_v);
+    } else {
+        return;
+    }
+    const int* wi = reinterpret_cast<const int*>(Wp);
+    const __half* asp = static_cast<const __half*>(AS_v);
+    int acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+    int acc4 = 0, acc5 = 0, acc6 = 0, acc7 = 0;
+    const int steps = K / 512;
+    #pragma unroll
+    for (int step = 0; step < steps; ++step) {
+        int idx = step * 128 + lane * 4;
+        int4 w4 = *reinterpret_cast<const int4*>(wi + idx);
+        auto load_a = [&](int off) -> int4 {
+            return *reinterpret_cast<const int4*>(
+                reinterpret_cast<const int*>(A + static_cast<size_t>(r0 + off) * K) + idx
+            );
+        };
+        acc0 = qsa_dp4a4(load_a(0), w4, acc0);
+        if (m_live > 1) acc1 = qsa_dp4a4(load_a(1), w4, acc1);
+        if (m_live > 2) acc2 = qsa_dp4a4(load_a(2), w4, acc2);
+        if (m_live > 3) acc3 = qsa_dp4a4(load_a(3), w4, acc3);
+        if (m_live > 4) acc4 = qsa_dp4a4(load_a(4), w4, acc4);
+        if (m_live > 5) acc5 = qsa_dp4a4(load_a(5), w4, acc5);
+        if (m_live > 6) acc6 = qsa_dp4a4(load_a(6), w4, acc6);
+        if (m_live > 7) acc7 = qsa_dp4a4(load_a(7), w4, acc7);
+    }
+    auto emit = [&](int off, int s) {
+        s = qsa_wsum(s);
+        if (lane == 0) {
+            int r = r0 + off;
+            Op[static_cast<size_t>(r) * out_stride + out_col] =
+                __float2half_rn(static_cast<float>(s) * (ws * __half2float(asp[r])));
+        }
+    };
+    emit(0, acc0);
+    if (m_live > 1) emit(1, acc1);
+    if (m_live > 2) emit(2, acc2);
+    if (m_live > 3) emit(3, acc3);
+    if (m_live > 4) emit(4, acc4);
+    if (m_live > 5) emit(5, acc5);
+    if (m_live > 6) emit(6, acc6);
+    if (m_live > 7) emit(7, acc7);
+}
+"""
+)
+
+
+@orin_jit(pass_configs={"tl.disable_thread_storage_sync": True})
+def w8_pair_fused(
+    M: int,
+    N0: int,
+    N1: int,
+    K: int = 2048,
+    *,
+    shared_output: bool = False,
+    dynamic_rows: bool = True,
+):
+    """Fused 2-matrix W8 DP4A with zero duplicate weights and spill-free BM=8 register tiles.
+
+    When shared_output=True, writes O0 into Out[:, 0:N0] and O1 into Out[:, N0:N0+N1]
+    (e.g. shared_expert gate+up -> GateUp[m, 2*F]). Otherwise writes separate O0, O1 buffers
+    (e.g. GDN qkv[m, 8192] + z[m, 4096]).
+    """
+    if (
+        any(type(x) is not int or x <= 0 for x in (M, N0, N1, K))
+        or K % 512 != 0
+        or (N0 + N1) % 4 != 0
+    ):
+        raise ValueError("Invalid fused W8 pair geometry")
+    m = row_count(M, dynamic_rows)
+    out_blocks = (N0 + N1) // 4
+
+    if shared_output:
+
+        @T.prim_func
+        def w8_pair_shared_dp4a(
+            A: T.Tensor((m, K), T.int8),
+            AS: T.Tensor((m, 1), T.float16),
+            W0: T.Tensor((N0, K), T.int8),
+            WS0: T.Tensor((N0,), T.float16),
+            W1: T.Tensor((N1, K), T.int8),
+            WS1: T.Tensor((N1,), T.float16),
+            Out: T.Tensor((m, N0 + N1), T.float16),
+        ):
+            with T.Kernel(out_blocks, T.ceildiv(m, 8), threads=128) as (ob, rb):
+                T.import_source(_W8_PAIR_FUSED_SOURCE)
+                T.call_extern(
+                    "void",
+                    "orinfer_w8_pair_dp4a",
+                    T.access_ptr(A[0, 0], "r", m * K),
+                    T.access_ptr(AS[0, 0], "r", m),
+                    T.access_ptr(W0[0, 0], "r", N0 * K),
+                    T.access_ptr(WS0[0], "r", N0),
+                    T.access_ptr(Out[0, 0], "w", m * (N0 + N1)),
+                    T.access_ptr(W1[0, 0], "r", N1 * K),
+                    T.access_ptr(WS1[0], "r", N1),
+                    T.access_ptr(Out[0, 0], "w", m * (N0 + N1)),
+                    m,
+                    ob,
+                    rb,
+                    K,
+                    N0,
+                    N1,
+                    N0 + N1,
+                    N0 + N1,
+                    0,
+                    N0,
+                )
+
+        return w8_pair_shared_dp4a
+
+    @T.prim_func
+    def w8_pair_split_dp4a(
+        A: T.Tensor((m, K), T.int8),
+        AS: T.Tensor((m, 1), T.float16),
+        W0: T.Tensor((N0, K), T.int8),
+        WS0: T.Tensor((N0,), T.float16),
+        O0: T.Tensor((m, N0), T.float16),
+        W1: T.Tensor((N1, K), T.int8),
+        WS1: T.Tensor((N1,), T.float16),
+        O1: T.Tensor((m, N1), T.float16),
+    ):
+        with T.Kernel(out_blocks, T.ceildiv(m, 8), threads=128) as (ob, rb):
+            T.import_source(_W8_PAIR_FUSED_SOURCE)
+            T.call_extern(
+                "void",
+                "orinfer_w8_pair_dp4a",
+                T.access_ptr(A[0, 0], "r", m * K),
+                T.access_ptr(AS[0, 0], "r", m),
+                T.access_ptr(W0[0, 0], "r", N0 * K),
+                T.access_ptr(WS0[0], "r", N0),
+                T.access_ptr(O0[0, 0], "w", m * N0),
+                T.access_ptr(W1[0, 0], "r", N1 * K),
+                T.access_ptr(WS1[0], "r", N1),
+                T.access_ptr(O1[0, 0], "w", m * N1),
+                m,
+                ob,
+                rb,
+                K,
+                N0,
+                N1,
+                N0,
+                N1,
+                0,
+                0,
+            )
+
+    return w8_pair_split_dp4a

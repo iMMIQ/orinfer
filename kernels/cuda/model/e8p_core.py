@@ -170,6 +170,33 @@ def store_folded_rows(bm, bn, n, coefficient_sum):
     return store
 
 
+def store_unfolded_q4_rows(bm, bn, n):
+    """Exact two-stage E8P-Q4 epilogue from four unfolded INT4-MMA accumulators."""
+
+    @T.macro
+    def store(lo0, hi0, lo1, hi1, Sum, WS, AS, Out, bx, warp, lane, count, expert, offset):
+        for nt in T.unroll(2):
+            for stripe in T.unroll(bm // 8):
+                for r in T.unroll(2):
+                    col = bx * bn + warp * 32 + nt * 16 + lane // 4 + r * 8
+                    for t in T.unroll(2):
+                        row = stripe * 8 + (lane % 4) * 2 + t
+                        if row < count and col < n:
+                            j = nt * (bm // 2) + stripe * 4 + r * 2 + t
+                            value = (
+                                8 * lo0[j]
+                                + 128 * hi0[j]
+                                + 2 * lo1[j]
+                                + 32 * hi1[j]
+                                + 5 * Sum[offset + row]
+                            )
+                            Out[offset + row, col] = rescale(
+                                value, WS[expert, col], AS[offset + row]
+                            )
+
+    return store
+
+
 def store_rows(bm, bn, n):
     @T.macro
     def store(lo, hi, Sum, WS, AS, Out, bx, warp, lane, count, expert, offset, input_offset):

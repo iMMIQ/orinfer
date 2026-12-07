@@ -96,11 +96,12 @@ def q4_decode(
     output_stride=None,
     tail_m=0,
     group_m=0,
+    split_n=0,
 ):
     """One AOT entry point; tiling selects DP4A or Tensor Core at build time."""
     if algorithm == "dp4a":
-        if tail_m or group_m:
-            raise ValueError("Tail/group scheduling requires the INT8 Tensor Core path")
+        if tail_m or group_m or split_n:
+            raise ValueError("Tail/group/split scheduling requires the INT8 Tensor Core path")
         return q4_gemv.__wrapped__(
             rows,
             outputs,
@@ -125,6 +126,7 @@ def q4_decode(
             output_stride=output_stride,
             tail_m=tail_m,
             group_m=group_m,
+            split_n=split_n,
         )
     raise ValueError("Unknown Q4 decode implementation")
 
@@ -145,6 +147,7 @@ def q4_projection(
     output_stride=None,
     tail_m=0,
     group_m=0,
+    split_n=0,
 ):
     validate_shape(M, N, K)
     if BN not in (32, 64, 128) or BK % 128 or K % BK:
@@ -164,8 +167,39 @@ def q4_projection(
     source = decode_source(magnitudes)
 
     tiles, project = tensor_core_tiles(
-        M, N, K, BM, BN, BK, stages=stages, codec="q4", source=source, tail_m=tail_m
+        M,
+        N,
+        K,
+        BM,
+        BN,
+        BK,
+        stages=stages,
+        codec="q4",
+        source=source,
+        tail_m=tail_m,
+        split_n=split_n,
     )
+
+    if split_n:
+
+        @T.prim_func
+        def main_split(
+            A: T.Tensor((M, K), T.int8),
+            W: T.Tensor((N, K // 4), T.uint16),
+            S: T.Tensor((N,), T.float16),
+            AS: T.Tensor((M,), T.float16),
+            Out1: T.Tensor((M, split_n), output_dtype),
+            Out2: T.Tensor((M, N - split_n), output_dtype),
+        ):
+            if group_m:
+                with T.Kernel(tiles * T.ceildiv(N, BN), threads=threads) as pid:
+                    by, bx = tile_coordinates(pid, tiles, T.ceildiv(N, BN), group_m)
+                    project(A, W, W, S, S, AS, Out1, Out2, by, bx)
+            else:
+                with T.Kernel(tiles, T.ceildiv(N, BN), threads=threads) as (by, bx):
+                    project(A, W, W, S, S, AS, Out1, Out2, by, bx)
+
+        return main_split
 
     @T.prim_func
     def main(
@@ -275,15 +309,69 @@ def q4_dp4a_vec4(
     magnitudes=MAGNITUDES,
     *,
     dynamic_rows=False,
+    split_n=0,
 ):
     """Vectorized uint4-load Q4 DP4A projection for single-token high-N GEMVs (e.g. LM head)."""
     validate_shape(M, N, K)
     if block_m not in (1, 2, 3, 4) or block_n not in (8, 16):
         raise ValueError("Invalid Q4 vec4 DP4A tile")
+    if split_n and (split_n <= 0 or split_n >= N or split_n % block_n):
+        raise ValueError("Invalid Q4 vec4 split_n boundary")
     m_sym = row_count(M, dynamic_rows)
     per_warp = block_n // 4
     k_chunks = K // 32
     source = _q4_vec4_source(magnitudes)
+
+    if split_n:
+
+        @T.prim_func
+        def main_split(
+            A: T.Tensor((m_sym, K), T.int8),
+            W: T.Tensor((N, K // 4), T.uint16),
+            S: T.Tensor((N,), T.float16),
+            AS: T.Tensor((m_sym,), T.float16),
+            Out1: T.Tensor((m_sym, split_n), output_dtype),
+            Out2: T.Tensor((m_sym, N - split_n), output_dtype),
+        ):
+            with T.Kernel(T.ceildiv(N, block_n), T.ceildiv(m_sym, block_m), threads=128) as (
+                bx,
+                by,
+            ):
+                T.import_source(source)
+                tid = T.get_thread_binding()
+                warp = tid // 32
+                lane = tid % 32
+                row0 = by * block_m
+                m_live = T.min(block_m, m_sym - row0)
+                for p in T.unroll(per_warp):
+                    col = bx * block_n + warp * per_warp + p
+                    if col < N:
+                        acc = T.alloc_local((block_m,), T.int32)
+                        for r in T.unroll(block_m):
+                            acc[r] = 0
+                        for step in T.unroll(T.ceildiv(k_chunks, 32)):
+                            ck = step * 32 + lane
+                            if ck < k_chunks:
+                                T.call_extern(
+                                    "void",
+                                    "q4_dp4a_vec8_multi",
+                                    T.access_ptr(A[row0, ck * 32], "r", 32),
+                                    K,
+                                    m_live,
+                                    T.access_ptr(W[col, ck * 8], "r", 8),
+                                    T.access_ptr(acc[0], "rw", block_m),
+                                )
+                        ws = T.cast(S[col], T.float32)
+                        for r in T.unroll(block_m):
+                            tot = T.call_extern("int32", "q4_wsum_i32", acc[r])
+                            if lane == 0 and r < m_live:
+                                val = rescale(tot, ws, T.cast(AS[row0 + r], T.float32))
+                                if bx * block_n < split_n:
+                                    Out1[row0 + r, col] = val
+                                else:
+                                    Out2[row0 + r, col - split_n] = val
+
+        return main_split
 
     @T.prim_func
     def main(
@@ -342,6 +430,7 @@ def q4_projection_swiz(
     magnitudes=MAGNITUDES,
     *,
     dynamic_rows=True,
+    split_n=0,
 ):
     """Direct TileLang-swizzled pipelined W4A8 INT8 Tensor Core GEMM (bit-exact with unpack+i8)."""
     validate_shape(M, N, K)
@@ -355,10 +444,67 @@ def q4_projection_swiz(
         or group_m not in (1, 2, 4, 8)
     ):
         raise ValueError("Invalid swizzled Q4 projection tile")
+    if split_n and (split_n <= 0 or split_n >= N or split_n % block_n):
+        raise ValueError("Invalid swizzled Q4 split_n boundary")
     m_sym = row_count(M, dynamic_rows)
     tiles_m = T.ceildiv(m_sym, block_m)
     tiles_n = N // block_n
     source = decode_source(magnitudes)
+
+    if split_n:
+
+        @T.prim_func
+        def main_split(
+            A: T.Tensor((m_sym, K), T.int8),
+            W: T.Tensor((N, K // 4), T.uint16),
+            S: T.Tensor((N,), T.float16),
+            AS: T.Tensor((m_sym,), T.float16),
+            Out1: T.Tensor((m_sym, split_n), output_dtype),
+            Out2: T.Tensor((m_sym, N - split_n), output_dtype),
+        ):
+            with T.Kernel(tiles_m * tiles_n, threads=threads) as pid:
+                T.import_source(source)
+                by, bx = tile_coordinates(pid, tiles_m, tiles_n, group_m)
+                a = T.alloc_shared((block_m, block_k), T.int8)
+                wp = T.alloc_shared((block_n, block_k // 4), T.uint16)
+                w = T.alloc_shared((block_n, block_k), T.int8)
+                acc = T.alloc_fragment((block_m, block_n), T.int32)
+                ws = T.alloc_fragment((block_n,), T.float32)
+                ts = T.alloc_fragment((block_m,), T.float32)
+                for j in T.Parallel(block_n):
+                    ws[j] = T.cast(S[bx * block_n + j], T.float32)
+                for i in T.Parallel(block_m):
+                    ts[i] = T.if_then_else(
+                        by * block_m + i < m_sym,
+                        T.cast(AS[T.min(by * block_m + i, m_sym - 1)], T.float32),
+                        0.0,
+                    )
+                T.clear(acc)
+                for kg in T.Pipelined(K // block_k, num_stages=stages):
+                    T.copy(A[by * block_m, kg * block_k], a)
+                    T.copy(W[bx * block_n, kg * (block_k // 4)], wp)
+                    dec = T.alloc_fragment((block_n, block_k // 4), T.uint32)
+                    for j, k in T.Parallel(block_n, block_k // 4):
+                        dec[j, k] = T.call_pure_extern(
+                            "uint32", "q4_decode", T.cast(wp[j, k], T.uint32)
+                        )
+                    for j, k in T.Parallel(block_n, block_k):
+                        w[j, k] = T.cast((dec[j, k // 4] >> ((k % 4) * 8)) & 255, T.int8)
+                    T.gemm(a, w, acc, transpose_B=True)
+                if bx * block_n < split_n:
+                    for i, j in T.Parallel(block_m, block_n):
+                        if by * block_m + i < m_sym:
+                            Out1[by * block_m + i, bx * block_n + j] = rescale(
+                                acc[i, j], ws[j], ts[i]
+                            )
+                else:
+                    for i, j in T.Parallel(block_m, block_n):
+                        if by * block_m + i < m_sym:
+                            Out2[by * block_m + i, bx * block_n - split_n + j] = rescale(
+                                acc[i, j], ws[j], ts[i]
+                            )
+
+        return main_split
 
     @T.prim_func
     def main(
@@ -539,6 +685,239 @@ def q4_swiglu_swiz(
         with T.Kernel(tiles_m * tiles_n, threads=threads) as pid:
             T.import_source(source)
             by, bx = tile_coordinates(pid, tiles_m, tiles_n, group_m)
+            a = T.alloc_shared((block_m, block_k), T.int8)
+            wp = T.alloc_shared((block_n, block_k // 4), T.uint16)
+            up_p = T.alloc_shared((block_n, block_k // 4), T.uint16)
+            w = T.alloc_shared((block_n, block_k), T.int8)
+            acc = T.alloc_fragment((block_m, block_n), T.int32)
+            up_acc = T.alloc_fragment((block_m, block_n), T.int32)
+            ws = T.alloc_fragment((block_n,), T.float32)
+            us = T.alloc_fragment((block_n,), T.float32)
+            ts = T.alloc_fragment((block_m,), T.float32)
+            for j in T.Parallel(block_n):
+                ws[j] = T.cast(WS[bx * block_n + j], T.float32)
+                us[j] = T.cast(US[bx * block_n + j], T.float32)
+            for i in T.Parallel(block_m):
+                ts[i] = T.if_then_else(
+                    by * block_m + i < m_sym,
+                    T.cast(AS[T.min(by * block_m + i, m_sym - 1)], T.float32),
+                    0.0,
+                )
+            T.clear(acc)
+            T.clear(up_acc)
+            for kg in T.Pipelined(K // block_k, num_stages=stages):
+                T.copy(A[by * block_m, kg * block_k], a)
+                T.copy(W[bx * block_n, kg * (block_k // 4)], wp)
+                T.copy(U[bx * block_n, kg * (block_k // 4)], up_p)
+                dec = T.alloc_fragment((block_n, block_k // 4), T.uint32)
+                for j, k in T.Parallel(block_n, block_k // 4):
+                    dec[j, k] = T.call_pure_extern(
+                        "uint32", "q4_decode", T.cast(wp[j, k], T.uint32)
+                    )
+                for j, k in T.Parallel(block_n, block_k):
+                    w[j, k] = T.cast((dec[j, k // 4] >> ((k % 4) * 8)) & 255, T.int8)
+                T.gemm(a, w, acc, transpose_B=True)
+                for j, k in T.Parallel(block_n, block_k // 4):
+                    dec[j, k] = T.call_pure_extern(
+                        "uint32", "q4_decode", T.cast(up_p[j, k], T.uint32)
+                    )
+                for j, k in T.Parallel(block_n, block_k):
+                    w[j, k] = T.cast((dec[j, k // 4] >> ((k % 4) * 8)) & 255, T.int8)
+                T.gemm(a, w, up_acc, transpose_B=True)
+            for i, j in T.Parallel(block_m, block_n):
+                if by * block_m + i < m_sym:
+                    g = rescale(acc[i, j], ws[j], ts[i])
+                    v = rescale(up_acc[i, j], us[j], ts[i])
+                    Out[by * block_m + i, bx * block_n + j] = swiglu(g, v)
+
+    return main
+
+
+@orin_jit
+def q4_linear_staged(
+    M,
+    N,
+    K,
+    block_m=16,
+    block_n=64,
+    block_k=128,
+    stages=2,
+    threads=128,
+    output_dtype="float16",
+    magnitudes=MAGNITUDES,
+    *,
+    dynamic_rows=True,
+    split_n=0,
+):
+    """Pipelined cp.async-staged row-Q4 INT8 Tensor Core linear projection for decode/verify."""
+    validate_shape(M, N, K)
+    if (
+        block_m not in (16, 32)
+        or block_n not in (32, 64)
+        or block_k not in (64, 128, 256)
+        or K % block_k
+        or stages not in (2, 3)
+        or threads not in (64, 128)
+    ):
+        raise ValueError("Invalid staged Q4 linear tile")
+    if split_n and (split_n <= 0 or split_n >= N or split_n % block_n):
+        raise ValueError("Invalid staged Q4 split_n boundary")
+    m_sym = row_count(M, dynamic_rows)
+    source = decode_source(magnitudes)
+
+    if split_n:
+
+        @T.prim_func
+        def main_split(
+            A: T.Tensor((m_sym, K), T.int8),
+            W: T.Tensor((N, K // 4), T.uint16),
+            S: T.Tensor((N,), T.float16),
+            AS: T.Tensor((m_sym,), T.float16),
+            Out1: T.Tensor((m_sym, split_n), output_dtype),
+            Out2: T.Tensor((m_sym, N - split_n), output_dtype),
+        ):
+            with T.Kernel(T.ceildiv(N, block_n), T.ceildiv(m_sym, block_m), threads=threads) as (
+                bx,
+                by,
+            ):
+                T.import_source(source)
+                a = T.alloc_shared((block_m, block_k), T.int8)
+                wp = T.alloc_shared((block_n, block_k // 4), T.uint16)
+                w = T.alloc_shared((block_n, block_k), T.int8)
+                acc = T.alloc_fragment((block_m, block_n), T.int32)
+                ws = T.alloc_fragment((block_n,), T.float32)
+                ts = T.alloc_fragment((block_m,), T.float32)
+                for j in T.Parallel(block_n):
+                    ws[j] = T.if_then_else(
+                        bx * block_n + j < N,
+                        T.cast(S[T.min(bx * block_n + j, N - 1)], T.float32),
+                        0.0,
+                    )
+                for i in T.Parallel(block_m):
+                    ts[i] = T.if_then_else(
+                        by * block_m + i < m_sym,
+                        T.cast(AS[T.min(by * block_m + i, m_sym - 1)], T.float32),
+                        0.0,
+                    )
+                T.clear(acc)
+                for kg in T.Pipelined(K // block_k, num_stages=stages):
+                    T.copy(A[by * block_m, kg * block_k], a)
+                    T.copy(W[bx * block_n, kg * (block_k // 4)], wp)
+                    dec = T.alloc_fragment((block_n, block_k // 4), T.uint32)
+                    for j, k in T.Parallel(block_n, block_k // 4):
+                        dec[j, k] = T.call_pure_extern(
+                            "uint32", "q4_decode", T.cast(wp[j, k], T.uint32)
+                        )
+                    for j, k in T.Parallel(block_n, block_k):
+                        w[j, k] = T.cast((dec[j, k // 4] >> ((k % 4) * 8)) & 255, T.int8)
+                    T.gemm(a, w, acc, transpose_B=True)
+                if bx * block_n < split_n:
+                    for i, j in T.Parallel(block_m, block_n):
+                        if by * block_m + i < m_sym and bx * block_n + j < split_n:
+                            Out1[by * block_m + i, bx * block_n + j] = rescale(
+                                acc[i, j], ws[j], ts[i]
+                            )
+                else:
+                    for i, j in T.Parallel(block_m, block_n):
+                        if by * block_m + i < m_sym and bx * block_n + j < N:
+                            Out2[by * block_m + i, bx * block_n - split_n + j] = rescale(
+                                acc[i, j], ws[j], ts[i]
+                            )
+
+        return main_split
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((m_sym, K), T.int8),
+        W: T.Tensor((N, K // 4), T.uint16),
+        S: T.Tensor((N,), T.float16),
+        AS: T.Tensor((m_sym,), T.float16),
+        Out: T.Tensor((m_sym, N), output_dtype),
+    ):
+        with T.Kernel(T.ceildiv(N, block_n), T.ceildiv(m_sym, block_m), threads=threads) as (
+            bx,
+            by,
+        ):
+            T.import_source(source)
+            a = T.alloc_shared((block_m, block_k), T.int8)
+            wp = T.alloc_shared((block_n, block_k // 4), T.uint16)
+            w = T.alloc_shared((block_n, block_k), T.int8)
+            acc = T.alloc_fragment((block_m, block_n), T.int32)
+            ws = T.alloc_fragment((block_n,), T.float32)
+            ts = T.alloc_fragment((block_m,), T.float32)
+            for j in T.Parallel(block_n):
+                ws[j] = T.if_then_else(
+                    bx * block_n + j < N,
+                    T.cast(S[T.min(bx * block_n + j, N - 1)], T.float32),
+                    0.0,
+                )
+            for i in T.Parallel(block_m):
+                ts[i] = T.if_then_else(
+                    by * block_m + i < m_sym,
+                    T.cast(AS[T.min(by * block_m + i, m_sym - 1)], T.float32),
+                    0.0,
+                )
+            T.clear(acc)
+            for kg in T.Pipelined(K // block_k, num_stages=stages):
+                T.copy(A[by * block_m, kg * block_k], a)
+                T.copy(W[bx * block_n, kg * (block_k // 4)], wp)
+                dec = T.alloc_fragment((block_n, block_k // 4), T.uint32)
+                for j, k in T.Parallel(block_n, block_k // 4):
+                    dec[j, k] = T.call_pure_extern(
+                        "uint32", "q4_decode", T.cast(wp[j, k], T.uint32)
+                    )
+                for j, k in T.Parallel(block_n, block_k):
+                    w[j, k] = T.cast((dec[j, k // 4] >> ((k % 4) * 8)) & 255, T.int8)
+                T.gemm(a, w, acc, transpose_B=True)
+            for i, j in T.Parallel(block_m, block_n):
+                if by * block_m + i < m_sym and bx * block_n + j < N:
+                    Out[by * block_m + i, bx * block_n + j] = rescale(acc[i, j], ws[j], ts[i])
+
+    return main
+
+
+@orin_jit
+def q4_swiglu_staged(
+    M,
+    N,
+    K,
+    block_m=16,
+    block_n=16,
+    block_k=128,
+    stages=2,
+    threads=64,
+    output_dtype="float16",
+    magnitudes=MAGNITUDES,
+    *,
+    dynamic_rows=True,
+):
+    """Pipelined cp.async-staged fused row-Q4 gate+up+SwiGLU for decode/verify."""
+    validate_shape(M, N, K)
+    if (
+        block_m not in (16, 32)
+        or block_n not in (16, 32)
+        or block_k not in (64, 128, 256)
+        or N % block_n
+        or K % block_k
+        or stages not in (2, 3)
+        or threads not in (64, 128)
+    ):
+        raise ValueError("Invalid staged Q4 SwiGLU tile")
+    m_sym = row_count(M, dynamic_rows)
+    source = decode_source(magnitudes)
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((m_sym, K), T.int8),
+        W: T.Tensor((N, K // 4), T.uint16),
+        U: T.Tensor((N, K // 4), T.uint16),
+        WS: T.Tensor((N,), T.float16),
+        US: T.Tensor((N,), T.float16),
+        AS: T.Tensor((m_sym,), T.float16),
+        Out: T.Tensor((m_sym, N), output_dtype),
+    ):
+        with T.Kernel(N // block_n, T.ceildiv(m_sym, block_m), threads=threads) as (bx, by):
+            T.import_source(source)
             a = T.alloc_shared((block_m, block_k), T.int8)
             wp = T.alloc_shared((block_n, block_k // 4), T.uint16)
             up_p = T.alloc_shared((block_n, block_k // 4), T.uint16)

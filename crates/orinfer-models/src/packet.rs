@@ -5,32 +5,88 @@ use crate::{
     model::{Manifest, Operation},
 };
 use orinfer_model_sdk::{architecture::BatchSegment, packet::StateBindings};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Operand names used to bind and filter views before publishing a packet.
 #[derive(Default)]
-pub struct Operands(BTreeMap<String, Vec<Argument>>);
+pub struct Operands {
+    args: HashMap<String, Vec<Argument>>,
+    buffers: HashMap<String, Vec<String>>,
+}
 
 impl Operands {
     pub(crate) fn from_kernels(kernels: &[Kernel]) -> Self {
-        Self(
-            kernels
+        let mut args = HashMap::with_capacity(kernels.len());
+        let mut buffers = HashMap::with_capacity(kernels.len());
+        for k in kernels {
+            let mut bufs: Vec<String> = k
+                .args
                 .iter()
-                .map(|k| (k.name.clone(), k.args.clone()))
-                .collect(),
-        )
+                .filter_map(|arg| match arg {
+                    Argument::Buffer { name } | Argument::BufferSlice { name, .. } => {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            bufs.sort();
+            bufs.dedup();
+            args.insert(k.name.clone(), k.args.clone());
+            buffers.insert(k.name.clone(), bufs);
+        }
+        Self { args, buffers }
     }
 
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.args.is_empty()
     }
 
     pub(crate) fn arguments(&self, name: &str) -> Result<&[Argument]> {
-        self.0
+        self.args
             .get(name)
             .map(Vec::as_slice)
             .ok_or_else(|| format!("Missing packet binding {name}"))
+    }
+
+    fn filtered_views(
+        &self,
+        op: &Operation,
+        views: &BTreeMap<String, BufferView>,
+    ) -> BTreeMap<String, BufferView> {
+        if views.is_empty() {
+            return BTreeMap::new();
+        }
+        let mut out = BTreeMap::new();
+        match op {
+            Operation::Kernel { name } => match self.buffers.get(name) {
+                Some(bufs) => {
+                    for b in bufs {
+                        if let Some((k, v)) = views.get_key_value(b) {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                None => return views.clone(),
+            },
+            Operation::Copy {
+                source,
+                destination,
+                ..
+            } => {
+                for key in [source, destination] {
+                    if let Some((k, v)) = views.get_key_value(key) {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            Operation::Zero { destination, .. } => {
+                if let Some((k, v)) = views.get_key_value(destination) {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        out
     }
 
     fn filter_views(&self, plan: &mut [Invocation]) {
@@ -39,11 +95,15 @@ impl Operands {
                 continue;
             }
             call.views.retain(|role, _| match &call.operation {
-                Operation::Kernel { name } => self.0.get(name).is_none_or(|args| {
-                    args.iter().any(|arg| matches!(arg,
-                        Argument::Buffer { name } | Argument::BufferSlice { name, .. } if name == role))
-                }),
-                Operation::Copy { source, destination, .. } => role == source || role == destination,
+                Operation::Kernel { name } => self
+                    .buffers
+                    .get(name)
+                    .is_none_or(|bufs| bufs.binary_search(role).is_ok()),
+                Operation::Copy {
+                    source,
+                    destination,
+                    ..
+                } => role == source || role == destination,
                 Operation::Zero { destination, .. } => role == destination,
             });
         }
@@ -89,6 +149,7 @@ pub(crate) fn indirect(
     if plan.is_empty() {
         return Ok((plan, bindings));
     }
+    let column_set: HashSet<&str> = table.columns.iter().map(String::as_str).collect();
     let stride = table
         .columns
         .len()
@@ -103,7 +164,7 @@ pub(crate) fn indirect(
     for call in &mut plan {
         let Some(owner) = call.sequence else { continue };
         if call.views.iter().any(|(name, view)| {
-            (table.columns.contains(name) || table.columns.contains(&view.buffer))
+            (column_set.contains(name.as_str()) || column_set.contains(view.buffer.as_str()))
                 && (name != &view.buffer || view.offset != 0)
         }) {
             return Err("Private packet views require an explicit indirect offset".into());
@@ -137,7 +198,7 @@ pub(crate) fn indirect(
                     if !target_arguments.iter().any(|a| matches!(a,
                         crate::artifact::Argument::Buffer { name } | crate::artifact::Argument::BufferSlice { name, .. } if name == &table.buffer))
                         || target_arguments.iter().any(|a| matches!(a,
-                        crate::artifact::Argument::Buffer { name } | crate::artifact::Argument::BufferSlice { name, .. } if table.columns.contains(name)))
+                        crate::artifact::Argument::Buffer { name } | crate::artifact::Argument::BufferSlice { name, .. } if column_set.contains(name.as_str())))
                         || mapping.iter().any(|(_,index)| !matches!(target_arguments.get(*index),Some(crate::artifact::Argument::I32{..})))
                     { return Err("Invalid indirect packet ABI".into()); }
                     if let Some(launch) = &mut call.launch {
@@ -161,7 +222,7 @@ pub(crate) fn indirect(
                                 .views
                                 .get(name)
                                 .map_or(name.as_str(), |v| v.buffer.as_str());
-                            table.columns.iter().any(|column| column == target)
+                            column_set.contains(target)
                         }
                         _ => false,
                     }) {
@@ -174,7 +235,9 @@ pub(crate) fn indirect(
                 destination,
                 bytes,
             } => {
-                if !table.columns.contains(source) && !table.columns.contains(destination) {
+                if !column_set.contains(source.as_str())
+                    && !column_set.contains(destination.as_str())
+                {
                     call.sequence = None;
                     continue;
                 }
@@ -296,12 +359,29 @@ pub(crate) fn append(
     sequence: Option<usize>,
     views: &BTreeMap<String, BufferView>,
 ) -> Result<()> {
+    append_with_operands(m, out, program, count, sequence, views, None)
+}
+
+pub(crate) fn append_with_operands(
+    m: &Manifest,
+    out: &mut Vec<Invocation>,
+    program: &str,
+    count: usize,
+    sequence: Option<usize>,
+    views: &BTreeMap<String, BufferView>,
+    operands: Option<&Operands>,
+) -> Result<()> {
     let rows = m.row_execution.as_ref().ok_or("Missing row execution")?;
     let operations = m.programs.get(program).ok_or("Missing row program")?;
     let mut calls = rows.specialize(program, operations, &m.dynamic_batch_kernels, count)?;
     for call in &mut calls {
         call.sequence = sequence;
-        call.views = views.clone();
+        if !views.is_empty() {
+            call.views = match operands {
+                Some(op) => op.filtered_views(&call.operation, views),
+                None => views.clone(),
+            };
+        }
     }
     out.extend(calls);
     Ok(())

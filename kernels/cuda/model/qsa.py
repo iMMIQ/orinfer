@@ -513,25 +513,28 @@ def selection_scatter(m: int, capacity: int, tile: int = 1024, dynamic_rows: boo
 
 
 @orin_jit
-def sparse_attention(m: int, capacity: int, splits: int = 8):
+def sparse_attention(m: int, capacity: int, splits: int = 8, query_heads: int = 24):
     geometry(m, capacity)
     if splits not in (1, 2, 4, 8):
         raise ValueError("Invalid QSA splits")
+    if type(query_heads) is not int or query_heads not in (16, 24):
+        raise ValueError("Invalid QSA query head count")
+    group_heads = query_heads // 2
 
     @T.prim_func
     def main(
-        Query: T.Tensor((m, 24, 256), T.float16),
+        Query: T.Tensor((m, query_heads, 256), T.float16),
         K: T.Tensor((capacity, 2, 256), T.int8),
         V: T.Tensor((capacity, 2, 256), T.int8),
         KS: T.Tensor((capacity, 2, 4), T.float16),
         VS: T.Tensor((capacity, 2, 4), T.float16),
         Selected: T.Tensor((m, 2051), T.int32),
         Position: T.Tensor((1,), T.int32),
-        Max: T.Tensor((m, 24, splits), T.float32),
-        Den: T.Tensor((m, 24, splits), T.float32),
-        Out: T.Tensor((m, 24, splits, 256), T.float32),
+        Max: T.Tensor((m, query_heads, splits), T.float32),
+        Den: T.Tensor((m, query_heads, splits), T.float32),
+        Out: T.Tensor((m, query_heads, splits, 256), T.float32),
     ):
-        with T.Kernel(m, 24, splits, threads=128) as (row, head, split):
+        with T.Kernel(m, query_heads, splits, threads=128) as (row, head, split):
             products = T.alloc_fragment((16, 256), T.float32)
             scores = T.alloc_fragment((16,), T.float32)
             probs = T.alloc_fragment((16,), T.float32)
@@ -608,8 +611,8 @@ def sparse_attention(m: int, capacity: int, splits: int = 8):
                         token = Selected[row, slot]
                         if token >= 0 and token <= Position[0] + row:
                             products[i, d] = T.cast(Query[row, head, d], T.float32) * (
-                                T.cast(K[token, head // 12, d], T.float32)
-                                * T.cast(KS[token, head // 12, d // 64], T.float32)
+                                T.cast(K[token, head // group_heads, d], T.float32)
+                                * T.cast(KS[token, head // group_heads, d // 64], T.float32)
                             )
                 T.reduce_sum(products, scores, dim=1)
                 for i in T.Parallel(16):
@@ -632,8 +635,8 @@ def sparse_attention(m: int, capacity: int, splits: int = 8):
                         token = Selected[row, slot]
                         if token >= 0 and token <= Position[0] + row:
                             products[i, d] = probs[i] * (
-                                T.cast(V[token, head // 12, d], T.float32)
-                                * T.cast(VS[token, head // 12, d // 64], T.float32)
+                                T.cast(V[token, head // group_heads, d], T.float32)
+                                * T.cast(VS[token, head // group_heads, d // 64], T.float32)
                             )
                 T.reduce_sum(products, update, dim=0)
                 for d in T.Parallel(256):
@@ -656,6 +659,7 @@ def sparse_merge(
     split_size: int | None = None,
     dense_limit: int = 0,
     skip_below_limit: int = 0,
+    query_heads: int = 24,
 ):
 
     m = count = row_count(m, dynamic_rows)
@@ -664,16 +668,18 @@ def sparse_merge(
     position = tir.decl_buffer((1,), "int32", name="Position")
     if split_size is not None and (split_size != 256 or splits != 8):
         raise ValueError("Bounded merge requires eight fixed 256-token QSA partitions")
+    if type(query_heads) is not int or query_heads <= 0 or query_heads % 2 != 0:
+        raise ValueError("Invalid QSA query head count")
 
     @T.prim_func
     def main(
-        Max: T.Tensor((m, 24, splits), T.float32),
-        Den: T.Tensor((m, 24, splits), T.float32),
-        Out: T.Tensor((m, 24, splits, 256), T.float32),
-        Gate: T.Tensor((m, 24, 256), T.float16),
-        Output: T.Tensor((m, 24, 256), T.float16),
+        Max: T.Tensor((m, query_heads, splits), T.float32),
+        Den: T.Tensor((m, query_heads, splits), T.float32),
+        Out: T.Tensor((m, query_heads, splits, 256), T.float32),
+        Gate: T.Tensor((m, query_heads, 256), T.float16),
+        Output: T.Tensor((m, query_heads, 256), T.float16),
     ):
-        with T.Kernel(m, 24, threads=128) as (row, head):
+        with T.Kernel(m, query_heads, threads=128) as (row, head):
             if skip_below_limit == 0 or position[0] + count > skip_below_limit:
                 if row < count:
                     active = (
@@ -801,7 +807,7 @@ __device__ __forceinline__ void orinfer_attn_qk_norm_warp(
     void* __restrict__ Query_v,
     void* __restrict__ VCache_v,
     const void* __restrict__ Value_v,
-    int row, int head_pair, int capacity
+    int row, int head_pair, int capacity, int query_heads
 ) {
     static constexpr float kInvFreq[32] = { """
     + _ATTN_QK_INV_FREQS
@@ -812,17 +818,19 @@ __device__ __forceinline__ void orinfer_attn_qk_norm_warp(
     const int d0 = lane * 8;
     const int pos0 = Position[0];
     const int pos = pos0 + row;
+    const size_t q_stride = static_cast<size_t>(query_heads) * 256;
+    const size_t qg_stride = q_stride * 2;
 
     uint4 xv;
     const float* wp;
-    if (head < 24) {
-        const __half* qgp = static_cast<const __half*>(QGate_v) + static_cast<size_t>(row) * 12288 + head * 512;
+    if (head < query_heads) {
+        const __half* qgp = static_cast<const __half*>(QGate_v) + static_cast<size_t>(row) * qg_stride + head * 512;
         xv = *reinterpret_cast<const uint4*>(qgp + d0);
         uint4 gv = *reinterpret_cast<const uint4*>(qgp + 256 + d0);
-        *reinterpret_cast<uint4*>(static_cast<__half*>(Gate_v) + static_cast<size_t>(row) * 6144 + head * 256 + d0) = gv;
+        *reinterpret_cast<uint4*>(static_cast<__half*>(Gate_v) + static_cast<size_t>(row) * q_stride + head * 256 + d0) = gv;
         wp = QWeight + d0;
     } else {
-        const int kh = head - 24;
+        const int kh = head - query_heads;
         xv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(Key_v) + static_cast<size_t>(row) * 512 + kh * 256 + d0);
         if (pos0 >= 0 && pos < capacity) {
             uint4 vv = *reinterpret_cast<const uint4*>(static_cast<const __half*>(Value_v) + static_cast<size_t>(row) * 512 + kh * 256 + d0);
@@ -873,10 +881,10 @@ __device__ __forceinline__ void orinfer_attn_qk_norm_warp(
     #pragma unroll
     for (int i = 0; i < 8; ++i) oh[i] = __float2half_rn(n[i]);
 
-    if (head < 24) {
-        *reinterpret_cast<uint4*>(static_cast<__half*>(Query_v) + static_cast<size_t>(row) * 6144 + head * 256 + d0) = ov;
+    if (head < query_heads) {
+        *reinterpret_cast<uint4*>(static_cast<__half*>(Query_v) + static_cast<size_t>(row) * q_stride + head * 256 + d0) = ov;
     } else if (pos0 >= 0 && pos < capacity) {
-        *reinterpret_cast<uint4*>(static_cast<__half*>(KCache_v) + static_cast<size_t>(row) * 512 + (head - 24) * 256 + d0) = ov;
+        *reinterpret_cast<uint4*>(static_cast<__half*>(KCache_v) + static_cast<size_t>(row) * 512 + (head - query_heads) * 256 + d0) = ov;
     }
 }
 """
@@ -884,45 +892,59 @@ __device__ __forceinline__ void orinfer_attn_qk_norm_warp(
 
 
 @orin_jit(pass_configs={"tl.disable_thread_storage_sync": True})
-def attn_qk_norm_warp_fast(M: int, capacity: int = 262144, dynamic_rows: bool = True):
+def attn_qk_norm_warp_fast(
+    M: int, capacity: int = 262144, dynamic_rows: bool = True, query_heads: int = 24
+):
     """1-warp/head uint4 warp-shuffle QK RMSNorm + MRoPE + Gate/Value copy (zero SMEM/sync)."""
-    if type(M) is not int or M <= 0 or type(capacity) is not int or capacity <= 0:
+    if (
+        type(M) is not int
+        or M <= 0
+        or type(capacity) is not int
+        or capacity <= 0
+        or type(query_heads) is not int
+        or query_heads <= 0
+        or query_heads % 2 != 0
+    ):
         raise ValueError("Invalid QK norm warp geometry")
     m = row_count(M, dynamic_rows)
+    q_dim = query_heads * 256
+    qg_dim = q_dim * 2
+    head_pairs = (query_heads + 2) // 2
 
     @T.prim_func
     def attn_qk_norm_warp(
         Coordinates: T.Tensor((capacity, 3), T.int32),
-        Gate: T.Tensor((m, 6144), T.float16),
+        Gate: T.Tensor((m, q_dim), T.float16),
         KCache: T.Tensor((m, 512), T.float16),
         KWeight: T.Tensor((256,), T.float32),
         Key: T.Tensor((m, 512), T.float16),
         Position: T.Tensor((1,), T.int32),
-        QGate: T.Tensor((m, 12288), T.float16),
+        QGate: T.Tensor((m, qg_dim), T.float16),
         QWeight: T.Tensor((256,), T.float32),
-        Query: T.Tensor((m, 6144), T.float16),
+        Query: T.Tensor((m, q_dim), T.float16),
         VCache: T.Tensor((m, 512), T.float16),
         Value: T.Tensor((m, 512), T.float16),
     ):
-        with T.Kernel(m, 13, threads=64) as (row, hp):
+        with T.Kernel(m, head_pairs, threads=64) as (row, hp):
             T.import_source(_ATTN_QK_WARP_SOURCE)
             T.call_extern(
                 "void",
                 "orinfer_attn_qk_norm_warp",
                 T.access_ptr(Coordinates[0, 0], "r", capacity * 3),
-                T.access_ptr(Gate[0, 0], "w", m * 6144),
+                T.access_ptr(Gate[0, 0], "w", m * q_dim),
                 T.access_ptr(KCache[0, 0], "w", m * 512),
                 T.access_ptr(KWeight[0], "r", 256),
                 T.access_ptr(Key[0, 0], "r", m * 512),
                 T.access_ptr(Position[0], "r", 1),
-                T.access_ptr(QGate[0, 0], "r", m * 12288),
+                T.access_ptr(QGate[0, 0], "r", m * qg_dim),
                 T.access_ptr(QWeight[0], "r", 256),
-                T.access_ptr(Query[0, 0], "w", m * 6144),
+                T.access_ptr(Query[0, 0], "w", m * q_dim),
                 T.access_ptr(VCache[0, 0], "w", m * 512),
                 T.access_ptr(Value[0, 0], "r", m * 512),
                 row,
                 hp,
                 capacity,
+                query_heads,
             )
 
     return attn_qk_norm_warp

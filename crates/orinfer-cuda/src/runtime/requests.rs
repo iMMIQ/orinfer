@@ -706,7 +706,6 @@ impl ModelRuntime {
         }
         self.dynamic_speculation
             .concurrent_sampling_prefers_ordinary()
-            || self.concurrent_sampled_lookup_rounds > 0
     }
     fn should_skip_prefill_mtp_warm(
         &self,
@@ -780,6 +779,7 @@ impl ModelRuntime {
             let mtp_blocked = self.manifest.mtp.as_ref().is_some_and(|spec| {
                 !restored_mtp_warmed
                     || (input.max_new_tokens <= 1
+                        && !self.prefix_enabled()
                         && self.lookup_warm_capacity(spec, &input.sampling).is_some())
                     || self.should_skip_prefill_mtp_warm(spec, &input.sampling)
             });
@@ -1133,16 +1133,31 @@ impl ModelRuntime {
         req.prefilling = false;
         if let Some(spec) = self.manifest.mtp.clone() {
             req.mtp.initial_warm_s = req.warm.seconds;
-            // Sampled lookup reads target state only. The hidden ring can
-            // supply this endpoint when model drafting or a checkpoint needs it.
+            // Keep new requests warm-ready when lookup is off; with prompt
+            // lookup enabled, defer the 1-token tail warm until MTP runs.
             if !req.mtp_blocked
                 && (self.lookup_warm_capacity(&spec, &req.sampling).is_none()
                     || req.decoder.has_constraint())
             {
                 let at = Instant::now();
-                self.mtp_warm(&spec, &[pending], &|| false, ExecutionPhase::Prefill)?;
+                self.mtp_warm(&spec, &[pending], &|| false, ExecutionPhase::Decode)?;
                 req.warm.tokens = req.input.len();
                 req.mtp.initial_warm_s += at.elapsed().as_secs_f64();
+            }
+            if req.limit > 1 {
+                let budget = req.limit.saturating_sub(1) as f64;
+                self.mtp_output_limit_ema = if self.mtp_output_limit_ema == 0. {
+                    budget
+                } else {
+                    self.mtp_output_limit_ema * 0.85 + budget * 0.15
+                };
+                if req.mtp.initial_warm_s > 0. {
+                    self.mtp_initial_warm_ema_s = if self.mtp_initial_warm_ema_s == 0. {
+                        req.mtp.initial_warm_s
+                    } else {
+                        self.mtp_initial_warm_ema_s * 0.85 + req.mtp.initial_warm_s * 0.15
+                    };
+                }
             }
         }
         req.mtp.committed_tokens = req.generated;
@@ -2059,6 +2074,7 @@ impl ModelRuntime {
                 {
                     return Ok(Work::MixedSpeculative(speculative));
                 }
+                joint.sort_unstable_by_key(|&(i, _)| (requests[i].prefilling, requests[i].slot));
                 return Ok(Work::Batch(joint));
             }
         }

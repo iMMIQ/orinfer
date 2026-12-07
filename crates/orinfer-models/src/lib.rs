@@ -7,6 +7,7 @@ mod nemotron_embed;
 mod packet;
 mod prefill;
 mod qwen3_5;
+mod qwen4;
 mod qwen_reranker;
 mod registry;
 mod request;

@@ -9,7 +9,7 @@ from kernels.shared.rows import row_count
 def save_gdn_factors(
     tokens: int, dynamic_rows: bool = False, key_heads: int = 16, value_heads: int = 48
 ):
-    if type(tokens) is not int or not 2 <= tokens <= 8:
+    if type(tokens) is not int or not 2 <= tokens <= 32:
         raise ValueError("Unsupported verification factor width")
 
     tokens = row_count(tokens, dynamic_rows)

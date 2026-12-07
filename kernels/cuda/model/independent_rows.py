@@ -32,7 +32,7 @@ def indirect_parameters(function, columns, operands, offsets=None):
     pointers = tir.decl_buffer((len(columns),), "uint64", name="Pointers")
     params, buffers, identities = [pointer_param], {pointer_param: pointers}, [None]
     aliases, data, bindings, flat = {}, {}, [], {}
-    column_params = []
+    column_params, removed_shapes = [], []
     for param in function.params:
         original = function.buffer_map.get(param)
         operand = (
@@ -74,6 +74,7 @@ def indirect_parameters(function, columns, operands, offsets=None):
         flat[original.data] = tir.decl_buffer(
             (math.prod(original.shape),), original.dtype, name=original.name + "_flat", data=pointer
         )
+        removed_shapes.extend([*original.shape, *original.strides])
 
     def indirect_buffer(buffer):
         if buffer not in aliases and buffer.data in data:
@@ -144,6 +145,31 @@ def indirect_parameters(function, columns, operands, offsets=None):
     body = tir.stmt_functor.ir_transform(body, None, root)
     params.extend(column_params)
     identities.extend(param.name for param in column_params)
+    remaining_vars = list(params)
+
+    def collect_remaining(node):
+        if isinstance(node, tir.Var) and all(not node.same_as(v) for v in remaining_vars):
+            remaining_vars.append(node)
+
+    for buf in buffers.values():
+        for expr in [*buf.shape, *buf.strides]:
+            tir.stmt_functor.post_order_visit(expr, collect_remaining)
+
+    preserved = []
+
+    def collect_removed(node):
+        if (
+            isinstance(node, tir.Var)
+            and node.dtype != "handle"
+            and all(not node.same_as(v) for v in remaining_vars)
+            and all(not node.same_as(v) for v in preserved)
+        ):
+            preserved.append(node)
+
+    for expr in removed_shapes:
+        tir.stmt_functor.post_order_visit(expr, collect_removed)
+    params.extend(preserved)
+    identities.extend(param.name for param in preserved)
     return tir.PrimFunc(params, body, function.ret_type, buffers, function.attrs), identities
 
 

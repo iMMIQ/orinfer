@@ -30,6 +30,12 @@ fn sampling_rows_skip_prefix(rows: &[SamplingRow<'_>]) -> &'static [&'static str
     }
 }
 
+pub(super) type SamplingBatchOutput = (
+    Vec<u32>,
+    Vec<Option<crate::sampling::Distribution>>,
+    Vec<u8>,
+);
+
 impl ModelRuntime {
     pub(super) fn gpu_sample_batch(
         &self,
@@ -213,22 +219,43 @@ impl ModelRuntime {
         batch: &orinfer_model_sdk::model::BatchedSampling,
         rows: &[SamplingRow<'_>],
     ) -> Result<Vec<Option<crate::sampling::Distribution>>> {
-        if rows.is_empty() || rows.len() > batch.capacity {
+        let want = vec![true; rows.len()];
+        let (_, shortlists, _) = self.gpu_sampling_rows_and_shortlists(batch, rows, &want, &[])?;
+        Ok(shortlists)
+    }
+
+    /// Run one unified GPU batched sampling pass over mixed ordinary/lookup rows
+    /// (`want_shortlist[i] == false`) and MTP shortlist rows (`want_shortlist[i] == true`),
+    /// packing arbitrary per-sequence control slices into the final pinned readback
+    /// synchronization.
+    pub(super) fn gpu_sampling_rows_and_shortlists(
+        &self,
+        batch: &orinfer_model_sdk::model::BatchedSampling,
+        rows: &[SamplingRow<'_>],
+        want_shortlist: &[bool],
+        sequence_slices: &[(usize, &str, usize)],
+    ) -> Result<SamplingBatchOutput> {
+        if rows.is_empty() || rows.len() > batch.capacity || want_shortlist.len() != rows.len() {
             return Err("Sampling rows exceed capacity".into());
         }
         let vocab = self.manifest.vocab;
-        let (Some(&counts_off), Some(&keys_off)) =
-            (batch.offsets.get("Counts"), batch.offsets.get("Keys"))
-        else {
-            return Ok(vec![None; rows.len()]);
+        let shortlist_offsets = match (batch.offsets.get("Counts"), batch.offsets.get("Keys")) {
+            (Some(&counts_off), Some(&keys_off)) if vocab > SHORTLIST + 1 => {
+                Some((counts_off, keys_off))
+            }
+            _ => None,
         };
-        if vocab <= SHORTLIST + 1 {
-            return Ok(vec![None; rows.len()]);
-        }
         const MAX_SCRATCH_CHUNK: usize = 20;
         let chunk_size = MAX_SCRATCH_CHUNK.min(batch.capacity);
+        let total_chunks = rows.len().div_ceil(chunk_size);
+        let mut samples = Vec::with_capacity(rows.len() * 2);
         let mut distributions = Vec::with_capacity(rows.len());
-        for chunk_rows in rows.chunks(chunk_size) {
+        let mut seq_raw = Vec::new();
+        for (chunk_idx, (chunk_rows, chunk_want)) in rows
+            .chunks(chunk_size)
+            .zip(want_shortlist.chunks(chunk_size))
+            .enumerate()
+        {
             self.execution.upload_scratch_rows(
                 &batch.pointers,
                 &batch.scratch,
@@ -258,39 +285,99 @@ impl ModelRuntime {
                 sampling_rows_skip_prefix(chunk_rows),
                 ExecutionPhase::Decode,
             )?;
-            let output = self.read_controls(&batch.output, chunk_rows.len() * 2)?;
+            let max_k = chunk_rows
+                .iter()
+                .zip(chunk_want)
+                .filter(|&(_, &want)| want)
+                .map(|(r, _)| r.options.top_k)
+                .max()
+                .unwrap_or(SHORTLIST_TOP_K)
+                .clamp(1, SHORTLIST_TOP_K);
+            let out_bytes = chunk_rows.len() * 8;
+            let ids_bytes = max_k * 4;
+            let pref_bytes = max_k * 8;
+            let shortlist_rows = if shortlist_offsets.is_some() {
+                chunk_want.iter().filter(|&&w| w).count()
+            } else {
+                0
+            };
+            let mut slices = Vec::with_capacity(1 + shortlist_rows * 3);
+            slices.push((batch.output.as_str(), 0usize, out_bytes));
+            if let Some((counts_off, keys_off)) = shortlist_offsets {
+                for (row, &want) in chunk_want.iter().enumerate() {
+                    if want {
+                        let base = row * batch.stride;
+                        slices.push((batch.scratch.as_str(), base + counts_off + SHORTLIST * 4, 8));
+                        slices.push((batch.scratch.as_str(), base + counts_off, ids_bytes));
+                        slices.push((batch.scratch.as_str(), base + keys_off, pref_bytes));
+                    }
+                }
+            }
+            let seq_req = if chunk_idx + 1 == total_chunks {
+                sequence_slices
+            } else {
+                &[]
+            };
+            let (packed, seq_bytes) = self
+                .execution
+                .read_buffer_and_sequence_regions(&slices, seq_req)?;
+            if chunk_idx + 1 == total_chunks {
+                seq_raw = seq_bytes;
+            }
             let mut stats = self.execution.batch_statistics();
             stats.sampling_packets += 1;
             stats.sampling_rows += chunk_rows.len();
             self.execution.set_batch_statistics(stats);
 
-            for (row, pair) in output.as_chunks::<2>().0.iter().enumerate() {
-                if pair[1] != 0 {
+            let out_raw = &packed[..out_bytes];
+            let mut chunk_samples: Vec<u32> = out_raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b))
+                .collect();
+            let needs_radix = chunk_samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(chunk_want)
+                .any(|(pair, &want)| !want && pair[1] == 2);
+            if needs_radix {
+                self.execution.submit_program_rows(
+                    "sampling_rows_fallback",
+                    chunk_rows.len(),
+                    ExecutionPhase::Decode,
+                )?;
+                chunk_samples = self.read_controls(&batch.output, chunk_rows.len() * 2)?;
+            }
+            samples.extend_from_slice(&chunk_samples);
+
+            let mut cursor = out_bytes;
+            for (row, &want) in chunk_want.iter().enumerate() {
+                if !want || shortlist_offsets.is_none() {
                     distributions.push(None);
                     continue;
                 }
-                let base = row * batch.stride;
-                let header = self.execution.read_ready_bytes_at(
-                    &batch.scratch,
-                    base + counts_off + SHORTLIST * 4,
-                    8,
-                )?;
+                let status =
+                    u32::from_le_bytes(out_raw[row * 8 + 4..row * 8 + 8].try_into().unwrap());
+                let header = &packed[cursor..cursor + 8];
+                cursor += 8;
+                let raw_ids_all = &packed[cursor..cursor + ids_bytes];
+                cursor += ids_bytes;
+                let raw_prefix_all = &packed[cursor..cursor + pref_bytes];
+                cursor += pref_bytes;
+                if status != 0 {
+                    distributions.push(None);
+                    continue;
+                }
                 let count = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
                 let magic = u32::from_le_bytes(header[4..8].try_into().unwrap());
-                if magic != SHORTLIST_MAGIC || count == 0 || count > SHORTLIST_TOP_K {
+                if magic != SHORTLIST_MAGIC || count == 0 || count > max_k {
                     distributions.push(None);
                     continue;
                 }
-                let raw_ids = self.execution.read_ready_bytes_at(
-                    &batch.scratch,
-                    base + counts_off,
-                    count * 4,
-                )?;
-                let raw_prefix = self.execution.read_ready_bytes_at(
-                    &batch.scratch,
-                    base + keys_off,
-                    count * 8,
-                )?;
+                let raw_ids = &raw_ids_all[..count * 4];
+                let raw_prefix = &raw_prefix_all[..count * 8];
                 let mut ids = Vec::with_capacity(count);
                 let mut valid = true;
                 for chunk in raw_ids.as_chunks::<4>().0 {
@@ -330,6 +417,6 @@ impl ModelRuntime {
                 )));
             }
         }
-        Ok(distributions)
+        Ok((samples, distributions, seq_raw))
     }
 }

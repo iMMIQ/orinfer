@@ -529,8 +529,12 @@ __device__ __forceinline__ void qsa_sort_keys(int* keys) {
                         Selected[row, i] = T.if_then_else(i < full * 4 + tail, i, -1)
                 for i, j in T.Parallel(512, 4):
                     if i < full:
-                        order = ranks[i] - 1 if flags[i] != 0 else chosen[0] + i - ranks[i]
-                        Selected[row, order * 4 + j] = i * 4 + j
+                        Selected[
+                            row,
+                            T.if_then_else(flags[i] != 0, ranks[i] - 1, chosen[0] + i - ranks[i])
+                            * 4
+                            + j,
+                        ] = i * 4 + j
             elif direct_blocks and full <= direct_blocks:
                 score = T.alloc_fragment((direct_blocks,), T.int32)
                 ranks = T.alloc_fragment((direct_blocks,), T.int32)
@@ -556,13 +560,12 @@ __device__ __forceinline__ void qsa_sort_keys(int* keys) {
                 for i in T.Parallel(3):
                     Selected[row, 2048 + i] = T.if_then_else(i < tail, full * 4 + i, -1)
                 for i, j in T.Parallel(direct_blocks, 4):
-                    equal_rank = ranks[i] // tie_stride
                     if score[i] > control[0]:
-                        output_block = ranks[i] % tie_stride - 1
-                        Selected[row, output_block * 4 + j] = i * 4 + j
-                    elif score[i] == control[0] and equal_rank <= control[1]:
-                        output_block = 512 - control[1] + equal_rank - 1
-                        Selected[row, output_block * 4 + j] = i * 4 + j
+                        Selected[row, (ranks[i] % tie_stride - 1) * 4 + j] = i * 4 + j
+                    elif score[i] == control[0] and ranks[i] // tie_stride <= control[1]:
+                        Selected[row, (512 - control[1] + ranks[i] // tie_stride - 1) * 4 + j] = (
+                            i * 4 + j
+                        )
             else:
                 for i in T.Parallel(width):
                     values[i] = Candidates[row, i // 512 * 1024 + i % 512]

@@ -128,6 +128,8 @@ pub struct Cost {
     overhead: f64,
     /// Extra cost when ordinary decode left the owner's draft state behind.
     pub transition_s: f64,
+    uncalibrated_cold_s: f64,
+    transition_from_cold_only: bool,
     pub last: usize,
 }
 impl Cost {
@@ -157,18 +159,37 @@ impl Cost {
         // preparation of an otherwise warm invocation belongs in steady cost.
         self.overhead = ema(self.overhead, extra);
         if !measurement.warm_ready {
-            // Before any hot sample, the observed round is a conservative
-            // upper bound on its transition. It must still price the next
-            // cold attempt; consecutive warm calibration pays no such cost.
-            let hot = if self.time.samples() > 0 {
-                self.time.mean()
+            // Before any hot sample, exclude one-time preparation (e.g. initial
+            // graph capture) and re-baseline once a steady hot sample arrives
+            // so cold-start verification time does not permanently inflate
+            // transition_s.
+            if self.time.samples() > 0 {
+                let hot = self.time.mean();
+                let sample = (measurement.seconds - hot).max(0.);
+                self.transition_s = if self.transition_from_cold_only {
+                    self.transition_from_cold_only = false;
+                    ema(0., sample)
+                } else {
+                    ema(self.transition_s, sample)
+                };
             } else {
-                0.
-            };
-            self.transition_s = ema(self.transition_s, (measurement.seconds - hot).max(0.));
+                let net = (measurement.seconds - measurement.preparation_s).max(0.);
+                self.uncalibrated_cold_s = if self.uncalibrated_cold_s == 0. {
+                    net
+                } else {
+                    ema(self.uncalibrated_cold_s, net)
+                };
+                self.transition_s = ema(self.transition_s, net);
+                self.transition_from_cold_only = true;
+            }
         }
         if measurement.is_steady() && measurement.tokens > 0 {
+            let had_samples = self.time.samples() > 0;
             self.time.observe(measurement.seconds);
+            if !had_samples && self.transition_from_cold_only {
+                let hot = self.time.mean();
+                self.transition_s = ema(0., (self.uncalibrated_cold_s - hot).max(0.));
+            }
         }
     }
 }

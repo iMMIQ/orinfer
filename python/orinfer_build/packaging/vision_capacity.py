@@ -16,7 +16,7 @@ from orinfer_build.packaging.publication import atomic_model, clone_model, load_
 def capacity_metadata(data, package, capacity):
     metadata = data["metadata"]
     vision = metadata.get("vision")
-    if not vision or data["architecture"] not in ("qwen3_5", "flash_next"):
+    if not vision or data["architecture"] not in ("qwen3_5", "flash_next", "qwen4"):
         raise ValueError("Expected a native Qwen image model")
     if (
         type(capacity) is not int

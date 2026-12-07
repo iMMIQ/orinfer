@@ -7,8 +7,8 @@ use std::time::Instant;
 
 // Count nodes as well as entries: a large batch graph has thousands of nodes.
 // Oversized plans retain direct execution rather than exceeding this budget.
-const BATCH_GRAPH_NODES: usize = 163_840;
-const BATCH_GRAPH_ENTRIES: usize = 160;
+const BATCH_GRAPH_NODES: usize = 262_144;
+const BATCH_GRAPH_ENTRIES: usize = 256;
 
 #[derive(Clone, Copy)]
 struct BatchOperations<'a> {
@@ -97,24 +97,33 @@ fn parallel_regions(
         }
         regions.push(indices);
     }
-    // Overlap batched ordinary-decoder state (`flash_decode_state/layer{L}/*`)
-    // on the main stream with disjoint verifying-owner private state ops
-    // (`causal_rows/verify/layer{L}/private/*`) on the side stream, joining
-    // before `flash_decode/layer{L}/post/*`.
+    // Overlap batched ordinary-decoder state (`flash_decode_state/layer{L}/*` or
+    // `qwen4_rows/state/layer{L}/*`, excluding layer1/ple/) on the main stream with
+    // disjoint verifying-owner private state ops on the side stream, joining before
+    // the corresponding `*/layer{L}/post/*`.
     let mut idx = 0;
     while idx < operations.len() {
-        let Some(layer) = (match &operations[idx].operation {
-            Operation::Kernel { name } => name
-                .strip_prefix("flash_decode_state/layer")
-                .and_then(|rest| rest.split('/').next())
-                .and_then(|n| n.parse::<usize>().ok()),
+        let Some((state_root, post_root, layer)) = (match &operations[idx].operation {
+            Operation::Kernel { name } => [
+                ("flash_decode_state/layer", "flash_decode/layer"),
+                ("qwen4_rows/state/layer", "qwen4_rows/layer"),
+            ]
+            .into_iter()
+            .find_map(|(sr, pr)| {
+                let rest = name.strip_prefix(sr)?;
+                let (num, tail) = rest.split_once('/')?;
+                if tail.starts_with("ple/") {
+                    return None;
+                }
+                Some((sr, pr, num.parse::<usize>().ok()?))
+            }),
             _ => None,
         }) else {
             idx += 1;
             continue;
         };
-        let state_prefix = format!("flash_decode_state/layer{layer}/");
-        let post_prefix = format!("flash_decode/layer{layer}/post/");
+        let state_prefix = format!("{state_root}{layer}/");
+        let post_prefix = format!("{post_root}{layer}/post/");
         let fork = idx;
         while idx < operations.len()
             && matches!(
@@ -534,6 +543,66 @@ impl Executor {
             )?;
         }
         Ok(values)
+    }
+    /// Read checked global/workspace buffer slices and per-sequence control slices
+    /// in one stream-ordered pinned DMA + synchronization.
+    pub(crate) fn read_buffer_and_sequence_regions(
+        &self,
+        slices: &[(&str, usize, usize)],
+        sequence_slices: &[(usize, &str, usize)],
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let mut regions = Vec::with_capacity(slices.len() + sequence_slices.len());
+        let mut buf_total = 0usize;
+        for &(name, offset, bytes) in slices {
+            let end = offset.checked_add(bytes).ok_or("Download range overflow")?;
+            if end > *self.sizes.get(name).ok_or("Unknown download buffer")? {
+                return Err("Download exceeds buffer".into());
+            }
+            self.ensure_workspace(name, end)?;
+            if self
+                .session
+                .virtual_buffers
+                .borrow()
+                .get(name)
+                .is_some_and(|b| end > b.mapped)
+            {
+                return Err("Download exceeds resident KV extent".into());
+            }
+            regions.push((self.pointers[name] + offset as u64, bytes));
+            buf_total = buf_total
+                .checked_add(bytes)
+                .ok_or("Batched readback size overflow")?;
+        }
+        let mut seq_total = 0usize;
+        for &(slot, name, bytes) in sequence_slices {
+            let arena = self
+                .sequences
+                .get(slot)
+                .filter(|s| s.leased && !s.quarantined)
+                .ok_or("Controls require a live leased arena")?;
+            if arena.sizes.get(name).is_none_or(|&n| n < bytes) {
+                return Err("Sequence control exceeds allocation".into());
+            }
+            let addr = *arena
+                .addresses
+                .get(name)
+                .ok_or("Missing sequence control")?;
+            regions.push((addr, bytes));
+            seq_total = seq_total
+                .checked_add(bytes)
+                .ok_or("Batched readback size overflow")?;
+        }
+        let total = buf_total
+            .checked_add(seq_total)
+            .ok_or("Batched readback size overflow")?;
+        let mut raw = vec![0u8; total];
+        self.session.transfers.borrow_mut().bulk_readback(
+            self.session.stream,
+            &regions,
+            &mut raw,
+        )?;
+        let seq_raw = raw.split_off(buf_total);
+        Ok((raw, seq_raw))
     }
     #[cfg(test)]
     pub(crate) fn private_buffer_sizes(&self) -> BTreeMap<String, usize> {
@@ -1373,6 +1442,66 @@ impl Executor {
                 },
             )]),
         })
+    }
+    /// Execute a program consisting solely of fixed sequence-local copies on
+    /// `slot` without activating or synchronizing the stream.
+    pub(crate) fn try_submit_sequence_copy_program(
+        &self,
+        slot: usize,
+        ops: &[crate::model::Operation],
+    ) -> Result<bool> {
+        let Some(arena) = self
+            .sequences
+            .get(slot)
+            .filter(|s| s.leased && !s.quarantined)
+        else {
+            return Ok(false);
+        };
+        let mut copies = Vec::with_capacity(ops.len());
+        for op in ops {
+            let crate::model::Operation::Copy {
+                source,
+                destination,
+                bytes,
+            } = op
+            else {
+                return Ok(false);
+            };
+            if self.sequence_strides.contains_key(source)
+                || self.sequence_strides.contains_key(destination)
+            {
+                return Ok(false);
+            }
+            let (Some(&src), Some(&dst)) = (
+                arena.addresses.get(source),
+                arena.addresses.get(destination),
+            ) else {
+                return Ok(false);
+            };
+            let (Some(&src_len), Some(&dst_len)) =
+                (arena.sizes.get(source), arena.sizes.get(destination))
+            else {
+                return Ok(false);
+            };
+            if *bytes > src_len || *bytes > dst_len {
+                return Ok(false);
+            }
+            copies.push((dst, src, *bytes));
+        }
+        for (dst, src, bytes) in copies {
+            if bytes == 0 {
+                continue;
+            }
+            // SAFETY: Fixed sequence-private buffers remain allocated while leased
+            // and bounds were checked against the arena sizes above.
+            unsafe {
+                check(
+                    sys::cuMemcpyDtoDAsync_v2(dst, src, bytes, self.session.stream),
+                    "sequence copy program",
+                )?;
+            }
+        }
+        Ok(true)
     }
     fn address(
         &self,

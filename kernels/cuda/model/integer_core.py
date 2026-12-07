@@ -39,7 +39,7 @@ def tile_coordinates(pid, rows, columns, group_m):
     return pid % rows, pid // rows
 
 
-def tensor_core_tiles(m, n, k, bm, bn, bk, *, tail_m=0, grouped=False, **options):
+def tensor_core_tiles(m, n, k, bm, bn, bk, *, tail_m=0, grouped=False, split_n=0, **options):
     """Use the same full-K arithmetic for large full tiles and smaller tails."""
     if (
         type(tail_m) is not int
@@ -47,9 +47,9 @@ def tensor_core_tiles(m, n, k, bm, bn, bk, *, tail_m=0, grouped=False, **options
         or (tail_m and (tail_m >= bm or bm % tail_m))
     ):
         raise ValueError("Invalid integer projection tail tile")
-    bulk = tensor_core(m, n, k, bm, bn, bk, grouped=grouped, **options)
+    bulk = tensor_core(m, n, k, bm, bn, bk, grouped=grouped, split_n=split_n, **options)
     if tail_m:
-        tail = tensor_core(m, n, k, tail_m, bn, bk, grouped=grouped, **options)
+        tail = tensor_core(m, n, k, tail_m, bn, bk, grouped=grouped, split_n=split_n, **options)
     tiles = T.ceildiv(m, bm)
 
     if grouped:
@@ -65,6 +65,20 @@ def tensor_core_tiles(m, n, k, bm, bn, bk, *, tail_m=0, grouped=False, **options
                 bulk(A, W, U, WS, US, AS, Out, by, bx, expert, first, count)
 
         return tiles, grouped_project
+
+    if split_n:
+
+        @T.macro
+        def split_project(A, W, U, WS, US, AS, Out1, Out2, by, bx):
+            if tail_m:
+                if (by + 1) * bm > m and m % bm <= tail_m:
+                    tail(A, W, U, WS, US, AS, Out1, Out2, by * (bm // tail_m), bx)
+                else:
+                    bulk(A, W, U, WS, US, AS, Out1, Out2, by, bx)
+            else:
+                bulk(A, W, U, WS, US, AS, Out1, Out2, by, bx)
+
+        return tiles, split_project
 
     @T.macro
     def project(A, W, U, WS, US, AS, Out, by, bx):
@@ -174,6 +188,7 @@ def tensor_core(
     packed_k=0,
     grouped=False,
     cache_scales=False,
+    split_n=0,
 ):
     if codec == "e8p_q4" and dual:
         raise ValueError("E8P-Q4 reserves the secondary operand for its shared basis")
@@ -181,6 +196,8 @@ def tensor_core(
         codec not in ("w8", "e8p_q4") or (codec == "e8p_q4" and packed_k != 128) or dual
     ):
         raise ValueError("Unsupported grouped integer operands")
+    if split_n and (dual or grouped or split_n <= 0 or split_n >= n or split_n % bn):
+        raise ValueError("Invalid split_n epilogue boundary")
     # A single-stage pipeline already waits for every copy. Preserve that
     # schedule instead of adding another wait/barrier to its hot K loop.
     load = weight_loader(
@@ -197,7 +214,7 @@ def tensor_core(
     left = codec != "w8"
 
     @T.macro
-    def core(A, W, U, WS, US, AS, Out, by, bx, expert, first, m):
+    def core(A, W, U, WS, US, AS, Out, Out2, by, bx, expert, first, m):
         a = T.alloc_shared((bm, bk), T.int8)
         w = T.alloc_shared((bn, bk), T.int8)
         acc = T.alloc_fragment((bn, bm) if left else (bm, bn), T.int32)
@@ -249,27 +266,69 @@ def tensor_core(
                     T.gemm(u, a, up, transpose_B=True)
                 else:
                     T.gemm(a, u, up, transpose_B=True)
-        for i, j in T.Parallel(bm, bn):
-            if by * bm + i < m and bx * bn + j < n:
-                if cache_scales:
-                    scale = weight_scales[j]
-                    token_scale = token_scales[i]
-                else:
-                    scale = WS[expert, bx * bn + j] if grouped else WS[bx * bn + j]
-                    token_scale = AS[first + by * bm + i]
-                value = rescale(acc[j, i] if left else acc[i, j], scale, token_scale)
-                if dual:
-                    other_scale = up_scales[j] if cache_scales else US[bx * bn + j]
-                    other = rescale(up[j, i] if left else up[i, j], other_scale, token_scale)
-                    Out[first + by * bm + i, bx * bn + j] = swiglu(value, other)
-                else:
-                    Out[first + by * bm + i, bx * bn + j] = value
+        if split_n:
+            if bx * bn < split_n:
+                for i, j in T.Parallel(bm, bn):
+                    if by * bm + i < m and bx * bn + j < split_n:
+                        if cache_scales:
+                            scale = weight_scales[j]
+                            token_scale = token_scales[i]
+                        else:
+                            scale = WS[bx * bn + j]
+                            token_scale = AS[first + by * bm + i]
+                        Out[first + by * bm + i, bx * bn + j] = rescale(
+                            acc[j, i] if left else acc[i, j], scale, token_scale
+                        )
+            else:
+                for i, j in T.Parallel(bm, bn):
+                    if by * bm + i < m and bx * bn + j < n:
+                        if cache_scales:
+                            scale = weight_scales[j]
+                            token_scale = token_scales[i]
+                        else:
+                            scale = WS[bx * bn + j]
+                            token_scale = AS[first + by * bm + i]
+                        Out2[first + by * bm + i, bx * bn - split_n + j] = rescale(
+                            acc[j, i] if left else acc[i, j], scale, token_scale
+                        )
+        else:
+            for i, j in T.Parallel(bm, bn):
+                if by * bm + i < m and bx * bn + j < n:
+                    if cache_scales:
+                        scale = weight_scales[j]
+                        token_scale = token_scales[i]
+                    else:
+                        scale = WS[expert, bx * bn + j] if grouped else WS[bx * bn + j]
+                        token_scale = AS[first + by * bm + i]
+                    value = rescale(acc[j, i] if left else acc[i, j], scale, token_scale)
+                    if dual:
+                        other_scale = up_scales[j] if cache_scales else US[bx * bn + j]
+                        other = rescale(up[j, i] if left else up[i, j], other_scale, token_scale)
+                        Out[first + by * bm + i, bx * bn + j] = swiglu(value, other)
+                    else:
+                        Out[first + by * bm + i, bx * bn + j] = value
+
+    if grouped:
+
+        @T.macro
+        def grouped_core(A, W, U, WS, US, AS, Out, by, bx, expert, first, m):
+            core(A, W, U, WS, US, AS, Out, Out, by, bx, expert, first, m)
+
+        return grouped_core
+
+    if split_n:
+
+        @T.macro
+        def split_project(A, W, U, WS, US, AS, Out1, Out2, by, bx):
+            core(A, W, U, WS, US, AS, Out1, Out2, by, bx, 0, 0, m)
+
+        return split_project
 
     @T.macro
     def project(A, W, U, WS, US, AS, Out, by, bx):
-        core(A, W, U, WS, US, AS, Out, by, bx, 0, 0, m)
+        core(A, W, U, WS, US, AS, Out, Out, by, bx, 0, 0, m)
 
-    return core if grouped else project
+    return project
 
 
 def dp4a(m, n, k, bm, bn, *, codec="w8", source="", dual=False, packed_k=0):

@@ -19,6 +19,7 @@ pub trait Adapter {
             .collect()
     }
     fn prefetch_inputs(&self, _tokens: &[u32], _history: &[u32]) {}
+    fn warm_inputs(&self) {}
     fn batch(&self, segments: &[BatchSegment], include_plan: bool) -> Result<packet::BatchPlan>;
     fn batch_operation(
         &self,

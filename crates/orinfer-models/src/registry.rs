@@ -26,6 +26,10 @@ const FACTORIES: &[Factory] = &[
         create: crate::flash_next::create,
     },
     Factory {
+        architecture: "qwen4",
+        create: crate::qwen4::create,
+    },
+    Factory {
         architecture: "qwen3_5",
         create: crate::qwen3_5::create,
     },

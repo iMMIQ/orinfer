@@ -3,8 +3,8 @@
 use super::{Result, check, ptr, sys};
 use std::ffi::c_void;
 
-pub(super) const UPLOAD_BYTES: usize = 256 << 10;
-const UPLOAD_SLOTS: usize = 16;
+pub(super) const UPLOAD_BYTES: usize = 1024 << 10;
+const UPLOAD_SLOTS: usize = 24;
 pub(super) const READBACK_BYTES: usize = 4096;
 
 #[derive(Default)]

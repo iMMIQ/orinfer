@@ -14,6 +14,7 @@ fn candidate(width: usize, expected_tokens: f64, prior_seconds: f64) -> Candidat
         width,
         expected_tokens,
         prior_seconds,
+        startup_s: 0.,
         remaining_tokens: 4096,
         warm_ready: true,
         review_acceptance: false,
@@ -451,6 +452,37 @@ fn concurrent_sampling_prefers_ordinary_only_after_calibrated_rejection() {
     // A genuinely profitable concurrent sampled selection resets the preference.
     let profitable = [candidate(2, 9.0, 0.06)];
     assert_eq!(c.choose(k, &profitable, 0.4), Some((2, false)));
+    assert!(!c.concurrent_sampling_prefers_ordinary());
+}
+
+#[test]
+fn amortized_startup_cost_rejects_short_unprofitable_concurrent_mtp() {
+    let mut c = Controller::default();
+    let k = Key {
+        sampling: true,
+        shared_work: true,
+        ..key(4)
+    };
+    normal(&mut c, k);
+    for _ in 0..4 {
+        hot(&mut c, k, 3, 0.058, 8);
+    }
+    // Marginally faster steady state (0.058/8.2 = 0.00707 < 0.00735) is rejected
+    // once amortized prefill MTP warm cost (+0.006s/round) is included.
+    let short_output = [Candidate {
+        startup_s: 0.006,
+        ..candidate(3, 8.2, 0.058)
+    }];
+    for _ in 0..8 {
+        assert_eq!(c.choose(k, &short_output, 0.4), None);
+    }
+    assert!(c.concurrent_sampling_prefers_ordinary());
+    // Long outputs amortize the same prefill warm cost to near zero and keep MTP active.
+    let long_output = [Candidate {
+        startup_s: 0.0002,
+        ..candidate(3, 8.2, 0.058)
+    }];
+    assert_eq!(c.choose(k, &long_output, 0.4), Some((3, false)));
     assert!(!c.concurrent_sampling_prefers_ordinary());
 }
 
@@ -996,4 +1028,36 @@ fn mixed_mtp_waits_for_a_standalone_decode_baseline() {
         c.choose(mixed, &[candidate(2, 8., 1.06)], 2.),
         Some((2, false))
     );
+}
+
+#[test]
+fn unwarmed_ordinary_fallback_does_not_trip_concurrent_sampling_streak() {
+    let mut c = Controller::default();
+    let k = Key {
+        sampling: true,
+        ..key(4)
+    };
+    for _ in 0..4 {
+        hot(&mut c, k, 1, 0.03, 4);
+    }
+    for _ in 0..4 {
+        hot(&mut c, k, 2, 0.04, 6);
+    }
+    let unwarmed = Candidate {
+        warm_ready: false,
+        ..candidate(2, 4.5, 0.04)
+    };
+    for _ in 0..12 {
+        assert_eq!(c.choose(k, &[unwarmed], 2.), None);
+    }
+    assert!(!c.concurrent_sampling_prefers_ordinary());
+
+    let warmed_slow = Candidate {
+        warm_ready: true,
+        ..candidate(2, 4.5, 0.04)
+    };
+    for _ in 0..8 {
+        assert_eq!(c.choose(k, &[warmed_slow], 2.), None);
+    }
+    assert!(c.concurrent_sampling_prefers_ordinary());
 }

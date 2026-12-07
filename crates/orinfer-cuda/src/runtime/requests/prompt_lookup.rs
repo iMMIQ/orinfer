@@ -8,6 +8,8 @@ const MAX_MATCH: usize = 16;
 const SAMPLED_CONTEXT: usize = 4;
 const WINDOW: usize = 16384;
 const COOLDOWN: usize = 5;
+const SAMPLED_COOLDOWN: usize = 1;
+const SAMPLED_COLD_CONTEXT: usize = 4;
 
 #[derive(Default)]
 pub(super) struct PromptLookup {
@@ -18,7 +20,7 @@ pub(super) struct PromptLookup {
     indexed: usize,
     misses: usize,
     cooldown: usize,
-    last_accepted: usize,
+    hot: bool,
     streak: usize,
 }
 
@@ -35,7 +37,8 @@ impl PromptLookup {
     }
 
     /// Returns `(proposal, matched_len, recommended_width)` using strictly
-    /// request-local high-yield 4-gram and skip-4 matches (`W=8`).
+    /// request-local matches, escalating verify width on proven exact-copy
+    /// streaks (`8 -> 13 -> 24`).
     pub fn propose_confident_ranked(
         &mut self,
         history: &[u32],
@@ -45,21 +48,28 @@ impl PromptLookup {
             return None;
         }
         self.index_history(history);
-        if history.len() < self.cooldown {
-            return None;
-        }
-        let (end, matched) = self.find(history, count, SAMPLED_CONTEXT, true)?;
+        let minimum = if self.hot || self.streak > 0 {
+            SAMPLED_CONTEXT
+        } else {
+            SAMPLED_COLD_CONTEXT
+        };
+        let (end, matched) = self.find(history, count, minimum, true)?;
         let period = history.len() - end;
         let tokens = if period >= count {
             history[end..end + count].to_vec()
         } else {
             (0..count).map(|k| history[end + (k % period)]).collect()
         };
-        Some((tokens, matched, 8usize))
+        let desired_width = match self.streak {
+            0 => 8,
+            1 => 13,
+            _ => 24,
+        };
+        Some((tokens, matched, desired_width))
     }
 
     pub fn is_hot(&self) -> bool {
-        self.last_accepted >= 3
+        self.hot
     }
 
     pub fn streak(&self) -> usize {
@@ -226,7 +236,9 @@ impl PromptLookup {
                     }
                 }
             }
-            if let Some((end, _)) = best_skip {
+            if let Some((end, left)) = best_skip
+                && left >= 1
+            {
                 return Some((end, 3));
             }
         }
@@ -234,18 +246,34 @@ impl PromptLookup {
     }
 
     pub fn observe(&mut self, accepted: usize, proposed: usize, progress: usize) {
-        self.last_accepted = accepted;
-        if proposed > 0 && accepted == proposed {
-            self.streak = self.streak.saturating_add(1).min(2);
+        self.observe_with_cooldown(accepted, proposed, progress, COOLDOWN);
+    }
+
+    pub fn observe_sampled(&mut self, accepted: usize, proposed: usize, progress: usize) {
+        self.observe_with_cooldown(accepted, proposed, progress, SAMPLED_COOLDOWN);
+    }
+
+    fn observe_with_cooldown(
+        &mut self,
+        accepted: usize,
+        proposed: usize,
+        progress: usize,
+        cooldown: usize,
+    ) {
+        self.hot = accepted >= 3;
+        if (proposed >= 6 && accepted == proposed) || (proposed >= 12 && accepted >= 10) {
+            self.streak = self.streak.saturating_add(1).min(3);
         } else if accepted * 2 < proposed {
             self.streak = 0;
+        } else if proposed >= 12 && accepted < 10 {
+            self.streak = self.streak.min(1);
         }
-        if accepted >= 2 || (accepted > 0 && accepted * 2 >= proposed) {
+        if accepted >= 3 || (accepted > 0 && accepted * 2 >= proposed) {
             self.misses = 0;
         } else {
             self.misses += if accepted == 0 { 2 } else { 1 };
             if self.misses >= 3 {
-                self.cooldown = progress.saturating_add(COOLDOWN);
+                self.cooldown = progress.saturating_add(cooldown);
                 self.misses = 0;
             }
         }
@@ -346,5 +374,31 @@ mod tests {
         lookup.observe(0, 7, history.len());
         lookup.observe(0, 7, history.len());
         assert!(!lookup.available(&history, 3));
+    }
+
+    #[test]
+    fn sampled_ladder_escalates_on_streaks_and_resets() {
+        let mut history: Vec<u32> = (1..=40).collect();
+        history.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7]);
+        let mut lookup = PromptLookup::default();
+        let (proposal, matched, width) = lookup.propose_confident_ranked(&history, 23).unwrap();
+        assert_eq!(matched, 7);
+        assert_eq!(width, 8);
+        assert_eq!(proposal.len(), 23);
+
+        lookup.observe_sampled(7, 7, history.len() + 8);
+        assert_eq!(lookup.streak(), 1);
+        let (_, _, width2) = lookup.propose_confident_ranked(&history, 23).unwrap();
+        assert_eq!(width2, 13);
+
+        lookup.observe_sampled(12, 12, history.len() + 21);
+        assert_eq!(lookup.streak(), 2);
+        let (_, _, width3) = lookup.propose_confident_ranked(&history, 23).unwrap();
+        assert_eq!(width3, 24);
+
+        lookup.reset_streak();
+        assert_eq!(lookup.streak(), 0);
+        let (_, _, width4) = lookup.propose_confident_ranked(&history, 23).unwrap();
+        assert_eq!(width4, 8);
     }
 }

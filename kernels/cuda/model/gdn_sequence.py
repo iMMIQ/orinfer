@@ -35,7 +35,7 @@ def _gdn_sequence(
     HK, HV = key_heads, value_heads
     if min(HK, HV) <= 0 or HV % HK:
         raise ValueError("Invalid GDN head geometry")
-    assert 1 <= tokens <= (4096 if in_place else 16) and q_scale > 0
+    assert 1 <= tokens <= (4096 if in_place else 32) and q_scale > 0
     assert value_tile in (16, 32, 64, 128) and threads in (32, 64, 128, 256)
     assert not (compact and in_place)
     if type(shared_state) is not bool or (shared_state and not in_place):
@@ -294,7 +294,7 @@ def gdn_commit(
     HK, HV = key_heads, value_heads
     if min(HK, HV) <= 0 or HV % HK:
         raise ValueError("Invalid GDN head geometry")
-    assert 1 <= tokens <= 8 and value_tile in (16, 32, 64, 128)
+    assert 1 <= tokens <= 32 and value_tile in (16, 32, 64, 128)
 
     replay = rank_one(value_tile)
     tokens = row_count(tokens, dynamic_rows)
@@ -329,7 +329,7 @@ def gdn_commit_controlled(tokens=8, value_tile=16, key_heads=16, value_heads=48)
     verification widths without specializing their computation.
     """
     HK, HV = key_heads, value_heads
-    if not 1 <= tokens <= 8 or HK <= 0 or HV % HK:
+    if not 1 <= tokens <= 32 or HK <= 0 or HV % HK:
         raise ValueError("Invalid controlled GDN commit geometry")
     replay = rank_one(value_tile, staged=True)
 

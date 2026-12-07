@@ -65,7 +65,14 @@ def config_signature(config):
 
         return signature(config)
     text = config.get("text_config", config)
-    family = "qwen3_asr" if config.get("model_type") == "qwen3_asr" else "qwen3_5"
+    model_type = config.get("model_type")
+    family = (
+        "qwen3_asr"
+        if model_type == "qwen3_asr"
+        else "qwen4"
+        if model_type in ("qwen4_moe", "qwen4_moe_text")
+        else "qwen3_5"
+    )
     return {
         **({"audio": config["audio_config"]} if family == "qwen3_asr" else {}),
         "text": {k: text[k] for k in CONTRACT["families"][family]["text_keys"] if k in text},

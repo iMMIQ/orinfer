@@ -45,7 +45,8 @@ def build(b):
     resource_changes = {}
     for name, recipe in list(b.aot.recipes.items()):
         if not getattr(b, "generic_packets", False) and (
-            not name.startswith("qwen_rows/") or any(s in name for s in ("/vision/", "/audio/"))
+            not name.startswith(("qwen_rows/", "qwen4_rows/"))
+            or any(s in name for s in ("/vision/", "/audio/"))
         ):
             continue
         key, make, _, rows, dynamic, divisor, multiplier = recipe

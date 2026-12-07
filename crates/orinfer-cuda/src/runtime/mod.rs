@@ -47,9 +47,10 @@ pub struct ModelRuntime {
     iteration_costs: std::collections::BTreeMap<requests::cost::Key, requests::cost::Sample>,
     prefill_alternative: Option<requests::cost::Alternative>,
     mtp_seconds_per_draft: f64,
+    mtp_initial_warm_ema_s: f64,
+    mtp_output_limit_ema: f64,
     dynamic_speculation: requests::speculation::control::Controller,
     prompt_lookup: bool,
-    concurrent_sampled_lookup_rounds: usize,
     sampled_lookup_costs: std::collections::BTreeMap<(usize, usize), crate::scheduler::Timing>,
     startup_costs: std::collections::BTreeMap<(usize, usize, bool), crate::scheduler::Estimate>,
     batch_plans: crate::batch_plan::BatchPlanCache,
@@ -95,6 +96,7 @@ impl ModelRuntime {
         let preload = startup::kernels(&prepared.plan, prepared.execution_model.as_ref())?;
         let indirect_packets = prepared.plan.packet_table().is_some();
         let (execution, mut stats) = Executor::load(&prepared, options, &preload)?;
+        prepared.execution_model.warm_inputs();
         stats.load_to_ready_s = started.elapsed().as_secs_f64();
         eprintln!(
             "MODEL READY after {:.3}s; verify_weights={}",
@@ -130,6 +132,16 @@ impl ModelRuntime {
                 buffer_uploads.insert(buffer.name.clone(), bytes);
             }
         }
+        let mtp_seconds_per_draft = if prepared
+            .plan
+            .mtp
+            .as_ref()
+            .is_some_and(|s| !s.batch_draft_profiles.is_empty())
+        {
+            0.010
+        } else {
+            0.055
+        };
         Ok(Self {
             frontend_assets: prepared.frontend_assets,
             manifest: prepared.plan,
@@ -156,10 +168,11 @@ impl ModelRuntime {
             decode_turn: false,
             iteration_costs: Default::default(),
             prefill_alternative: None,
-            mtp_seconds_per_draft: 0.055,
+            mtp_seconds_per_draft,
+            mtp_initial_warm_ema_s: 0.0,
+            mtp_output_limit_ema: 0.0,
             dynamic_speculation: Default::default(),
             prompt_lookup: options.prompt_lookup,
-            concurrent_sampled_lookup_rounds: 0,
             sampled_lookup_costs: Default::default(),
             startup_costs: Default::default(),
             batch_plans: crate::batch_plan::BatchPlanCache::new(
