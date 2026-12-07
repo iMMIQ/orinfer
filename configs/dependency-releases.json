@@ -3,8 +3,8 @@
   "minimum_age_days": 7,
   "files": {
     ".github/workflows/check.yml": "2393985d35585065a42c0d221f5b3c87d8c7ba4462e740fe97e50ffd52e6aaf6",
-    "Cargo.lock": "4f5f9a4497746995cc430bbf63fb95a0938a537457ce798c1c0d89980d70ee78",
-    "Cargo.toml": "f957da80e47787606e5cc02d081e8642ff6178fb0ed4bbec6a91519244fec155",
+    "Cargo.lock": "4f677fb2424ffb517f605816c6c3cdf85b5893aa6eb35f112847240306cfdb62",
+    "Cargo.toml": "2068bfda42b4d1182d75a2065e0c288ac088d7020775ca283b4e8b8d1c736d76",
     "crates/orinfer-api/Cargo.toml": "54108016dc7424864c37ece062d59decb3ef0fa3cd7d200c156357ab07cbd7f9",
     "crates/orinfer-ascend/Cargo.toml": "f54ebffb272a6490138b286b023c5c6e2d7cf8437a5cd6fef1f62e42dd23e5d4",
     "crates/orinfer-cli/Cargo.toml": "9ec462457778adb10c3a67fcf0c3964864b1b1994161e8bfb5ef3d1808461344",
@@ -13,14 +13,14 @@
     "crates/orinfer-engine/Cargo.toml": "a56b5ebe2a3873fb324bd990189369ee9baba226ab1c99f90c28dad48d04ccb8",
     "crates/orinfer-model-sdk/Cargo.toml": "323944334f5b805b04a56e63d4fd87cb9d3b95a7d3099611a0f6656a90c8b086",
     "crates/orinfer-models/Cargo.toml": "a6350bd3f1b4e68c7e11d5c58ce85dab3f454210e272b9b2c7dc8064ecf79615",
-    "pyproject.toml": "8f540f1f4a80ddf7ef9de003a7da65b7e25ea7b3cfdbd3ac44699b4d7cb63faf",
+    "pyproject.toml": "6700df456ac8fbf47e0550a01a8865cc4b425d5efaf454ddb9b00b6319cc1a31",
     "rust-toolchain.toml": "2005a6440b4cf56de43085410f26315d73dece6d34a6d32920669f65f33062c4",
     "tools/build/jetson_wheels.json": "435e70191f25563446812566da873e69200bd0471958b0adaa021026fc5ab4b4",
     "tools/environments/ascend/Dockerfile": "bd7f5808824f17306b0bfc3752bd658610fce22126aa8ee151c44952a131b5ca",
     "tools/environments/ascend/run.sh": "7224e8691b1c9ea554b5ff1f8c804199b041704161fcc690879b7ed498fff37c",
-    "tools/environments/cuda/pyproject.toml": "a911e37bca10b378a1127610475f0951f7456080c12089e6227ca33739d5cea9",
-    "tools/environments/cuda/uv.lock": "120012056eb5c8dd0cd250a107391772a5dc98695eac65ca1e2c750032e30a06",
-    "uv.lock": "ea1f2af6e4b2118ef7fb7a998a26b29e4541d89fd510f774ea564d9a4fafbb78"
+    "tools/environments/cuda/pyproject.toml": "de4dbf2db62acded29e8462ed53c0fe951ac1c774f24b34fee00c2e91530c669",
+    "tools/environments/cuda/uv.lock": "cbd7f185b142d0b2d825fc85b353b26c96d9bdfcdf88fc1d032ab79905561b82",
+    "uv.lock": "450874ea3e30ad2aed59b8919b9fb6551ed5e71603e7ec8626418b86e09ee8ea"
   },
   "releases": {
     "action/actions/cache@v5.1.0": {

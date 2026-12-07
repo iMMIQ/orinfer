@@ -19,8 +19,9 @@ This page records current end-to-end performance baselines on **Jetson AGX Orin 
 | **Index-Translate-35B-A3B** | 68 → 124 → **133** | 8 → 16 → **17** | 28.4 → 52.8 → **59.7** | 94.0 → 33.4 → **16.9** | 0.72 / 2.29 |
 | **Qwen3.8-Flash-Next** | 72 → 86 → 93 → **102** | 8 → 12 → 12 → **12** | 32.3 → 39.8 → 41.6 → **46.5** | 1.6 → 1.1 → 1.1 → **1.0** | 1.00 / 4.08 |
 | **Qwen3.8-Flash-Next** *(throughput)* | 92 → 93 → 100 → **102–105** | 12 → 12 → 12 → **13** | 41.5 → 41.8 → 44.9 → **46.3–48.1** | 2.1 → 1.6 → 1.4 → **1.2–1.4** | 0.80 / 3.29 |
+| **Qwen4-35B-A3B** *(v0.5.2, E8P Q4A8-HQ)* | **203–205** | **28** | **88.7–90.0** | **4.5** | **0.50 / 1.74** |
 
-- **Notes**: Prefix cache hit rates reached **77.9%–79.7%** across all six models (`79.2%–79.3%` on Flash-Next v0.4.1 with digest `28040d50`). Output TPS includes queuing, prefill, generation, and HTTP/SSE over the profiling window (total wall minus warmup). Zero CUDA/runtime errors, panics, or OOMs across all runs.
+- **Notes**: Prefix cache hit rates reached **77.7%–79.7%** across all models (`77.7%–77.8%` on Qwen4-35B-A3B v0.5.2 with digest `088ac24d`, `79.2%–79.3%` on Flash-Next v0.4.1 with digest `28040d50`). Output TPS includes queuing, prefill, generation, and HTTP/SSE over the profiling window (total wall minus warmup). Zero CUDA/runtime errors, panics, or OOMs across all runs.
 
 ### Reproduce
 
