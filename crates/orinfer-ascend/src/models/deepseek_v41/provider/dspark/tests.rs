@@ -236,6 +236,12 @@ fn block_draft_matches_target_with_prefix_restore_and_cancellation() {
         temperature: 0.,
         ..Default::default()
     };
+    assert!(
+        runtime
+            .generate(&[], 4, &options, || false, |_| true)
+            .is_err(),
+        "empty prompt must fail before entering generation loop"
+    );
     let mut expected = None;
     let mut reports = vec![];
     for drafts in [0, maximum, 0, maximum] {
@@ -368,15 +374,93 @@ fn block_draft_matches_target_with_prefix_restore_and_cancellation() {
             owners,
         )
         .unwrap();
+        let full_logits = matches!(keep, 1 | 4 | 5 | 8 | 16);
         let (outputs, _, _) = runtime
             .team
-            .forward(next, vec![vec![expected[keep]]], false)
+            .forward(next.clone(), vec![vec![expected[keep]]], full_logits)
             .unwrap();
         assert_eq!(
             outputs[0].token,
             expected[keep + 1],
             "accepted prefix {keep}"
         );
+        if full_logits {
+            let strict = std::env::var("HCCL_DETERMINISTIC").as_deref() == Ok("strict");
+            let rolled = &outputs[0];
+            runtime
+                .team
+                .exchange(Command::Restore {
+                    owner: slot,
+                    snapshot: 1_000_128,
+                })
+                .unwrap();
+            let short_verify = Layout::verification(
+                vec![BatchSegment { slot, tokens: keep }],
+                runtime.team.rows,
+                owners,
+            )
+            .unwrap();
+            runtime
+                .team
+                .forward(short_verify, vec![expected[..keep].to_vec()], false)
+                .unwrap();
+            let (short_next, _, _) = runtime
+                .team
+                .forward(next.clone(), vec![vec![expected[keep]]], true)
+                .unwrap();
+            runtime
+                .team
+                .exchange(Command::Restore {
+                    owner: slot,
+                    snapshot: 1_000_128,
+                })
+                .unwrap();
+            for &token in &expected[..keep] {
+                runtime
+                    .team
+                    .forward(next.clone(), vec![vec![token]], false)
+                    .unwrap();
+            }
+            let (serial, _, _) = runtime
+                .team
+                .forward(next, vec![vec![expected[keep]]], true)
+                .unwrap();
+            assert_eq!(
+                serial[0].token,
+                expected[keep + 1],
+                "serial single-token decode keep={keep}"
+            );
+            assert_eq!(
+                short_next[0].token,
+                expected[keep + 1],
+                "short verification keep={keep}"
+            );
+            let max_diff = |a: &[f32], b: &[f32]| {
+                a.iter()
+                    .zip(b)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max)
+            };
+            let serial_vs_short = max_diff(&serial[0].logits, &short_next[0].logits);
+            let short_vs_rolled = max_diff(&short_next[0].logits, &rolled.logits);
+            eprintln!(
+                "DSPARK_DIFF keep={keep} ref={} serial={} short={} rolled={} serial_vs_short_max_abs={serial_vs_short} short_vs_rolled_max_abs={short_vs_rolled}",
+                expected[keep + 1],
+                serial[0].token,
+                short_next[0].token,
+                rolled.token
+            );
+            if strict {
+                assert_eq!(
+                    serial[0].logits, short_next[0].logits,
+                    "serial vs short logits differ at keep={keep} (max_abs={serial_vs_short})"
+                );
+                assert_eq!(
+                    short_next[0].logits, rolled.logits,
+                    "short vs rolled logits differ at keep={keep} (max_abs={short_vs_rolled})"
+                );
+            }
+        }
     }
     runtime.team.exchange(Command::Evict(1_000_128)).unwrap();
     runtime.finish_request(&mut request, false).unwrap();

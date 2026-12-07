@@ -398,3 +398,53 @@ fn large_qwen_xml_and_json_calls_stream_incrementally_across_chunks() {
         assert_eq!(parsed["limit"], 42);
     }
 }
+#[test]
+fn stop_inside_qwen_tool_call_and_structured_json_is_independent_of_chunking() {
+    let cases = [
+        (
+            false,
+            "<tool_call><function=read><parameter=path>beforeSTOPafter</parameter></function></tool_call>",
+        ),
+        (
+            false,
+            r#"<tool_call>{"name":"read","arguments":{"path":"beforeSTOPafter"}}</tool_call>"#,
+        ),
+        (true, r#"{"text":"<think>beforeSTOPafter</think>"}"#),
+    ];
+    for (structured, raw) in cases {
+        let run = |chunks: &[&str]| {
+            let mut p = Output::new(false, tools(), vec!["STOP".into()], "stop");
+            p.structured_json(structured);
+            let mut deltas = vec![];
+            for chunk in chunks {
+                deltas.extend(p.push(chunk, false).unwrap());
+            }
+            deltas.extend(p.finish(false, &json!("auto"), true).unwrap());
+            let streamed_args = deltas
+                .iter()
+                .flat_map(|d| d["tool_calls"].as_array().into_iter().flatten())
+                .filter_map(|c| c["function"]["arguments"].as_str())
+                .collect::<String>();
+            let streamed_content = deltas
+                .iter()
+                .filter_map(|d| d["content"].as_str())
+                .collect::<String>();
+            (p, streamed_args, streamed_content)
+        };
+        let (whole, whole_args, whole_content) = run(&[raw]);
+        assert!(whole.stopped);
+        for split in (0..=raw.len()).filter(|&n| raw.is_char_boundary(n)) {
+            let (part, args, content) = run(&[&raw[..split], &raw[split..]]);
+            assert_eq!(part.stopped, whole.stopped, "split={split} raw={raw}");
+            assert_eq!(
+                part.finish_reason(false),
+                whole.finish_reason(false),
+                "split={split} raw={raw}"
+            );
+            assert_eq!(part.calls, whole.calls, "split={split} raw={raw}");
+            assert_eq!(part.content, whole.content, "split={split} raw={raw}");
+            assert_eq!(args, whole_args, "split={split} raw={raw}");
+            assert_eq!(content, whole_content, "split={split} raw={raw}");
+        }
+    }
+}

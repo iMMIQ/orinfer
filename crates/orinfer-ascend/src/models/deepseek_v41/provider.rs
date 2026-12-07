@@ -678,32 +678,38 @@ impl Runtime {
         self.producer_pad_slot = Some(slot);
         Ok(Some(slot))
     }
+    fn validate_input(
+        &self,
+        input_tokens: &[u32],
+        images: &[crate::vision::ImageInput],
+        audios: &[crate::audio::AudioInput],
+        max_new_tokens: usize,
+        sampling: &crate::sampling::Options,
+    ) -> Result<usize> {
+        validate_input_contract(
+            input_tokens,
+            images,
+            audios,
+            max_new_tokens,
+            sampling,
+            self.vision(),
+            self.max_context(),
+            self.vocab(),
+        )
+    }
     pub fn can_admit_borrowed(
         &mut self,
         input: &crate::model::AdmissionInput<'_>,
         options: &scheduler::Options,
     ) -> Result<bool> {
         self.reap()?;
-        self.require_text(input.images, input.audios)?;
-        if let Some(vision) = self.vision() {
-            vision.image_spans(input.input_tokens, input.images)?;
-        }
-        input.sampling.validate()?;
-        let total_tokens = input
-            .input_tokens
-            .len()
-            .checked_add(input.max_new_tokens)
-            .ok_or("Owner token budget overflow")?;
-        if input.input_tokens.is_empty()
-            || input.max_new_tokens == 0
-            || total_tokens > self.max_context()
-            || input
-                .input_tokens
-                .iter()
-                .any(|&id| id as usize >= self.vocab())
-        {
-            return Err("A2 request exceeds token/context contract".into());
-        }
+        let total_tokens = self.validate_input(
+            input.input_tokens,
+            input.images,
+            input.audios,
+            input.max_new_tokens,
+            input.sampling,
+        )?;
         if self.active.len()
             >= options
                 .max_active
@@ -802,7 +808,13 @@ impl Runtime {
         }
         self.reap()?;
         let reap_s = started.elapsed().as_secs_f64();
-        self.require_text(&input.images, &input.audios)?;
+        let total_tokens = self.validate_input(
+            &input.input_tokens,
+            &input.images,
+            &input.audios,
+            input.max_new_tokens,
+            &input.sampling,
+        )?;
         let media = Media::images(&input.input_tokens, &input.images, self.vision())?;
         // Prefer pooled non-zero slots in round-robin order so short requests
         // reuse idle owner arenas without slot-0 full-session syncs or hotspots.
@@ -884,15 +896,10 @@ impl Runtime {
             self.pending_images(&input.input_tokens, input.images, offset, &media)?;
         let mut admit_s = 0.;
         if resident {
-            let limit = input
-                .input_tokens
-                .len()
-                .checked_add(input.max_new_tokens)
-                .ok_or("Owner token budget overflow")?;
             let at = Instant::now();
             self.team.start_owner(
                 slot,
-                limit,
+                total_tokens,
                 snapshot_id.map(|(_, sid)| sid),
                 snapshot_id.is_some_and(|(host_tier, _)| host_tier),
             )?;
@@ -1643,18 +1650,33 @@ impl Runtime {
         limit: usize,
         options: &crate::sampling::Options,
         cancelled: impl Fn() -> bool,
+        emit: impl FnMut(u32) -> bool,
+    ) -> Result<usize> {
+        self.generate_with_images(input, &[], limit, options, cancelled, emit)
+    }
+    pub fn generate_visual(
+        &mut self,
+        input: &[u32],
+        images: &[crate::vision::ImageInput],
+        limit: usize,
+        options: &crate::sampling::Options,
+        cancelled: impl Fn() -> bool,
+        emit: impl FnMut(u32) -> bool,
+    ) -> Result<usize> {
+        self.generate_with_images(input, images, limit, options, cancelled, emit)
+    }
+    fn generate_with_images(
+        &mut self,
+        input: &[u32],
+        images: &[crate::vision::ImageInput],
+        limit: usize,
+        options: &crate::sampling::Options,
+        cancelled: impl Fn() -> bool,
         mut emit: impl FnMut(u32) -> bool,
     ) -> Result<usize> {
         let hints = std::mem::take(&mut self.hints);
         let mut request = self.start_request(
-            GenerationInput {
-                input_tokens: input.to_vec(),
-                images: vec![],
-                audios: vec![],
-                max_new_tokens: limit,
-                sampling: options.clone(),
-                prefix_hints: hints,
-            },
+            generation_input(input, images, limit, options, hints),
             &cancelled,
         )?;
         let mut delivered = 0;
@@ -1684,17 +1706,54 @@ impl Runtime {
             (Err(e), _) | (_, Err(e)) => Err(e),
         }
     }
-    pub fn generate_visual(
-        &mut self,
-        input: &[u32],
-        images: &[crate::vision::ImageInput],
-        limit: usize,
-        options: &crate::sampling::Options,
-        cancelled: impl Fn() -> bool,
-        emit: impl FnMut(u32) -> bool,
-    ) -> Result<usize> {
-        self.require_text(images, &[])?;
-        self.generate(input, limit, options, cancelled, emit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_input_contract(
+    input_tokens: &[u32],
+    images: &[crate::vision::ImageInput],
+    audios: &[crate::audio::AudioInput],
+    max_new_tokens: usize,
+    sampling: &crate::sampling::Options,
+    vision: Option<&crate::vision::VisionSpec>,
+    max_context: usize,
+    vocab: usize,
+) -> Result<usize> {
+    if !audios.is_empty() || !images.is_empty() && vision.is_none() {
+        return Err("A2 package has no adapter for the supplied media".into());
+    }
+    if let Some(vision) = vision {
+        vision.image_spans(input_tokens, images)?;
+    }
+    sampling.validate()?;
+    let total_tokens = input_tokens
+        .len()
+        .checked_add(max_new_tokens)
+        .ok_or("Owner token budget overflow")?;
+    if input_tokens.is_empty()
+        || max_new_tokens == 0
+        || total_tokens > max_context
+        || input_tokens.iter().any(|&id| id as usize >= vocab)
+    {
+        return Err("A2 request exceeds token/context contract".into());
+    }
+    Ok(total_tokens)
+}
+
+fn generation_input(
+    input: &[u32],
+    images: &[crate::vision::ImageInput],
+    limit: usize,
+    options: &crate::sampling::Options,
+    prefix_hints: Vec<usize>,
+) -> GenerationInput {
+    GenerationInput {
+        input_tokens: input.to_vec(),
+        images: images.to_vec(),
+        audios: vec![],
+        max_new_tokens: limit,
+        sampling: options.clone(),
+        prefix_hints,
     }
 }
 

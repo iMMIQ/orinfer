@@ -119,6 +119,19 @@ fn find_marker(input: &str, controls: Controls<'_>, marker: &str) -> Option<usiz
         .map(|(at, _)| at)
         .find(|&at| marker_at(controls, at, marker))
 }
+fn suffix_hold<'a>(input: &str, needles: impl IntoIterator<Item = &'a str>) -> usize {
+    needles
+        .into_iter()
+        .flat_map(|s| {
+            (1..s.len())
+                .filter(|&n| s.is_char_boundary(n))
+                .map(move |n| &s[..n])
+        })
+        .filter(|prefix| input.ends_with(prefix))
+        .map(str::len)
+        .max()
+        .unwrap_or(0)
+}
 
 pub struct Output {
     format: ToolFormat,
@@ -244,6 +257,19 @@ impl Output {
                 self.pending.clear();
                 break;
             }
+            let stop = self
+                .stops
+                .iter()
+                .filter_map(|s| self.pending.find(s).map(|at| (at, s.len())))
+                .min_by_key(|x| x.0);
+            let stop_limit = match stop {
+                Some((at, _)) => at,
+                None if final_chunk => self.pending.len(),
+                None => {
+                    self.pending.len()
+                        - suffix_hold(&self.pending, self.stops.iter().map(String::as_str))
+                }
+            };
             // Once a constrained JSON body starts, all tags inside its strings
             // are data. Thinking and tool envelopes are parsed before that body.
             if self.structured
@@ -252,18 +278,18 @@ impl Output {
                 && (self.json_started || self.pending.trim_start().starts_with(|c: char| c != '<'))
             {
                 self.json_started = true;
-                let text = self.pending.clone();
+                let text = self.pending[..stop_limit].to_owned();
                 self.emit_text(&text, &mut deltas);
-                self.drain(text.len());
+                if stop.is_some() {
+                    self.pending.clear();
+                    self.stopped = true;
+                } else {
+                    self.drain(text.len());
+                }
                 break;
             }
-            let stop = self
-                .stops
-                .iter()
-                .filter_map(|s| self.pending.find(s).map(|at| (at, s.len())))
-                .min_by_key(|x| x.0);
             if let Some(dsml_call) = self.dsml_call.as_mut() {
-                let limit = stop.map_or(self.pending.len(), |(at, _)| at);
+                let limit = stop_limit;
                 let (consumed, event) =
                     dsml_call.advance(&self.pending[..limit], self.controls.as_deref())?;
                 let waiting = event.is_none();
@@ -300,7 +326,7 @@ impl Output {
                 continue;
             }
             if self.in_tool {
-                let limit = stop.map_or(self.pending.len(), |(at, _)| at);
+                let limit = stop_limit;
                 let qwen_call = self.qwen_call.get_or_insert_with(qwen::Call::default);
                 let event = qwen_call.advance(
                     &self.pending,
@@ -383,7 +409,13 @@ impl Output {
                 .min_by_key(|x| x.0);
             if let Some((at, _)) = stop.filter(|(at, _)| marker.is_none_or(|(m, _)| *at <= m)) {
                 let before = self.pending[..at].to_owned();
-                self.emit_text(&before, &mut deltas);
+                if self.dsml_calls {
+                    if !before.trim().is_empty() {
+                        return Err("Unexpected text inside DSML calls".into());
+                    }
+                } else {
+                    self.emit_text(&before, &mut deltas);
+                }
                 self.pending.clear();
                 self.stopped = true;
                 break;
@@ -422,19 +454,13 @@ impl Output {
             let hold = if final_chunk {
                 0
             } else {
-                markers
-                    .iter()
-                    .copied()
-                    .chain(self.stops.iter().map(String::as_str))
-                    .flat_map(|s| {
-                        (1..s.len())
-                            .filter(|&n| s.is_char_boundary(n))
-                            .map(move |n| &s[..n])
-                    })
-                    .filter(|prefix| self.pending.ends_with(prefix))
-                    .map(str::len)
-                    .max()
-                    .unwrap_or(0)
+                suffix_hold(
+                    &self.pending,
+                    markers
+                        .iter()
+                        .copied()
+                        .chain(self.stops.iter().map(String::as_str)),
+                )
             };
             let n = self.pending.len() - hold;
             let text = self.pending[..n].to_owned();

@@ -429,3 +429,35 @@ fn asymmetric_save_skipped_rolls_back_owner_lineage_on_all_ranks() {
         );
     });
 }
+
+#[test]
+fn fused_small_target_routes_decode_target_layouts_onto_verification_family() {
+    let fused_domains = [
+        (true, 1, 32),
+        (false, 1, 12),
+        (false, 13, 127),
+        (false, 128, 6144),
+    ];
+    assert!(has_fused_small_target_domain(&fused_domains));
+    let legacy_domains = [(true, 1, 32), (false, 1, 31), (false, 32, 4096)];
+    assert!(!has_fused_small_target_domain(&legacy_domains));
+
+    let seg = vec![orinfer_model_sdk::architecture::BatchSegment { slot: 7, tokens: 1 }];
+    let decode = Layout::new(seg.clone(), vec![0], true, 6144, 32).unwrap();
+    let verify = Layout::verification(seg, 6144, 32).unwrap();
+
+    let normalized = normalize_target_layout(decode.clone(), true, 6144);
+    assert!(!normalized.decode);
+    assert_eq!(normalized.role, verify.role);
+    assert_eq!(normalized.segments, verify.segments);
+    assert_eq!(normalized.outputs, verify.outputs);
+    assert_eq!(normalized.output_positions, verify.output_positions);
+    assert_eq!(normalized.decoder_roles, verify.decoder_roles);
+
+    let legacy = normalize_target_layout(decode.clone(), false, 4096);
+    assert!(legacy.decode);
+
+    let mut draft = decode;
+    draft.role = super::super::PacketRole::Draft;
+    assert!(normalize_target_layout(draft, true, 6144).decode);
+}

@@ -694,3 +694,124 @@ fn windows_are_strictly_ascending_and_mixed_budget_prefers_4096_over_3584() {
     assert_eq!(packet::bucket_pure_prefill_rows(7681), 8192);
     let _ = &mut refs;
 }
+
+#[test]
+fn request_input_contract_rejects_empty_prompts_and_preserves_visual_images() {
+    let greedy = crate::sampling::Options {
+        temperature: 0.,
+        ..Default::default()
+    };
+    let vision = crate::vision::VisionSpec {
+        layout: crate::vision::ImageLayout::DeepseekV41,
+        max_image_tokens: Some(64),
+        min_pixels: None,
+        pixel_stride: None,
+        dtype: crate::vision::Precision::Bf16,
+        hidden: 5120,
+        patch_size: 2,
+        temporal_patch_size: 1,
+        merge_size: 2,
+        max_patches: 64,
+        max_features: 64,
+        pixels: "pixels".into(),
+        grid: "grid".into(),
+        length: "length".into(),
+        output: "output".into(),
+        features: "features".into(),
+        feature_index: "feature_index".into(),
+        mrope_positions: "mrope".into(),
+        plans: vec![crate::vision::VisionPlan {
+            patches: 64,
+            min_patches: 0,
+            program: "vision".into(),
+        }],
+        image_token_id: 99,
+        vision_start_token_id: 98,
+        vision_end_token_id: 100,
+    };
+    // Empty prompts and zero/invalid budgets must fail at start_request / generate entry.
+    assert!(validate_input_contract(&[], &[], &[], 4, &greedy, Some(&vision), 128, 1000).is_err());
+    assert!(
+        validate_input_contract(&[1, 2], &[], &[], 0, &greedy, Some(&vision), 128, 1000).is_err()
+    );
+    assert!(
+        validate_input_contract(&[1, 2], &[], &[], 127, &greedy, Some(&vision), 128, 1000).is_err()
+    );
+    assert!(
+        validate_input_contract(
+            &[1, 2],
+            &[],
+            &[],
+            usize::MAX,
+            &greedy,
+            Some(&vision),
+            128,
+            1000
+        )
+        .is_err()
+    );
+    assert!(
+        validate_input_contract(&[1000], &[], &[], 1, &greedy, Some(&vision), 128, 1000).is_err()
+    );
+    let mut bad_sampling = greedy.clone();
+    bad_sampling.temperature = -1.0;
+    assert!(
+        validate_input_contract(&[1], &[], &[], 1, &bad_sampling, Some(&vision), 128, 1000)
+            .is_err()
+    );
+
+    // A 2x2 patch grid with merge_size=2 produces ceil(2/2)*(ceil(2/2)+1)+2 = 4 image tokens.
+    let image = crate::vision::ImageInput {
+        grid_height: 2,
+        grid_width: 2,
+        pixels: vec![0.0; 2 * 2 * 2 * 2 * 3],
+        rgb: vec![],
+    };
+    let tokens = [1, 99, 99, 99, 99, 2];
+    let visual = generation_input(&tokens, std::slice::from_ref(&image), 8, &greedy, vec![]);
+    assert_eq!(visual.images.len(), 1);
+    assert_eq!(
+        validate_input_contract(
+            &visual.input_tokens,
+            &visual.images,
+            &visual.audios,
+            visual.max_new_tokens,
+            &visual.sampling,
+            Some(&vision),
+            128,
+            1000,
+        )
+        .unwrap(),
+        14
+    );
+    // Dropping images on the same prompt fails with Unbound image tokens.
+    let dropped = generation_input(&tokens, &[], 8, &greedy, vec![]);
+    assert_eq!(
+        validate_input_contract(
+            &dropped.input_tokens,
+            &dropped.images,
+            &dropped.audios,
+            dropped.max_new_tokens,
+            &dropped.sampling,
+            Some(&vision),
+            128,
+            1000,
+        )
+        .unwrap_err(),
+        "Unbound image tokens"
+    );
+    // Without a vision adapter, supplying images is rejected.
+    assert!(
+        validate_input_contract(
+            &visual.input_tokens,
+            &visual.images,
+            &visual.audios,
+            visual.max_new_tokens,
+            &visual.sampling,
+            None,
+            128,
+            1000,
+        )
+        .is_err()
+    );
+}

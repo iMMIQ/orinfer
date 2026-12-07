@@ -263,4 +263,88 @@ mod tests {
         assert!(p.content.is_empty());
         assert!(p.reasoning_content.contains("<｜DSML｜ calls>"));
     }
+    #[test]
+    fn stop_inside_dsml_call_is_independent_of_chunking() {
+        let start = "<｜DSML｜ calls><｜DSML｜ invoke name=\"edit\"><｜DSML｜ parameter name=\"text\" string=\"true\">before";
+        let end = "after</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
+        let raw = format!("{start}STOP{end}");
+        let run = |chunks: &[&str], stops: Vec<String>, exhausted: bool| {
+            let mut p = Output::new(false, tools(), stops, "t");
+            p.tool_format(ToolFormat::DeepSeekV41);
+            let mut deltas = vec![];
+            for chunk in chunks {
+                deltas.extend(p.push(chunk, false).unwrap());
+            }
+            deltas.extend(p.finish(exhausted, &json!("auto"), true).unwrap());
+            let streamed = deltas
+                .iter()
+                .filter_map(|d| d["tool_calls"][0]["function"]["arguments"].as_str())
+                .collect::<String>();
+            (p, streamed)
+        };
+        let (whole, whole_streamed) = run(&[&raw], vec!["STOP".into()], false);
+        assert!(whole.stopped);
+        assert!(whole.incomplete_call);
+        assert_eq!(whole.finish_reason(false), "length");
+        assert_eq!(whole.calls.len(), 1);
+        assert_eq!(
+            whole.calls[0]["function"]["arguments"],
+            "{\"text\":\"before"
+        );
+        assert_eq!(whole_streamed, "{\"text\":\"before");
+        for split in (0..=raw.len()).filter(|&n| raw.is_char_boundary(n)) {
+            let (part, streamed) = run(&[&raw[..split], &raw[split..]], vec!["STOP".into()], false);
+            assert_eq!(part.stopped, whole.stopped, "split={split}");
+            assert_eq!(part.incomplete_call, whole.incomplete_call, "split={split}");
+            assert_eq!(
+                part.finish_reason(false),
+                whole.finish_reason(false),
+                "split={split}"
+            );
+            assert_eq!(part.calls, whole.calls, "split={split}");
+            assert_eq!(streamed, whole_streamed, "split={split}");
+        }
+        // False alarm ("ST" + "ART") and trailing incomplete stop prefix ("beforeST") flush cleanly.
+        let false_alarm = format!("{start}START{end}");
+        let (fa, fa_streamed) = run(
+            &[&format!("{start}ST"), &format!("ART{end}")],
+            vec!["STOP".into()],
+            false,
+        );
+        assert!(!fa.stopped);
+        assert_eq!(fa.finish_reason(false), "tool_calls");
+        assert_eq!(
+            serde_json::from_str::<Value>(fa.calls[0]["function"]["arguments"].as_str().unwrap())
+                .unwrap(),
+            json!({"text": "beforeSTARTafter"})
+        );
+        assert_eq!(fa_streamed, fa.calls[0]["function"]["arguments"]);
+        assert_eq!(fa.processed_bytes(), false_alarm.len());
+
+        let (eof, eof_streamed) = run(&[&format!("{start}ST")], vec!["STOP".into()], true);
+        assert!(!eof.stopped);
+        assert_eq!(eof.finish_reason(true), "length");
+        assert_eq!(
+            eof.calls[0]["function"]["arguments"],
+            "{\"text\":\"beforeST"
+        );
+        assert_eq!(eof_streamed, "{\"text\":\"beforeST");
+
+        // Whitespace-prefixed stop between tags is also independent of chunking.
+        let ws_raw = "<｜DSML｜ calls><｜DSML｜ invoke name=\"edit\"> \nSTOP<｜DSML｜ parameter name=\"text\" string=\"true\">x</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
+        let (ws_whole, ws_whole_streamed) = run(&[ws_raw], vec!["\nSTOP".into()], false);
+        assert!(ws_whole.stopped);
+        assert_eq!(ws_whole.finish_reason(false), "length");
+        for split in (0..=ws_raw.len()).filter(|&n| ws_raw.is_char_boundary(n)) {
+            let (ws_part, ws_streamed) = run(
+                &[&ws_raw[..split], &ws_raw[split..]],
+                vec!["\nSTOP".into()],
+                false,
+            );
+            assert_eq!(ws_part.stopped, ws_whole.stopped, "ws split={split}");
+            assert_eq!(ws_part.calls, ws_whole.calls, "ws split={split}");
+            assert_eq!(ws_part.content, ws_whole.content, "ws split={split}");
+            assert_eq!(ws_streamed, ws_whole_streamed, "ws split={split}");
+        }
+    }
 }

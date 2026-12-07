@@ -1608,6 +1608,29 @@ impl Team {
         Ok(())
     }
     pub fn exchange(&self, mut command: Command) -> Result<Vec<Reply>> {
+        if self.has_fused_small_target() {
+            match &mut command {
+                Command::RoutingGroups(decode) => *decode = false,
+                Command::GrowCached(layout)
+                | Command::GrowCachedAndBeginVerification(layout, _)
+                | Command::InvalidateParts(layout, _, _, _)
+                | Command::PrepareParts(layout, _)
+                | Command::Shared(layout)
+                | Command::CaptureShared(layout, _)
+                | Command::Forward(layout, _, _, _)
+                | Command::FastForward(layout, _, _, _, _, _)
+                | Command::FastVerifyForward(layout, _, _, _, _, _, _) => {
+                    normalize_target_layout_in_place(layout, true, self.rows);
+                }
+                #[cfg(test)]
+                Command::Cached(layout)
+                | Command::Invalidate(layout)
+                | Command::Prepare(layout, _) => {
+                    normalize_target_layout_in_place(layout, true, self.rows);
+                }
+                _ => {}
+            }
+        }
         if !matches!(command, Command::Budget(_) | Command::RoutingGroups(_)) {
             self.flush_pending_verification()?;
         }
@@ -1711,9 +1734,10 @@ impl Team {
         }
     }
     pub fn has_fused_small_target(&self) -> bool {
-        self.target_domains
-            .iter()
-            .any(|&(decode, min_rows, max_rows)| !decode && min_rows <= 1 && max_rows != 31)
+        has_fused_small_target_domain(&self.target_domains)
+    }
+    fn normalize_target_layout(&self, layout: Layout) -> Layout {
+        normalize_target_layout(layout, self.has_fused_small_target(), self.rows)
     }
     pub fn can_fast_verify(&self, layout: &Layout, journal: &[(usize, usize)]) -> bool {
         if !self.is_resident(layout) {
@@ -1978,6 +2002,7 @@ impl Team {
         full: bool,
     ) -> Result<(Vec<Output>, f64, f64)> {
         self.cached_budget.set(None);
+        let layout = self.normalize_target_layout(layout);
         forward(&self.peers, layout, tokens, full, self.graphs_enabled)
     }
     #[cfg(test)]
@@ -1990,6 +2015,7 @@ impl Team {
         maintenance: impl FnOnce(),
     ) -> Result<(Vec<Output>, Timing)> {
         self.cached_budget.set(None);
+        let layout = self.normalize_target_layout(layout);
         forward_with(
             &self.peers,
             layout,
@@ -2009,6 +2035,7 @@ impl Team {
         graph: bool,
     ) -> Result<(Vec<Output>, Timing)> {
         self.cached_budget.set(None);
+        let layout = self.normalize_target_layout(layout);
         forward_with(&self.peers, layout, tokens, readout, None, || {}, graph)
     }
 
@@ -2053,6 +2080,8 @@ impl Team {
         })
     }
     fn resident_key(&self, layout: &Layout) -> Option<ResidentKey> {
+        let normalized = self.normalize_target_layout(layout.clone());
+        let layout = &normalized;
         if !self.graphs_enabled || layout.has_work_shape() {
             return None;
         }
@@ -2728,6 +2757,7 @@ impl Team {
         maintenance: impl FnOnce(),
     ) -> Result<(Vec<Output>, Timing)> {
         let started = Instant::now();
+        let layout = self.normalize_target_layout(layout);
         let readout = readout.into();
         let replicated = layout.role == super::PacketRole::Draft;
         let sampled = !readout.draws.is_empty();
@@ -2786,6 +2816,7 @@ impl Team {
         readout: impl Into<Readout>,
     ) -> Result<(Vec<Output>, Timing)> {
         let started = Instant::now();
+        let layout = self.normalize_target_layout(layout);
         let readout = readout.into();
         let sampled = !readout.draws.is_empty();
         let has_rejection = !readout.rejection.is_empty();
@@ -2839,10 +2870,11 @@ impl Team {
         self.flush_pending_evictions()?;
         self.flush_pending_releases()?;
         self.cached_budget.set(None);
-        let prepared = begin_forward(&self.peers, layout)?;
+        let layout = self.normalize_target_layout(layout.clone());
+        let prepared = begin_forward(&self.peers, &layout)?;
         self.sync_resident_graphs();
         if prepared.all_graphs()
-            && let Some(key) = self.resident_key(layout)
+            && let Some(key) = self.resident_key(&layout)
         {
             self.resident_graphs.borrow_mut().insert(key);
         }
@@ -2859,7 +2891,7 @@ impl Team {
         self.cached_budget.set(None);
         let started = Instant::now();
         self.peers.send(Command::GrowCachedAndBeginVerification(
-            layout.clone(),
+            self.normalize_target_layout(layout.clone()),
             journal,
         ))?;
         Ok(started)
@@ -3003,6 +3035,7 @@ impl Team {
     ) -> Result<(Vec<Output>, Timing)> {
         self.cached_budget.set(None);
         self.min_idle_owners.set(0);
+        let layout = self.normalize_target_layout(layout);
         let key = self.resident_key(&layout);
         let (outputs, timing, budget_hint) = finish_forward(
             &self.peers,
@@ -3447,6 +3480,39 @@ fn try_combine_allocations_with(
     Ok(Some(
         result.ok_or_else(|| "Empty A2 snapshot team".to_string())?,
     ))
+}
+
+fn has_fused_small_target_domain(target_domains: &[(bool, usize, usize)]) -> bool {
+    target_domains
+        .iter()
+        .any(|&(decode, min_rows, max_rows)| !decode && min_rows <= 1 && max_rows != 31)
+}
+
+/// Packages with a fused small-target family execute online decode, prewarm,
+/// and verification on the unified non-`batch_decode` target packets. Route
+/// direct `decode=true` target layouts onto the same family so single-token
+/// decode stays bit-exact with verification and shares prewarmed ACL Graphs.
+fn normalize_target_layout(
+    mut layout: Layout,
+    fused_small_target: bool,
+    capacity: usize,
+) -> Layout {
+    normalize_target_layout_in_place(&mut layout, fused_small_target, capacity);
+    layout
+}
+
+fn normalize_target_layout_in_place(
+    layout: &mut Layout,
+    fused_small_target: bool,
+    capacity: usize,
+) {
+    if layout.role == super::PacketRole::Target
+        && layout.decode
+        && fused_small_target
+        && layout.rows.total <= capacity
+    {
+        layout.decode = false;
+    }
 }
 
 fn forward(
