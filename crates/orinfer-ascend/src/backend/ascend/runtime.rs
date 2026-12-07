@@ -74,7 +74,7 @@ pub(crate) struct Context {
     device_bytes: Cell<usize>,
     pinned_bytes: Cell<usize>,
     pub(crate) poisoned: Cell<bool>,
-    graphs_enabled: Cell<bool>,
+    graph_mode: Cell<crate::execution::CudaGraphMode>,
     pool_enabled: Cell<bool>,
     // Only retired completion generations enter this context-local cache.
     // Raw handles avoid an Rc cycle back into their owning context.
@@ -490,11 +490,25 @@ impl Ticket {
 }
 
 impl Session {
+    pub(crate) fn set_graph_mode(&self, mode: crate::execution::CudaGraphMode) {
+        self.context.graph_mode.set(mode);
+    }
+    pub(crate) fn graph_mode(&self) -> crate::execution::CudaGraphMode {
+        self.context.graph_mode.get()
+    }
+    pub(crate) fn graphs_enabled_for(&self, phase: crate::execution::ExecutionPhase) -> bool {
+        self.graph_mode().uses_graph(phase)
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_graphs_enabled(&self, enabled: bool) {
-        self.context.graphs_enabled.set(enabled);
+        self.set_graph_mode(if enabled {
+            crate::execution::CudaGraphMode::Full
+        } else {
+            crate::execution::CudaGraphMode::Off
+        });
     }
     pub(crate) fn graphs_enabled(&self) -> bool {
-        self.context.graphs_enabled.get()
+        self.graph_mode() != crate::execution::CudaGraphMode::Off
     }
     pub fn new(device: u32, limits: Limits) -> Result<Self> {
         Self::with_driver(acquire()?, device, limits)
@@ -530,7 +544,7 @@ impl Session {
             device_bytes: Cell::new(0),
             pinned_bytes: Cell::new(0),
             poisoned: Cell::new(false),
-            graphs_enabled: Cell::new(true),
+            graph_mode: Cell::new(crate::execution::CudaGraphMode::Full),
             pool_enabled: Cell::new(false),
             completion_events: RefCell::new(vec![]),
             branch_streams: RefCell::new(vec![]),

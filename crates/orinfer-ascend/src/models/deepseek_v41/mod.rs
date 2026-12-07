@@ -734,10 +734,11 @@ impl Worker {
         // every private kernel merely to obtain the same launch row count.
         let mut owner_work_rows = BTreeMap::new();
         let mut steps = vec![];
+        let layout_graphs = layout.map_or(self.session.graphs_enabled(), |l| {
+            self.session.graphs_enabled_for(l.execution_phase())
+        });
         let mut pending = shared::Pending::new(
-            self.shared.enabled
-                && self.session.graphs_enabled()
-                && layout.is_some_and(shared::eligible),
+            self.shared.enabled && layout_graphs && layout.is_some_and(shared::eligible),
         );
         let mut fork_count = 0;
         let mut fork_stack = Vec::new();
@@ -889,7 +890,7 @@ impl Worker {
             }
             // The explicit eager mode serializes the same operations on the
             // owning stream and allocates no fork/join event dependencies.
-            if !self.session.graphs_enabled()
+            if !layout_graphs
                 && matches!(
                     instruction,
                     Instruction::Fork | Instruction::Switch | Instruction::Join

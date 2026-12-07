@@ -2707,6 +2707,7 @@ impl ModelRuntime {
         let stored = self.with_request(req, |model, req| {
             if cache
                 && req.cache_generated
+                && req.failure().is_none()
                 && !req.prefilling
                 && model.should_store_decoded_prefix(&req.prefix)
             {
@@ -2729,7 +2730,10 @@ impl ModelRuntime {
         self.execution
             .release_sequence(req.slot, &self.manifest.reset_buffers)?;
         let reservation = self.reserved_requests.remove(&req.slot);
-        if cache && let Some(id) = reservation.and_then(|r| r.prompt_prefix) {
+        if cache
+            && req.failure().is_none()
+            && let Some(id) = reservation.and_then(|r| r.prompt_prefix)
+        {
             // The prompt has just served a complete request. Keep it recent
             // while a client prepares the next turn.
             let _ = self.prefix_cache.device.mark_recent(id);

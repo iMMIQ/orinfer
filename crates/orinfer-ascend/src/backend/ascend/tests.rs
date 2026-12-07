@@ -630,7 +630,13 @@ fn explicit_eager_session_rejects_graph_capture_before_allocating_native_models(
     let mut fixture = Fixture::new();
     let session = fixture.session();
     assert!(session.graphs_enabled());
+    session.set_graph_mode(crate::execution::CudaGraphMode::DecodeOnly);
+    assert!(session.graphs_enabled());
+    assert!(session.graphs_enabled_for(crate::execution::ExecutionPhase::Decode));
+    assert!(!session.graphs_enabled_for(crate::execution::ExecutionPhase::Prefill));
+    assert!(!session.graphs_enabled_for(crate::execution::ExecutionPhase::Vision));
     session.set_graphs_enabled(false);
+    assert!(!session.graphs_enabled_for(crate::execution::ExecutionPhase::Decode));
     // SAFETY: Empty capture has no operands; the session must reject capture
     // before calling the native Graph API, including indirect vision callers.
     let result = unsafe { super::graph::Graph::capture(&session, Box::new(()), |_| Ok(())) };

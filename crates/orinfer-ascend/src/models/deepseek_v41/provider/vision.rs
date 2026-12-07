@@ -205,6 +205,10 @@ impl Runtime {
                 .any(|r| !r.prefilling && !r.is_finished() && r.ready_output.is_none());
             // Merge cheap segments in the same submission. Reserve most of the
             // output interval for admission, the language packet and its draft.
+            let vision_graphs = self
+                .team
+                .graph_mode()
+                .uses_graph(crate::execution::ExecutionPhase::Vision);
             let (budget, capture) = if bounded {
                 (
                     self.team.model.vision.as_ref().unwrap().advance_budget(
@@ -215,13 +219,17 @@ impl Runtime {
                 )
             } else {
                 // Keep even idle vision waves chunked and capture graphs only on
-                // repeated frame shapes when HBM workspace is available.
+                // repeated frame shapes when vision graphs are enabled.
                 (
                     self.team.model.vision.as_ref().unwrap().advance_budget(
                         wave.max_patches as f64 * self.vision_seconds_per_patch,
                         0.500,
                     ),
-                    super::super::vision::CapturePolicy::OnRepeat,
+                    if vision_graphs {
+                        super::super::vision::CapturePolicy::OnRepeat
+                    } else {
+                        super::super::vision::CapturePolicy::Never
+                    },
                 )
             };
             let replies = self

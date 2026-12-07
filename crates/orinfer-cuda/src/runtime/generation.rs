@@ -49,10 +49,19 @@ impl ModelRuntime {
                         }
                     }
                 }
+                if let Some(error) = request.failure() {
+                    return Err(error.to_owned());
+                }
+            }
+            if let Some(error) = request.failure() {
+                return Err(error.to_owned());
             }
             Ok(delivered)
         })();
-        let cache = result.is_ok() && delivered == request.generated_tokens() && !cancelled();
+        let cache = result.is_ok()
+            && request.failure().is_none()
+            && delivered == request.generated_tokens()
+            && !cancelled();
         let cleanup = self.finish_request(&mut request, cache);
         self.prefix_statistics = request.prefix_statistics().clone();
         self.speculation_statistics = self

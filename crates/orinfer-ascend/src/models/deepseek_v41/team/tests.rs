@@ -321,7 +321,11 @@ fn collective_capture_is_coordinated_after_an_asymmetric_cache_eviction() {
                             maintenance.send(()).unwrap();
                         }
                     },
-                    graphs_enabled,
+                    if graphs_enabled {
+                        crate::execution::CudaGraphMode::Full
+                    } else {
+                        crate::execution::CudaGraphMode::Off
+                    },
                 )
                 .unwrap()
                 .0
@@ -390,7 +394,7 @@ fn split_packet_reuses_trunk_graph_while_building_tail_and_head_direct_without_i
             false.into(),
             None,
             || {},
-            true,
+            crate::execution::CudaGraphMode::Full,
         )
         .unwrap();
         assert!(!timing.invalidated);
@@ -460,4 +464,190 @@ fn fused_small_target_routes_decode_target_layouts_onto_verification_family() {
     let mut draft = decode;
     draft.role = super::super::PacketRole::Draft;
     assert!(normalize_target_layout(draft, true, 6144).decode);
+}
+
+#[test]
+fn prewarm_invalidates_all_ranks_when_any_rank_misses_a_graph() {
+    let direct = CacheState::Direct {
+        uses: 1,
+        consecutive: 1,
+    };
+    let miss_trunk = [
+        SplitStates {
+            trunk: CacheState::Missing,
+            tail: Some(CacheState::Graph),
+            head: Some(CacheState::Graph),
+        },
+        SplitStates {
+            trunk: CacheState::Graph,
+            tail: Some(CacheState::Graph),
+            head: Some(CacheState::Graph),
+        },
+    ];
+    let plan = plan_prewarm_parts(&miss_trunk).unwrap();
+    assert!(plan.trunk.invalidate);
+    assert_eq!(plan.trunk.prepare, Some(true));
+    assert!(!plan.tail.unwrap().invalidate);
+    assert_eq!(plan.tail.unwrap().prepare, None);
+    assert!(!plan.head.unwrap().invalidate);
+    assert_eq!(plan.head.unwrap().prepare, None);
+
+    let mixed_direct_graph = [
+        SplitStates::monolithic(direct),
+        SplitStates::monolithic(CacheState::Graph),
+    ];
+    let plan = plan_prewarm_parts(&mixed_direct_graph).unwrap();
+    assert!(plan.trunk.invalidate);
+    assert_eq!(plan.trunk.prepare, Some(true));
+
+    let mixed_missing_direct = [
+        SplitStates::monolithic(CacheState::Missing),
+        SplitStates::monolithic(direct),
+    ];
+    let plan = plan_prewarm_parts(&mixed_missing_direct).unwrap();
+    assert!(plan.trunk.invalidate);
+    assert_eq!(plan.trunk.prepare, Some(true));
+
+    let all_missing = [SplitStates::monolithic(CacheState::Missing); 2];
+    let plan = plan_prewarm_parts(&all_missing).unwrap();
+    assert!(!plan.trunk.invalidate);
+    assert_eq!(plan.trunk.prepare, Some(true));
+
+    let all_direct = [SplitStates::monolithic(direct); 2];
+    let plan = plan_prewarm_parts(&all_direct).unwrap();
+    assert!(!plan.trunk.invalidate);
+    assert_eq!(plan.trunk.prepare, Some(true));
+
+    // Verify full IPC ordering: GrowCached -> InvalidateParts(trunk only) -> PrepareParts.
+    std::thread::scope(|scope| {
+        let mut peers = Transport::new(Duration::from_secs(5));
+        for state in miss_trunk {
+            let (send, commands) = mpsc::channel();
+            let (reply, receive) = reply_channel();
+            peers.push(Peer { send, receive });
+            scope.spawn(move || {
+                assert!(matches!(
+                    commands.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    Command::GrowCached(_)
+                ));
+                reply.send(Ok(Reply::SplitCached(state, true))).unwrap();
+                assert!(matches!(
+                    commands.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    Command::InvalidateParts(_, true, false, false)
+                ));
+                reply.send(Ok(Reply::Ready)).unwrap();
+                assert!(matches!(
+                    commands.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    Command::PrepareParts(_, sp)
+                        if sp.trunk.invalidate
+                            && sp.trunk.prepare == Some(true)
+                            && sp.tail.is_some_and(|a| !a.invalidate && a.prepare.is_none())
+                            && sp.head.is_some_and(|a| !a.invalidate && a.prepare.is_none())
+                ));
+                reply.send(Ok(Reply::Ready)).unwrap();
+            });
+        }
+        let layout = Layout::new(
+            vec![orinfer_model_sdk::architecture::BatchSegment {
+                slot: 0,
+                tokens: 6144,
+            }],
+            vec![],
+            false,
+            6144,
+            8,
+        )
+        .unwrap();
+        assert!(capture_prewarm_layout(&peers, &layout).unwrap());
+    });
+}
+
+#[test]
+fn decode_only_graph_mode_keeps_prefill_and_mixed_direct_while_allowing_decode_and_draft() {
+    use crate::execution::{CudaGraphMode, ExecutionPhase};
+    use orinfer_model_sdk::architecture::BatchSegment;
+
+    let prefill = Layout::new(
+        vec![BatchSegment {
+            slot: 0,
+            tokens: 2439,
+        }],
+        vec![0],
+        false,
+        6144,
+        8,
+    )
+    .unwrap();
+    assert_eq!(prefill.execution_phase(), ExecutionPhase::Prefill);
+
+    let mut mixed = Layout::new(
+        vec![
+            BatchSegment {
+                slot: 0,
+                tokens: 512,
+            },
+            BatchSegment { slot: 1, tokens: 1 },
+        ],
+        vec![0, 1],
+        false,
+        2048,
+        8,
+    )
+    .unwrap();
+    mixed.decoder_roles[1] = super::super::replay::Role::Continue;
+    assert_eq!(mixed.execution_phase(), ExecutionPhase::Prefill);
+
+    let decode = Layout::new(
+        vec![BatchSegment { slot: 0, tokens: 1 }],
+        vec![0],
+        true,
+        8,
+        8,
+    )
+    .unwrap();
+    assert_eq!(decode.execution_phase(), ExecutionPhase::Decode);
+    let fused_decode = normalize_target_layout(decode.clone(), true, 6144);
+    assert!(!fused_decode.decode);
+    assert_eq!(fused_decode.execution_phase(), ExecutionPhase::Decode);
+
+    let verify = Layout::verification(vec![BatchSegment { slot: 0, tokens: 6 }], 6144, 8).unwrap();
+    assert_eq!(verify.execution_phase(), ExecutionPhase::Decode);
+
+    let mut draft = Layout::new(
+        vec![BatchSegment { slot: 0, tokens: 4 }],
+        vec![0],
+        false,
+        64,
+        8,
+    )
+    .unwrap();
+    draft.role = super::super::PacketRole::Draft;
+    assert_eq!(draft.execution_phase(), ExecutionPhase::Decode);
+
+    let hot = CacheState::Direct {
+        uses: 16,
+        consecutive: 16,
+    };
+    let hot_states = [SplitStates::monolithic(hot); 2];
+    let prefill_plan =
+        plan_split_execution(&prefill, &hot_states, None, CudaGraphMode::DecodeOnly).unwrap();
+    assert!(!prefill_plan.capture);
+    assert!(!prefill_plan.any_captured);
+    assert_eq!(prefill_plan.trunk_plan.reason, "graph_disabled");
+
+    let mixed_plan =
+        plan_split_execution(&mixed, &hot_states, None, CudaGraphMode::DecodeOnly).unwrap();
+    assert!(!mixed_plan.capture);
+    assert!(!mixed_plan.any_captured);
+    assert_eq!(mixed_plan.trunk_plan.reason, "graph_disabled");
+
+    let decode_plan =
+        plan_split_execution(&fused_decode, &hot_states, None, CudaGraphMode::DecodeOnly).unwrap();
+    assert!(decode_plan.capture);
+    assert!(decode_plan.any_captured);
+
+    let draft_plan =
+        plan_split_execution(&draft, &hot_states, None, CudaGraphMode::DecodeOnly).unwrap();
+    assert!(draft_plan.capture);
+    assert!(draft_plan.any_captured);
 }

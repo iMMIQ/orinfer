@@ -740,3 +740,419 @@ pub(super) fn validate_row_ranges(
     }
     Ok(())
 }
+
+/// Drop DSpark draft packets, unreachable draft buffers, and rejection sampling
+/// when `--mtp-drafts 0` disables speculative decoding. Must run after `preflight`
+/// so package structural validation still checks the published execution package.
+pub(super) fn prune_disabled_draft(model: &mut Model) {
+    for rank in &mut model.ranks {
+        rank.packets.retain(|p| p.role != PacketRole::Draft);
+    }
+    if let Some(sampling) = &mut model.sampling {
+        sampling.rejection = None;
+    }
+    let contract = model.batch.as_ref();
+    let mut live_all = std::collections::BTreeSet::<String>::new();
+    for rank in &mut model.ranks {
+        let mut live = std::collections::BTreeSet::<String>::new();
+        if let Some(c) = contract {
+            live.insert(c.active.clone());
+            live.insert(c.endpoints.clone());
+            for state in &c.state {
+                live.insert(state.buffer.clone());
+            }
+            if let Some(replay) = &c.decoder_replay {
+                for state in &replay.decoder_state {
+                    live.insert(state.buffer.clone());
+                }
+            }
+        }
+        for packet in &rank.packets {
+            for name in packet.coordinates.names() {
+                live.insert(name.to_owned());
+            }
+            if let Some(coords) = &packet.decoder_coordinates {
+                for name in coords.names() {
+                    live.insert(name.to_owned());
+                }
+            }
+            live.extend(packet.reset.iter().cloned());
+            live.insert(packet.best_value.clone());
+            live.insert(packet.best_index.clone());
+            if let Some(name) = &packet.logits {
+                live.insert(name.clone());
+            }
+            if let Some(name) = &packet.confidence {
+                live.insert(name.clone());
+            }
+            if let Some(name) = &packet.sampling_controls {
+                live.insert(name.clone());
+            }
+            for step in packet.body.iter().chain(&packet.head) {
+                match step {
+                    Instruction::Gather {
+                        source,
+                        destination,
+                        ..
+                    }
+                    | Instruction::Exchange {
+                        source,
+                        destination,
+                        ..
+                    }
+                    | Instruction::Reduce {
+                        source,
+                        destination,
+                        ..
+                    } => {
+                        live.insert(source.clone());
+                        live.insert(destination.clone());
+                    }
+                    Instruction::Kernel {
+                        buffers,
+                        owner_work,
+                        ..
+                    } => {
+                        live.extend(buffers.iter().cloned());
+                        if owner_work.is_some()
+                            && buffers.len() >= 2
+                            && let Some(c) = contract
+                            && let Some(mapping) = c.pointers.get(&buffers[1])
+                        {
+                            for &col in mapping {
+                                if let Some(column) = c.columns.get(col) {
+                                    live.insert(column.buffer.clone());
+                                }
+                            }
+                        }
+                    }
+                    Instruction::W4 {
+                        buffers,
+                        workspace,
+                        groups,
+                        ..
+                    }
+                    | Instruction::W8 {
+                        buffers,
+                        workspace,
+                        groups,
+                        ..
+                    }
+                    | Instruction::W4A4 {
+                        buffers,
+                        workspace,
+                        groups,
+                        ..
+                    } => {
+                        live.extend(buffers.iter().cloned());
+                        live.insert(workspace.clone());
+                        if let Some(name) = groups {
+                            live.insert(name.clone());
+                        }
+                    }
+                    Instruction::Route {
+                        indices,
+                        gather,
+                        restore,
+                        groups,
+                        ..
+                    } => {
+                        live.insert(indices.clone());
+                        live.insert(gather.clone());
+                        live.insert(restore.clone());
+                        live.extend(groups.iter().cloned());
+                    }
+                    Instruction::Embed { destination, .. } => {
+                        live.insert(destination.clone());
+                    }
+                    Instruction::Lookup {
+                        values,
+                        scales,
+                        mask,
+                        ..
+                    } => {
+                        live.insert(values.clone());
+                        live.insert(scales.clone());
+                        live.insert(mask.clone());
+                    }
+                    Instruction::Snapshot { buffer, .. } => {
+                        live.insert(buffer.clone());
+                    }
+                    Instruction::Fork
+                    | Instruction::Switch
+                    | Instruction::Join
+                    | Instruction::LimitRows { .. }
+                    | Instruction::DecoderRows { .. } => {}
+                }
+            }
+        }
+        // Preserve parent buffers for every live view transitively.
+        let parents: BTreeMap<String, String> = rank
+            .buffers
+            .iter()
+            .filter_map(|b| b.view.as_ref().map(|v| (b.name.clone(), v.parent.clone())))
+            .collect();
+        let mut stack: Vec<String> = live.iter().cloned().collect();
+        while let Some(name) = stack.pop() {
+            if let Some(parent) = parents.get(&name)
+                && live.insert(parent.clone())
+            {
+                stack.push(parent.clone());
+            }
+        }
+        rank.buffers.retain(|b| live.contains(&b.name));
+        live_all.extend(live);
+    }
+    if let Some(contract) = &mut model.batch {
+        contract.private.retain(|name| live_all.contains(name));
+    }
+    model.graph_launches = batch::graph_launches(model);
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn coords(prefix: &str, draft_block: Option<usize>) -> packet::Coordinates {
+        let n = |s: &str| format!("{prefix}{s}");
+        packet::Coordinates {
+            draft_block,
+            draft_swa_storage_rows: None,
+            input_ids: None,
+            image_rows: None,
+            device_indices: false,
+            base_cos: n("base_cos"),
+            base_sin: n("base_sin"),
+            long_cos: n("long_cos"),
+            long_sin: n("long_sin"),
+            source_cos: n("source_cos"),
+            source_sin: n("source_sin"),
+            slots: n("slots"),
+            c2_slots: n("c2_slots"),
+            swa_indices: n("swa_indices"),
+            source_swa_indices: None,
+            c1_indices: n("c1_indices"),
+            c2_indices: n("c2_indices"),
+            c1_lengths: n("c1_lengths"),
+            c2_lengths: n("c2_lengths"),
+            ring: n("ring"),
+            premix: n("premix"),
+        }
+    }
+
+    fn def(name: &str, view: Option<&str>) -> Definition {
+        Definition {
+            name: name.into(),
+            bytes: 64,
+            view: view.map(|parent| View {
+                parent: parent.into(),
+                offset: 0,
+                row_capacity: None,
+                offset_expression: None,
+            }),
+            weight: None,
+            data: None,
+            prepared_weight: None,
+            prepared_tensor: None,
+        }
+    }
+
+    #[test]
+    fn prune_disabled_draft_drops_draft_packets_and_weights_while_keeping_target_state() {
+        let mut buffers = vec![
+            def("active", None),
+            def("endpoints", None),
+            def("target.work", None),
+            def("target.ptrs", None),
+            def("target.weight", None),
+            def("target.view_parent", None),
+            def("target.view", Some("target.view_parent")),
+            def("target.best_val", None),
+            def("target.best_idx", None),
+            def("cache.dspark.swa.0", None),
+            def("dspark.draft.w.mtp.0.weight", None),
+            def("dspark.draft.priv", None),
+            def("dspark.draft.best_val", None),
+            def("dspark.draft.best_idx", None),
+        ];
+        for name in coords("t.", None).names() {
+            buffers.push(def(name, None));
+        }
+        for name in coords("dspark.draft.", Some(4)).names() {
+            buffers.push(def(name, None));
+        }
+        let mut model = Model {
+            schema_version: 1,
+            layers: 40,
+            capacity: 4096,
+            packet_cache_capacity: 16,
+            config: FileIdentity {
+                file: "config.json".into(),
+                tensor: None,
+                sha256: "0".repeat(64),
+            },
+            index: FileIdentity {
+                file: "index.json".into(),
+                tensor: None,
+                sha256: "0".repeat(64),
+            },
+            engram: FileIdentity {
+                file: "engram.json".into(),
+                tensor: None,
+                sha256: "0".repeat(64),
+            },
+            rope: BTreeMap::new(),
+            row_selections: BTreeMap::new(),
+            batch: Some(batch::Contract {
+                owners: 8,
+                output_capacity: 64,
+                verification_capacity: None,
+                columns: vec![
+                    batch::Column {
+                        role: PacketRole::Target,
+                        buffer: "cache.dspark.swa.0".into(),
+                        row_bytes: None,
+                        row_alignment: 1,
+                        decode: None,
+                        row_partition: None,
+                        max_rows: None,
+                        decoder: false,
+                    },
+                    batch::Column {
+                        role: PacketRole::Draft,
+                        buffer: "dspark.draft.priv".into(),
+                        row_bytes: None,
+                        row_alignment: 1,
+                        decode: None,
+                        row_partition: None,
+                        max_rows: None,
+                        decoder: false,
+                    },
+                ],
+                private: vec!["cache.dspark.swa.0".into(), "dspark.draft.priv".into()],
+                pointers: BTreeMap::from([("target.ptrs".into(), vec![0])]),
+                active: "active".into(),
+                endpoints: "endpoints".into(),
+                work: BTreeMap::new(),
+                work_ranges: BTreeMap::new(),
+                partitioned_tables: BTreeMap::new(),
+                prefill_quantum: None,
+                state: vec![],
+                verification_windows: BTreeMap::new(),
+                decoder_replay: None,
+                copy_spans: None,
+            }),
+            sampling: Some(crate::backend::ascend::sampling::Contract {
+                capacity: 64,
+                vocab: 16160,
+                rng: "philox2x32-10-v1".into(),
+                local: "local.json".into(),
+                merge: "merge.json".into(),
+                coupled_draft: true,
+                processed_local: None,
+                processed_merge: None,
+                rejection: Some(crate::backend::ascend::sampling::RejectionContract {
+                    pool_rows: 128,
+                    stride: 16,
+                    ranks: 8,
+                    statistics: "s".into(),
+                    merge_statistics: "m".into(),
+                    normalize: "n".into(),
+                    select: "sel".into(),
+                }),
+            }),
+            device_inputs: None,
+            vision: None,
+            expert_placement: None,
+            resolved_placement: None,
+            graph_launches: BTreeSet::new(),
+            ranks: vec![Rank {
+                rank: 0,
+                buffers,
+                packets: vec![
+                    Packet {
+                        role: PacketRole::Target,
+                        rows: 512,
+                        min_rows: 1,
+                        max_rows: Some(512),
+                        coordinates: coords("t.", None),
+                        decoder_coordinates: None,
+                        body: vec![Instruction::Kernel {
+                            manifest: "k.json".into(),
+                            uncompacted_manifest: None,
+                            buffers: vec![
+                                "target.work".into(),
+                                "target.ptrs".into(),
+                                "target.weight".into(),
+                                "target.view".into(),
+                            ],
+                            fixed_rows: None,
+                            row_expression: None,
+                            owner_work: Some(RowExpression::Rows),
+                            owners: false,
+                        }],
+                        head: vec![],
+                        reset: vec![],
+                        best_value: "target.best_val".into(),
+                        best_index: "target.best_idx".into(),
+                        logits: None,
+                        vocab_first: 0,
+                        batch_decode: false,
+                        replicated_output: false,
+                        confidence: None,
+                        draft_stride: None,
+                        sampling_controls: None,
+                    },
+                    Packet {
+                        role: PacketRole::Draft,
+                        rows: 32,
+                        min_rows: 4,
+                        max_rows: Some(32),
+                        coordinates: coords("dspark.draft.", Some(4)),
+                        decoder_coordinates: None,
+                        body: vec![Instruction::Kernel {
+                            manifest: "d.json".into(),
+                            uncompacted_manifest: None,
+                            buffers: vec!["dspark.draft.w.mtp.0.weight".into()],
+                            fixed_rows: None,
+                            row_expression: None,
+                            owner_work: None,
+                            owners: false,
+                        }],
+                        head: vec![],
+                        reset: vec![],
+                        best_value: "dspark.draft.best_val".into(),
+                        best_index: "dspark.draft.best_idx".into(),
+                        logits: None,
+                        vocab_first: 0,
+                        batch_decode: false,
+                        replicated_output: true,
+                        confidence: None,
+                        draft_stride: Some(16),
+                        sampling_controls: None,
+                    },
+                ],
+            }],
+        };
+
+        prune_disabled_draft(&mut model);
+        assert_eq!(model.ranks[0].packets.len(), 1);
+        assert_eq!(model.ranks[0].packets[0].role, PacketRole::Target);
+        assert!(model.sampling.as_ref().unwrap().rejection.is_none());
+        let kept: BTreeSet<&str> = model.ranks[0]
+            .buffers
+            .iter()
+            .map(|b| b.name.as_str())
+            .collect();
+        assert!(kept.contains("target.weight"));
+        assert!(kept.contains("target.view"));
+        assert!(kept.contains("target.view_parent"));
+        assert!(kept.contains("cache.dspark.swa.0"));
+        assert!(!kept.iter().any(|n| n.starts_with("dspark.draft.")));
+        assert_eq!(
+            model.batch.as_ref().unwrap().private,
+            vec!["cache.dspark.swa.0".to_string()]
+        );
+    }
+}

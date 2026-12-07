@@ -44,8 +44,8 @@ def main():
             spec = json.loads((args.plan.parent / step["manifest"]).read_text())
             if spec["op"] == "topk.merge_tree":
                 fused[spec["parameters"]["sources"]] = step
-    if set(fused) != {32, 64} or not set(fused) <= set(trees):
-        raise ValueError("Require the actual32/64-source published merge trees")
+    if not fused or not set(fused) <= {16, 32, 64, 128} or not set(fused) <= set(trees):
+        raise ValueError("Require actual 16/32/64/128-source published merge trees")
 
     for sources in sorted(fused):
         spec = describe(trees[sources][0])
@@ -55,6 +55,7 @@ def main():
         )
         candidate = torch.empty(spec["operands"][0]["shape"], dtype=torch.float32, device="npu")
         lengths_gpu = torch.empty((capacity, 1), dtype=torch.int32, device="npu")
+        active_gpu = torch.ones((1,), dtype=torch.int32, device="npu")
         engines = []
         for root, steps in [
             (args.baseline.parent, trees[sources]),
@@ -78,6 +79,8 @@ def main():
                 operands = [tensors[-1], out]
                 if desc["op"] == "topk.merge_tree":
                     operands.insert(1, lengths_gpu)
+                    if desc["parameters"].get("active_guard"):
+                        operands.append(active_gpu)
                 pointers = (ctypes.c_void_p * len(operands))(*(t.data_ptr() for t in operands))
                 calls.append((function, pointers))
                 tensors.append(out)

@@ -815,3 +815,82 @@ fn request_input_contract_rejects_empty_prompts_and_preserves_visual_images() {
         .is_err()
     );
 }
+
+#[test]
+fn sync_generation_surfaces_sampling_failure_and_skips_caching() {
+    let mut ok_req = request(output(), crate::sampling::Options::default());
+    ok_req.limit = 4;
+    ok_req.prefilling = false;
+    ok_req.device_sampling = true;
+    let mut ok_step = 0u32;
+    let mut ok_emitted = vec![];
+    let (count, cache) = drive_generation(
+        &mut ok_req,
+        &|| false,
+        |req| {
+            ok_step += 1;
+            let token = req.accept_output(&Output {
+                owner: req.slot,
+                token: ok_step,
+                value: 1.,
+                ..Default::default()
+            })?;
+            Ok(vec![StepOutput {
+                request: 0,
+                tokens: vec![token],
+            }])
+        },
+        |token| {
+            ok_emitted.push(token);
+            true
+        },
+    )
+    .unwrap();
+    assert_eq!((count, cache), (4, true));
+    assert_eq!(ok_emitted, vec![1, 2, 3, 4]);
+
+    let mut failed_req = request(output(), crate::sampling::Options::default());
+    failed_req.limit = 4;
+    failed_req.prefilling = false;
+    failed_req.device_sampling = true;
+    let mut step_index = 0usize;
+    let mut emitted = vec![];
+    let err = drive_generation(
+        &mut failed_req,
+        &|| false,
+        |req| {
+            step_index += 1;
+            let out = if step_index <= 2 {
+                Output {
+                    owner: req.slot,
+                    token: step_index as u32,
+                    value: 1.,
+                    ..Default::default()
+                }
+            } else {
+                Output {
+                    owner: req.slot,
+                    error: Some("Injected sampling error".into()),
+                    ..Default::default()
+                }
+            };
+            match req.accept_output(&out) {
+                Ok(token) => Ok(vec![StepOutput {
+                    request: 0,
+                    tokens: vec![token],
+                }]),
+                Err(_) if req.decoder.failure().is_some() => Ok(vec![]),
+                Err(error) => Err(error),
+            }
+        },
+        |token| {
+            emitted.push(token);
+            true
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "Injected sampling error");
+    assert_eq!(emitted, vec![1, 2]);
+    assert_eq!(failed_req.failure(), Some("Injected sampling error"));
+    assert!(failed_req.is_finished());
+}

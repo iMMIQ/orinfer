@@ -476,6 +476,131 @@ class TopKTreeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             causal_lengths(producer, steps, describe, batch, definitions)
 
+    def test_128_way_four_level_tree_fuses_end_to_end_and_rejects_nested_subchains(self):
+        from unittest.mock import patch
+        from orinfer_build.models.deepseek_v41 import fuse_topk
+
+        sources_seq = [128, 32, 8, 2]
+        descriptions = {
+            f"m{i}.json": dict(
+                op="topk.merge",
+                parameters=dict(sources=s, selected=512, _row_capacity=256),
+                operands=[
+                    dict(name="candidates", dtype="f32", shape=[256, s, 1024], access="read"),
+                    dict(
+                        name="out",
+                        dtype="f32",
+                        shape=[256, (s + 3) // 4, 1024],
+                        access="write",
+                    ),
+                ],
+            )
+            for i, s in enumerate(sources_seq)
+        }
+        producer = dict(
+            op="kernel", manifest="producer.json", buffers=["work", "pointers", "active"]
+        )
+        descriptions["producer.json"] = dict(
+            op="private_rows.indexer_fused_causal_topk",
+            parameters=dict(
+                length=128 * 4096,
+                _owner_token_capacity=256,
+                _owner_aliases=dict(
+                    query_owner="int8", indices_owner="int32", candidates_owner="float32"
+                ),
+            ),
+            operands=[],
+        )
+        merge_steps = [
+            dict(op="kernel", manifest=f"m{i}.json", buffers=[f"b{i}", f"b{i + 1}"], fixed_rows=17)
+            for i in range(4)
+        ]
+        full_body = [producer, *merge_steps]
+
+        def describe(step):
+            return descriptions[step["manifest"]]
+
+        self.assertEqual(fuse_topk.merge_chain(full_body, 1, describe), merge_steps)
+        # Nested 32->8->2 subchain preceded by 128-way merge must not match as a root.
+        self.assertIsNone(fuse_topk.merge_chain(full_body, 2, describe))
+        with self.assertRaises(ValueError):
+            fuse_topk.merge_chain(merge_steps[:-1], 0, describe)
+
+        batch = dict(
+            active="active",
+            pointers=dict(pointers=[0, 1, 2]),
+            columns=[
+                dict(buffer="q", row_bytes=4, row_partition=8),
+                dict(buffer="lengths", row_bytes=4, row_partition=8),
+                dict(buffer="b0", row_bytes=128 * 1024 * 4, row_partition=8),
+            ],
+        )
+        definitions = dict(
+            active=dict(name="active", bytes=4),
+            lengths=dict(name="lengths", bytes=256 * 4),
+            b0=dict(name="b0", bytes=256 * 128 * 1024 * 4),
+            b1=dict(name="b1", bytes=256 * 32 * 1024 * 4),
+            b2=dict(name="b2", bytes=256 * 8 * 1024 * 4),
+            b3=dict(name="b3", bytes=256 * 2 * 1024 * 4),
+            b4=dict(name="b4", bytes=256 * 1024 * 4),
+        )
+        self.assertEqual(
+            fuse_topk.causal_lengths(producer, merge_steps, describe, batch, definitions), "lengths"
+        )
+
+        model = dict(
+            batch=batch,
+            ranks=[
+                dict(
+                    rank=0,
+                    buffers=list(definitions.values()),
+                    packets=[
+                        dict(
+                            role="target",
+                            batch_decode=False,
+                            min_rows=512,
+                            rows=512,
+                            body=deepcopy(full_body),
+                            head=[],
+                        )
+                    ],
+                )
+            ],
+        )
+        captured_tasks = {}
+
+        def fake_compile_and_replace(m, tasks, base, workers, compiler):
+            captured_tasks.update(tasks)
+            task = next(iter(tasks.values()))
+            for rank in m["ranks"]:
+                for packet in rank["packets"]:
+                    for step in packet["body"]:
+                        if step.get("manifest") == task["key"]:
+                            step["manifest"] = "compiled/merge_tree_128.json"
+
+        with (
+            patch.object(
+                fuse_topk,
+                "stage_plan",
+                return_value=(model, Path("unused"), describe),
+            ),
+            patch.object(fuse_topk, "compile_and_replace", side_effect=fake_compile_and_replace),
+            patch.object(fuse_topk, "finalize_plan", side_effect=lambda *a, **kw: kw["report"]),
+        ):
+            report = fuse_topk.build(Path("in.json"), Path("out"), workers=1)
+
+        self.assertEqual(report["kernels"], 1)
+        self.assertEqual(report["families"], [dict(rank=0, family=512, trees=1)])
+        task = next(iter(captured_tasks.values()))
+        self.assertEqual(task["module"], "kernels.ascend.topk")
+        self.assertEqual(task["name"], "merge_tree")
+        self.assertEqual(task["arguments"]["sources"], 128)
+        self.assertTrue(task["arguments"]["active_guard"])
+        new_body = model["ranks"][0]["packets"][0]["body"]
+        self.assertEqual(len(new_body), 2)
+        self.assertEqual(new_body[1]["manifest"], "compiled/merge_tree_128.json")
+        self.assertEqual(new_body[1]["buffers"], ["b0", "lengths", "b4", "active"])
+
 
 class LocalIndexerChainTests(unittest.TestCase):
     def fixture(self):

@@ -346,7 +346,7 @@ impl Runtime {
             &resolve_file(&package_root, &package.plan.file)?,
             root,
             options.mtp_drafts,
-            options.cuda_graph != crate::execution::CudaGraphMode::Off,
+            options.cuda_graph,
         )?;
         let draft_limit = options
             .mtp_drafts
@@ -366,13 +366,17 @@ impl Runtime {
             },
             &package_root,
         )?;
-        let rejection_supported = team
-            .model
-            .sampling
-            .as_ref()
-            .is_some_and(|s| s.rejection.is_some());
-        let rejection_sampling =
-            crate::backend::ascend::sampling::rejection_requested(rejection_supported)?;
+        let rejection_supported = draft_limit > 0
+            && team
+                .model
+                .sampling
+                .as_ref()
+                .is_some_and(|s| s.rejection.is_some());
+        let rejection_sampling = if draft_limit > 0 {
+            crate::backend::ascend::sampling::rejection_requested(rejection_supported)?
+        } else {
+            false
+        };
         if rejection_sampling {
             let contract = team
                 .model
@@ -1624,7 +1628,7 @@ impl Runtime {
         if request.released {
             return Ok(());
         }
-        if cache && request.cache_generated {
+        if cache && request.cache_generated && request.failure().is_none() {
             self.store(request, None)?;
         }
         self.defer_release_resident(request.slot);
@@ -1672,40 +1676,59 @@ impl Runtime {
         limit: usize,
         options: &crate::sampling::Options,
         cancelled: impl Fn() -> bool,
-        mut emit: impl FnMut(u32) -> bool,
+        emit: impl FnMut(u32) -> bool,
     ) -> Result<usize> {
         let hints = std::mem::take(&mut self.hints);
         let mut request = self.start_request(
             generation_input(input, images, limit, options, hints),
             &cancelled,
         )?;
-        let mut delivered = 0;
-        let mut stopped = false;
-        let result = (|| {
-            while !request.is_finished() && !stopped {
-                if cancelled() {
-                    return Err("Request cancelled".into());
-                }
-                for step in
-                    self.advance_requests(&mut [&mut request], &scheduler::Options::default())?
-                {
-                    for token in step.tokens {
-                        delivered += 1;
-                        if !emit(token) {
-                            stopped = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            Ok(delivered)
-        })();
-        let cleanup = self.finish_request(&mut request, result.is_ok() && !cancelled());
+        let result = drive_generation(
+            &mut request,
+            &cancelled,
+            |request| self.advance_requests(&mut [request], &scheduler::Options::default()),
+            emit,
+        );
+        let cache = result.as_ref().is_ok_and(|&(_, cache)| cache);
+        let cleanup = self.finish_request(&mut request, cache);
         match (result, cleanup) {
-            (Ok(n), Ok(())) => Ok(n),
+            (Ok((n, _)), Ok(())) => Ok(n),
             (Err(e), _) | (_, Err(e)) => Err(e),
         }
     }
+}
+
+fn drive_generation(
+    request: &mut Request,
+    cancelled: &impl Fn() -> bool,
+    mut advance: impl FnMut(&mut Request) -> Result<Vec<StepOutput>>,
+    mut emit: impl FnMut(u32) -> bool,
+) -> Result<(usize, bool)> {
+    let mut delivered = 0;
+    let mut stopped = false;
+    while !request.is_finished() && !stopped {
+        if cancelled() {
+            return Err("Request cancelled".into());
+        }
+        for step in advance(request)? {
+            for token in step.tokens {
+                delivered += 1;
+                if !emit(token) {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        if let Some(error) = request.failure() {
+            return Err(error.to_owned());
+        }
+    }
+    if let Some(error) = request.failure() {
+        return Err(error.to_owned());
+    }
+    let cache =
+        request.failure().is_none() && delivered == request.generated_tokens() && !cancelled();
+    Ok((delivered, cache))
 }
 
 #[allow(clippy::too_many_arguments)]

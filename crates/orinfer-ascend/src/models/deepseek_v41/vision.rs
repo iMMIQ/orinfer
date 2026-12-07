@@ -527,7 +527,10 @@ impl Encoder {
             CapturePolicy::Immediate => true,
         };
         // Capture only after the first real execution; capture itself is not an inference.
-        if session.graphs_enabled() && should_capture && frame.graphs.is_none() {
+        if session.graphs_enabled_for(crate::execution::ExecutionPhase::Vision)
+            && should_capture
+            && frame.graphs.is_none()
+        {
             let mut graphs = Vec::with_capacity(self.segment_ends.len());
             let mut begin = 0;
             for &end in &self.segment_ends {

@@ -345,6 +345,7 @@ impl Worker {
                     .unwrap_or(0),
             )
             .ok_or("Sampling workspace budget overflow")?;
+        let drafts_enabled = rank.packets.iter().any(|p| p.role == PacketRole::Draft);
         let needed = needed
             .checked_add(
                 model
@@ -355,7 +356,13 @@ impl Worker {
                             .batch
                             .as_ref()
                             .ok_or("Device input batch contract missing")?;
-                        c.bytes(&rank, model.capacity, batch.owners, batch.output_capacity())
+                        c.bytes(
+                            &rank,
+                            model.capacity,
+                            batch.owners,
+                            batch.output_capacity(),
+                            drafts_enabled,
+                        )
                     })
                     .transpose()?
                     .unwrap_or(0),
@@ -626,6 +633,7 @@ impl Worker {
                 &rank,
                 batch.owners,
                 batch.output_capacity(),
+                drafts_enabled,
             )?);
         }
         if model.batch.is_some() {

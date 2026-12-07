@@ -880,6 +880,20 @@ impl Layout {
             work_padding,
         })
     }
+    pub(super) fn execution_phase(&self) -> crate::execution::ExecutionPhase {
+        if self.role == super::PacketRole::Draft
+            || self.decode
+            || (!self.decoder_roles.is_empty()
+                && self
+                    .decoder_roles
+                    .iter()
+                    .all(|r| *r == super::replay::Role::Continue))
+        {
+            crate::execution::ExecutionPhase::Decode
+        } else {
+            crate::execution::ExecutionPhase::Prefill
+        }
+    }
     pub(super) fn enable_bucketing(&mut self) {
         self.bucketed = true;
         if !self.decode {

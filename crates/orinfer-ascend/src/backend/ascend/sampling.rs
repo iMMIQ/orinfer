@@ -13,6 +13,8 @@ use std::path::Path;
 mod processed;
 mod rejection;
 pub(crate) use processed::{Parameters, Sample, Summary, report};
+#[cfg(test)]
+pub(crate) use rejection::Contract as RejectionContract;
 pub(crate) use rejection::{Proposal as RejectionProposal, requested as rejection_requested};
 
 #[derive(Clone, Deserialize)]

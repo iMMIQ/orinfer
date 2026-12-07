@@ -92,6 +92,7 @@ impl Contract {
         context: usize,
         owners: usize,
         outputs: usize,
+        drafts_enabled: bool,
     ) -> Result<usize> {
         if !(1..=8192).contains(&self.capacity)
             || !(1..=128).contains(&owners)
@@ -99,17 +100,27 @@ impl Contract {
         {
             return Err("Invalid device continuation capacity".into());
         }
-        let tables = banks(rank)
-            .into_iter()
-            .try_fold(0usize, |n, (_, first, columns)| {
+        let bank_set = banks(rank);
+        let tables = bank_set
+            .iter()
+            .try_fold(0usize, |n, &(_, first, columns)| {
                 super::packet::embedding_span(first, columns)?;
                 n.checked_add(VOCAB * columns * 2)
                     .ok_or_else(|| "Embedding bank budget overflow".to_string())
             })?;
+        let draft_bank_bytes = VOCAB / 8 * WIDTH * 2;
+        let need_draft_bank = drafts_enabled
+            || !bank_set
+                .iter()
+                .any(|&(_, _, columns)| VOCAB * columns * 2 >= draft_bank_bytes);
+        let draft_aux = if drafts_enabled {
+            (owners + 1) * WIDTH * 2 + owners * WIDTH * 2 * 2
+        } else {
+            owners * WIDTH * 2
+        };
         Ok(tables
-            + VOCAB / 8 * WIDTH * 2
-            + (owners + 1) * WIDTH * 2
-            + owners * WIDTH * 2 * 2
+            + if need_draft_bank { draft_bank_bytes } else { 0 }
+            + draft_aux
             + context * 128 * 4
             + self.capacity * (32 + 8 + 512)
             + owners * (32 + 16 + DRAFTS * 4)
@@ -170,7 +181,7 @@ impl Contract {
         }
         let mut checked = BTreeSet::new();
         for rank in &model.ranks {
-            self.bytes(rank, model.capacity, owners, outputs)?;
+            self.bytes(rank, model.capacity, owners, outputs, true)?;
             for p in &rank.packets {
                 for c in [&p.coordinates]
                     .into_iter()
@@ -343,10 +354,10 @@ pub(super) struct Runtime {
     templates: BTreeMap<String, Rc<Template>>,
     banks: BTreeMap<Bank, Buffer>,
     draft_bank: Buffer,
-    draft_mask: Buffer,
-    draft_cache: Buffer,
+    draft_mask: Option<Buffer>,
+    draft_cache: Option<Buffer>,
     draft_local: Buffer,
-    draft_reduced: Buffer,
+    draft_reduced: Option<Buffer>,
     rope: Buffer,
     state: Buffer,
     proposals: Buffer,
@@ -373,13 +384,20 @@ impl Runtime {
         rank: &Rank,
         owners: usize,
         outputs: usize,
+        drafts_enabled: bool,
     ) -> Result<Self> {
         let session = &worker.session;
         let templates = c
             .manifests()
             // Keep the legacy hash asset in package validation. Host-resident
             // Engram tables use the shared CPU hasher without a device fence.
-            .filter(|name| *name != c.hashes)
+            .filter(|name| {
+                *name != c.hashes
+                    && (drafts_enabled
+                        || (*name != c.draft_embedding
+                            && *name != c.scatter_embedding
+                            && *name != c.save_draft))
+            })
             .map(|name| {
                 Ok((
                     name.to_owned(),
@@ -425,26 +443,44 @@ impl Runtime {
         }
         let state = session.allocate(owners * 16)?;
         session.fill(&state, 0)?.wait()?;
-        let source = worker.checkpoint.read(DRAFT_EMBEDDING)?;
-        if source.dtype != safetensors::Dtype::BF16 || source.shape != [VOCAB, WIDTH] {
-            return Err("Draft vocabulary embedding checkpoint differs".into());
-        }
         let bytes = VOCAB / 8 * WIDTH * 2;
-        let draft_bank = session.allocate(bytes)?;
-        let start = rank.rank as usize * bytes;
-        super::upload(session, &draft_bank, &source.data[start..start + bytes])?;
-        let draft_mask = session.allocate(WIDTH * 2)?;
-        let start = 128799 * WIDTH * 2;
-        super::upload(session, &draft_mask, &source.data[start..start + WIDTH * 2])?;
+        let (draft_bank, draft_mask, draft_cache, draft_reduced) = if drafts_enabled {
+            let source = worker.checkpoint.read(DRAFT_EMBEDDING)?;
+            if source.dtype != safetensors::Dtype::BF16 || source.shape != [VOCAB, WIDTH] {
+                return Err("Draft vocabulary embedding checkpoint differs".into());
+            }
+            let draft_bank = session.allocate(bytes)?;
+            let start = rank.rank as usize * bytes;
+            super::upload(session, &draft_bank, &source.data[start..start + bytes])?;
+            let draft_mask = session.allocate(WIDTH * 2)?;
+            let start = 128799 * WIDTH * 2;
+            super::upload(session, &draft_mask, &source.data[start..start + WIDTH * 2])?;
+            (
+                draft_bank,
+                Some(draft_mask),
+                Some(session.allocate(owners * WIDTH * 2)?),
+                Some(session.allocate(owners * WIDTH * 2)?),
+            )
+        } else {
+            // `frontier.commit` only reads `table` when `winner == mapping[row, 3]`;
+            // with drafts disabled we pass a sentinel rank (-100) so `draft_bank` is
+            // never read and reuse a resident read-only embedding bank when large enough.
+            let draft_bank = if let Some(reuse) = tables.values().find(|b| b.bytes() >= bytes) {
+                reuse.slice(0, bytes)?
+            } else {
+                session.allocate(bytes)?
+            };
+            (draft_bank, None, None, None)
+        };
         Ok(Self {
             contract: c.clone(),
             templates,
             banks: tables,
             draft_bank,
             draft_mask,
-            draft_cache: session.allocate(owners * WIDTH * 2)?,
+            draft_cache,
             draft_local: session.allocate(owners * WIDTH * 2)?,
-            draft_reduced: session.allocate(owners * WIDTH * 2)?,
+            draft_reduced,
             rope,
             state,
             proposals: session.allocate(owners * DRAFTS * 4)?,
@@ -722,14 +758,19 @@ impl Runtime {
             return Err("Device embedding requires an embedding step".into());
         };
         if packet.role == PacketRole::Draft {
+            let draft_cache = self
+                .draft_cache
+                .as_ref()
+                .ok_or("Draft embedding disabled")?;
+            let draft_mask = self.draft_mask.as_ref().ok_or("Draft embedding disabled")?;
             let name = self.contract.draft_embedding.clone();
             return self.bind(
                 session,
                 &name,
                 &[
                     self.mapping.clone(),
-                    self.draft_cache.clone(),
-                    self.draft_mask.clone(),
+                    draft_cache.clone(),
+                    draft_mask.clone(),
                     destination.clone(),
                 ],
                 rows,
@@ -785,6 +826,9 @@ impl Runtime {
         packet: &Packet,
         layout: &Layout,
     ) -> Result<()> {
+        if self.draft_cache.is_none() {
+            return Err("Draft continuation disabled".into());
+        }
         let mapping = self.owner_mapping(layout);
         self.upload_owners(&worker.session, mapping)?;
         let name = self.contract.save_draft.clone();
@@ -848,12 +892,17 @@ impl Runtime {
                 continue;
             }
             let position = layout.rows.starts[lane] + layout.output_positions[at];
+            let rank_selector = if self.draft_cache.is_some() {
+                worker.rank as i32
+            } else {
+                -100
+            };
             entries.extend(
                 [
                     segment.slot as i32,
                     at as i32,
                     count as i32,
-                    worker.rank as i32,
+                    rank_selector,
                     position as i32,
                     layout.rows.starts[lane] as i32,
                     self.epochs[segment.slot],
@@ -887,28 +936,28 @@ impl Runtime {
                 count,
             )?
             .enqueue(&worker.session)?;
-            // Only the selected token's vocabulary owner contributes a value;
-            // all other ranks contribute zero. One BF16 value plus zeros
-            // preserves its value and keeps communication bounded by owners.
-            worker.comm.all_reduce_sum(
-                &worker.session,
-                &self.draft_local,
-                &self.draft_reduced,
-                (count * WIDTH) as u64,
-                Element::Bfloat16,
-            )?;
-            let name = self.contract.scatter_embedding.clone();
-            self.bind(
-                &worker.session,
-                &name,
-                &[
-                    self.owners.clone(),
-                    self.draft_reduced.clone(),
-                    self.draft_cache.clone(),
-                ],
-                count,
-            )?
-            .enqueue(&worker.session)?;
+            if let (Some(draft_reduced), Some(draft_cache)) =
+                (self.draft_reduced.clone(), self.draft_cache.clone())
+            {
+                // Only the selected token's vocabulary owner contributes a value;
+                // all other ranks contribute zero. One BF16 value plus zeros
+                // preserves its value and keeps communication bounded by owners.
+                worker.comm.all_reduce_sum(
+                    &worker.session,
+                    &self.draft_local,
+                    &draft_reduced,
+                    (count * WIDTH) as u64,
+                    Element::Bfloat16,
+                )?;
+                let name = self.contract.scatter_embedding.clone();
+                self.bind(
+                    &worker.session,
+                    &name,
+                    &[self.owners.clone(), draft_reduced, draft_cache],
+                    count,
+                )?
+                .enqueue(&worker.session)?;
+            }
         }
         Ok(())
     }

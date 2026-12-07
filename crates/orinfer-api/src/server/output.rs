@@ -290,8 +290,9 @@ impl Output {
             }
             if let Some(dsml_call) = self.dsml_call.as_mut() {
                 let limit = stop_limit;
+                let flush = final_chunk || stop.is_some();
                 let (consumed, event) =
-                    dsml_call.advance(&self.pending[..limit], self.controls.as_deref())?;
+                    dsml_call.advance(&self.pending[..limit], self.controls.as_deref(), flush)?;
                 let waiting = event.is_none();
                 self.drain(consumed);
                 match event {

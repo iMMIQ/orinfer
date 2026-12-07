@@ -35,6 +35,7 @@ impl Call {
         &mut self,
         input: &str,
         controls: Controls<'_>,
+        flush: bool,
     ) -> Result<(usize, Option<Event>)> {
         match self.stage {
             Stage::Name => {
@@ -99,7 +100,12 @@ impl Call {
             }
             Stage::Value(string) => {
                 let end = find_marker(input, controls, PARAMETER_END);
-                let count = end.unwrap_or_else(|| input.len() - suffix(input, PARAMETER_END));
+                let hold = if flush {
+                    0
+                } else {
+                    suffix(input, PARAMETER_END)
+                };
+                let count = end.unwrap_or_else(|| input.len() - hold);
                 let value = &input[..count];
                 let fragment = if string {
                     let encoded = serde_json::to_string(value).unwrap();
@@ -345,6 +351,135 @@ mod tests {
             assert_eq!(ws_part.calls, ws_whole.calls, "ws split={split}");
             assert_eq!(ws_part.content, ws_whole.content, "ws split={split}");
             assert_eq!(ws_streamed, ws_whole_streamed, "ws split={split}");
+        }
+    }
+
+    #[test]
+    fn dsml_parameter_truncation_and_stop_preserve_closing_tag_prefixes_at_every_split() {
+        let header = "<｜DSML｜ calls><｜DSML｜ invoke name=\"edit\"><｜DSML｜ parameter name=\"text\" string=\"true\">";
+        let run = |chunks: &[&str], stops: Vec<String>, exhausted: bool| {
+            let mut p = Output::new(false, tools(), stops, "t");
+            p.tool_format(ToolFormat::DeepSeekV41);
+            let mut deltas = vec![];
+            for chunk in chunks {
+                deltas.extend(p.push(chunk, false).unwrap());
+            }
+            deltas.extend(p.finish(exhausted, &json!("auto"), true).unwrap());
+            let streamed = deltas
+                .iter()
+                .filter_map(|d| d["tool_calls"][0]["function"]["arguments"].as_str())
+                .collect::<String>();
+            (p, streamed)
+        };
+
+        // Length-limit truncation ending in prefixes of `</｜DSML｜ parameter>`.
+        for tail in ["before<", "before</", "before</｜DSML｜"] {
+            let raw = format!("{header}{tail}");
+            let expected = format!("{{\"text\":\"{tail}");
+            for split in (0..=raw.len()).filter(|&n| raw.is_char_boundary(n)) {
+                let (p, streamed) = run(&[&raw[..split], &raw[split..]], vec![], true);
+                assert!(!p.stopped, "tail={tail} split={split}");
+                assert!(p.incomplete_call, "tail={tail} split={split}");
+                assert_eq!(p.finish_reason(true), "length", "tail={tail} split={split}");
+                assert_eq!(p.calls.len(), 1, "tail={tail} split={split}");
+                assert_eq!(
+                    p.calls[0]["function"]["arguments"], expected,
+                    "tail={tail} split={split}"
+                );
+                assert_eq!(streamed, expected, "tail={tail} split={split}");
+            }
+        }
+
+        // User stop immediately following prefixes of `</｜DSML｜ parameter>`.
+        for tail in ["before<", "before</", "before</｜DSML｜"] {
+            let raw = format!(
+                "{header}{tail}STOPafter</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            );
+            let expected = format!("{{\"text\":\"{tail}");
+            for split in (0..=raw.len()).filter(|&n| raw.is_char_boundary(n)) {
+                let (p, streamed) =
+                    run(&[&raw[..split], &raw[split..]], vec!["STOP".into()], false);
+                assert!(p.stopped, "tail={tail} split={split}");
+                assert!(p.incomplete_call, "tail={tail} split={split}");
+                assert_eq!(
+                    p.finish_reason(false),
+                    "length",
+                    "tail={tail} split={split}"
+                );
+                assert_eq!(p.calls.len(), 1, "tail={tail} split={split}");
+                assert_eq!(
+                    p.calls[0]["function"]["arguments"], expected,
+                    "tail={tail} split={split}"
+                );
+                assert_eq!(streamed, expected, "tail={tail} split={split}");
+            }
+        }
+
+        // A complete parameter terminator before STOP still closes the parameter normally.
+        let closed_before_stop = format!("{header}before</｜DSML｜ parameter>STOP");
+        for split in
+            (0..=closed_before_stop.len()).filter(|&n| closed_before_stop.is_char_boundary(n))
+        {
+            let (p, streamed) = run(
+                &[&closed_before_stop[..split], &closed_before_stop[split..]],
+                vec!["STOP".into()],
+                false,
+            );
+            assert!(p.stopped, "closed split={split}");
+            assert_eq!(
+                p.calls[0]["function"]["arguments"], "{\"text\":\"before\"",
+                "closed split={split}"
+            );
+            assert_eq!(streamed, "{\"text\":\"before\"", "closed split={split}");
+        }
+
+        // Non-string parameter truncated on a `<` / `</` prefix also flushes cleanly.
+        let non_string_header = "<｜DSML｜ calls><｜DSML｜ invoke name=\"edit\"><｜DSML｜ parameter name=\"count\" string=\"false\">";
+        let (ns_eof, ns_eof_streamed) = run(&[&format!("{non_string_header}42</")], vec![], true);
+        assert_eq!(ns_eof.calls[0]["function"]["arguments"], "{\"count\":42</");
+        assert_eq!(ns_eof_streamed, "{\"count\":42</");
+        let (ns_stop, ns_stop_streamed) = run(
+            &[&format!("{non_string_header}42<STOP")],
+            vec!["STOP".into()],
+            false,
+        );
+        assert!(ns_stop.stopped);
+        assert_eq!(ns_stop.calls[0]["function"]["arguments"], "{\"count\":42<");
+        assert_eq!(ns_stop_streamed, "{\"count\":42<");
+
+        // Token-boundary control mode also flushes literal `</` on length limit and `<` on STOP.
+        for (stops, exhausted, tail, expected) in [
+            (vec![], true, "before</", "{\"text\":\"before</"),
+            (
+                vec!["STOP".into()],
+                false,
+                "before<STOP",
+                "{\"text\":\"before<",
+            ),
+        ] {
+            let mut p = Output::new(false, tools(), stops, "t");
+            p.tool_format(ToolFormat::DeepSeekV41);
+            p.token_boundaries();
+            let mut deltas = vec![];
+            for (chunk, special) in [
+                ("<", None),
+                ("｜DSML｜", Some("｜DSML｜")),
+                (" calls><", None),
+                ("｜DSML｜", Some("｜DSML｜")),
+                (" invoke name=\"edit\"><", None),
+                ("｜DSML｜", Some("｜DSML｜")),
+                (" parameter name=\"text\" string=\"true\">", None),
+                (tail, None),
+            ] {
+                deltas.extend(p.push_token(chunk, special).unwrap());
+            }
+            deltas.extend(p.finish(exhausted, &json!("auto"), true).unwrap());
+            let streamed = deltas
+                .iter()
+                .filter_map(|d| d["tool_calls"][0]["function"]["arguments"].as_str())
+                .collect::<String>();
+            assert_eq!(p.calls[0]["function"]["arguments"], expected);
+            assert_eq!(streamed, expected);
         }
     }
 }

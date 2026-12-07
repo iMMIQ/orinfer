@@ -355,7 +355,7 @@ struct ResidentKey {
 
 pub(super) struct Team {
     peers: Transport,
-    graphs_enabled: bool,
+    graph_mode: crate::execution::CudaGraphMode,
     handles: Vec<(JoinHandle<()>, Arc<std::sync::atomic::AtomicBool>)>,
     pub model: Arc<Model>,
     pub load_s: f64,
@@ -434,13 +434,13 @@ impl Timing {
 }
 impl Team {
     pub fn load(plan: &Path, model_dir: &Path) -> Result<Self> {
-        Self::load_with_drafts(plan, model_dir, None, true)
+        Self::load_with_drafts(plan, model_dir, None, crate::execution::CudaGraphMode::Full)
     }
     pub fn load_with_drafts(
         plan: &Path,
         model_dir: &Path,
         requested: Option<usize>,
-        graphs_enabled: bool,
+        graph_mode: crate::execution::CudaGraphMode,
     ) -> Result<Self> {
         let model_dir = model_dir
             .canonicalize()
@@ -458,6 +458,9 @@ impl Team {
             .unwrap_or(0);
         if requested.is_some_and(|limit| limit > draft_capacity) {
             return Err("Requested A2 drafts exceed the execution package capacity".into());
+        }
+        if requested == Some(0) {
+            super::plan::prune_disabled_draft(&mut model);
         }
         let mut draft_blocks = model.ranks[0]
             .packets
@@ -566,7 +569,7 @@ impl Team {
         let model = Arc::new(model);
         let mut team = Self {
             peers: Transport::with_heavy_timeout(timeout, heavy_timeout),
-            graphs_enabled,
+            graph_mode,
             handles: vec![],
             model: Arc::clone(&model),
             load_s: 0.,
@@ -649,7 +652,7 @@ impl Team {
                                 timeout_ms: heavy_timeout.as_millis() as i32,
                             },
                         )?;
-                        session.set_graphs_enabled(graphs_enabled);
+                        session.set_graph_mode(graph_mode);
                         session.enable_device_pools();
                         Worker::load(
                             session, &root, rank, &model, &model_dir, &package, layout, snapshots,
@@ -1995,6 +1998,9 @@ impl Team {
     ) -> Result<Option<BTreeMap<u64, usize>>> {
         try_combine_allocations_with(&self.peers, replies, owner, snapshot)
     }
+    pub fn graph_mode(&self) -> crate::execution::CudaGraphMode {
+        self.graph_mode
+    }
     pub fn forward(
         &self,
         layout: Layout,
@@ -2003,7 +2009,7 @@ impl Team {
     ) -> Result<(Vec<Output>, f64, f64)> {
         self.cached_budget.set(None);
         let layout = self.normalize_target_layout(layout);
-        forward(&self.peers, layout, tokens, full, self.graphs_enabled)
+        forward(&self.peers, layout, tokens, full, self.graph_mode)
     }
     #[cfg(test)]
     pub fn forward_with(
@@ -2023,7 +2029,7 @@ impl Team {
             readout.into(),
             budget,
             maintenance,
-            self.graphs_enabled,
+            self.graph_mode,
         )
     }
 
@@ -2036,7 +2042,12 @@ impl Team {
     ) -> Result<(Vec<Output>, Timing)> {
         self.cached_budget.set(None);
         let layout = self.normalize_target_layout(layout);
-        forward_with(&self.peers, layout, tokens, readout, None, || {}, graph)
+        let mode = if graph {
+            crate::execution::CudaGraphMode::Full
+        } else {
+            crate::execution::CudaGraphMode::Off
+        };
+        forward_with(&self.peers, layout, tokens, readout, None, || {}, mode)
     }
 
     pub fn offload_allocations(&self, id: u64) -> Result<BTreeMap<u64, usize>> {
@@ -2082,7 +2093,7 @@ impl Team {
     fn resident_key(&self, layout: &Layout) -> Option<ResidentKey> {
         let normalized = self.normalize_target_layout(layout.clone());
         let layout = &normalized;
-        if !self.graphs_enabled || layout.has_work_shape() {
+        if !self.graph_mode.uses_graph(layout.execution_phase()) || layout.has_work_shape() {
             return None;
         }
         let contract = self.model.batch.as_ref()?;
@@ -2141,9 +2152,15 @@ impl Team {
     /// shapes) before `/health` reports ready, removing cold ACLNN/TileLang
     /// initialization and on-path capture pauses from the serving window.
     pub fn prewarm_graphs(&self) -> Result<()> {
-        if !self.graphs_enabled || super::diag().no_prewarm {
+        if self.graph_mode == crate::execution::CudaGraphMode::Off || super::diag().no_prewarm {
             return Ok(());
         }
+        let prewarm_prefill = self
+            .graph_mode
+            .uses_graph(crate::execution::ExecutionPhase::Prefill);
+        let prewarm_decode = self
+            .graph_mode
+            .uses_graph(crate::execution::ExecutionPhase::Decode);
         let Some(contract) = self.model.batch.as_ref() else {
             return Ok(());
         };
@@ -2153,147 +2170,131 @@ impl Team {
             return Ok(());
         }
         let started = Instant::now();
-        let draft_block = self.draft_blocks.first().copied();
-        let draft_owners = if draft_block.is_some() {
-            owners.min(16)
-        } else {
-            2
-        };
-        let mut started_slots = Vec::with_capacity(draft_owners);
-        for slot in 0..draft_owners {
-            let limit = if slot < 3 { capacity } else { 128 };
+        let prewarm_owners = owners.min(16);
+        let mut started_slots = Vec::with_capacity(prewarm_owners);
+        for slot in 0..prewarm_owners {
+            let limit = if prewarm_prefill && slot < 3 {
+                capacity
+            } else {
+                128
+            };
             self.start_owner(slot, limit, None, false)?;
             started_slots.push(slot);
         }
         let capture_one = |layout: Layout| -> Result<bool> {
-            let prepared = self.begin_forward(&layout)?;
-            if !prepared.workspace_fits {
-                return Ok(false);
-            }
-            if prepared.all_graphs() {
-                return Ok(true);
-            }
-            let has_tail = prepared.states.first().is_some_and(|s| s.tail.is_some());
-            let has_head = prepared.states.first().is_some_and(|s| s.head.is_some());
-            let need = |states: Vec<CacheState>| super::batch::PartAction {
-                invalidate: false,
-                prepare: if states.iter().all(|s| *s == CacheState::Graph) {
-                    None
-                } else {
-                    Some(true)
-                },
-            };
-            let plan = SplitPlan {
-                trunk: need(prepared.states.iter().map(|s| s.trunk).collect()),
-                tail: has_tail
-                    .then(|| need(prepared.states.iter().map(|s| s.tail.unwrap()).collect())),
-                head: has_head
-                    .then(|| need(prepared.states.iter().map(|s| s.head.unwrap()).collect())),
-            };
-            if plan.any_prepare() {
-                self.peers
-                    .exchange_heavy(Command::PrepareParts(layout.clone(), plan))?;
-                self.sync_resident_graphs();
-            }
-            if let Some(key) = self.resident_key(&layout) {
+            let layout = self.normalize_target_layout(layout);
+            self.flush_pending_verification()?;
+            self.flush_pending_evictions()?;
+            self.flush_pending_releases()?;
+            self.cached_budget.set(None);
+            let captured = capture_prewarm_layout(&self.peers, &layout)?;
+            self.sync_resident_graphs();
+            if captured && let Some(key) = self.resident_key(&layout) {
                 self.resident_graphs.borrow_mut().insert(key);
             }
-            Ok(true)
+            Ok(captured)
         };
         let mut captured = 0usize;
         // 1. Pure prefill canonical Trunk buckets (also pays one-time ACLNN/TileLang load).
-        let mut pure_list = vec![
-            capacity, 7680usize, 7168usize, 6656usize, 6144usize, 5632usize, 5120usize, 4608usize,
-            4096usize, 3584usize, 3072usize, 2560usize, 2048usize, 1536usize, 1024usize, 768usize,
-            512usize, 256usize, 128usize,
-        ];
-        pure_list.retain(|&r| r <= capacity);
-        pure_list.sort_unstable_by(|a, b| b.cmp(a));
-        pure_list.dedup();
-        for pure_rows in pure_list {
-            let pure = Layout::new(
-                vec![orinfer_model_sdk::architecture::BatchSegment {
-                    slot: 0,
-                    tokens: pure_rows,
-                }],
-                vec![],
-                false,
-                capacity,
-                owners,
-            );
-            if let Ok(mut pure) = pure {
-                pure.enable_bucketing();
-                if capture_one(pure).unwrap_or(false) {
-                    captured += 1;
-                }
-            }
-            if contract
-                .decoder_replay
-                .as_ref()
-                .is_some_and(|r| r.final_prompt_only && pure_rows >= r.keep)
-                && let Ok(mut pure_final) = Layout::new(
+        if prewarm_prefill {
+            let mut pure_list = vec![
+                capacity, 7680usize, 7168usize, 6656usize, 6144usize, 5632usize, 5120usize,
+                4608usize, 4096usize, 3584usize, 3072usize, 2560usize, 2048usize, 1536usize,
+                1024usize, 768usize, 512usize, 256usize, 128usize,
+            ];
+            pure_list.retain(|&r| r <= capacity);
+            pure_list.sort_unstable_by(|a, b| b.cmp(a));
+            pure_list.dedup();
+            for pure_rows in pure_list {
+                let pure = Layout::new(
                     vec![orinfer_model_sdk::architecture::BatchSegment {
                         slot: 0,
                         tokens: pure_rows,
                     }],
-                    vec![0],
+                    vec![],
                     false,
                     capacity,
                     owners,
-                )
-            {
-                pure_final.enable_bucketing();
-                if capture_one(pure_final).unwrap_or(false) {
-                    captured += 1;
+                );
+                if let Ok(mut pure) = pure {
+                    pure.enable_bucketing();
+                    if capture_one(pure)? {
+                        captured += 1;
+                    }
+                }
+                if contract
+                    .decoder_replay
+                    .as_ref()
+                    .is_some_and(|r| r.final_prompt_only && pure_rows >= r.keep)
+                    && let Ok(mut pure_final) = Layout::new(
+                        vec![orinfer_model_sdk::architecture::BatchSegment {
+                            slot: 0,
+                            tokens: pure_rows,
+                        }],
+                        vec![0],
+                        false,
+                        capacity,
+                        owners,
+                    )
+                {
+                    pure_final.enable_bucketing();
+                    if capture_one(pure_final)? {
+                        captured += 1;
+                    }
                 }
             }
         }
         // 2. Decode-only canonical verification buckets (1..127),
         // plus 9-owner (WorkPad::Bucketed=1024) decode verification buckets (48..127).
         let output_cap = contract.output_capacity();
-        for rows in [
-            1usize, 6, 8, 9, 12, 16, 20, 24, 32, 48, 64, 80, 96, 112, 127,
-        ] {
-            if rows > capacity || rows > output_cap {
-                continue;
-            }
-            if let Ok(mut dec) = Layout::verification(
-                vec![orinfer_model_sdk::architecture::BatchSegment {
-                    slot: 0,
-                    tokens: rows,
-                }],
-                capacity,
-                owners,
-            ) {
-                dec.enable_bucketing();
-                if capture_one(dec).unwrap_or(false) {
-                    captured += 1;
-                }
-            }
-        }
-        if draft_owners >= 9 {
-            for rows in [16usize, 20, 24, 32, 48, 64, 80, 96, 112, 127] {
+        if prewarm_decode {
+            for rows in [
+                1usize, 6, 8, 9, 12, 16, 20, 24, 32, 48, 64, 80, 96, 112, 127,
+            ] {
                 if rows > capacity || rows > output_cap {
                     continue;
                 }
-                let per = (rows / 9).max(1);
-                let rem = rows.saturating_sub(per * 8);
-                if rem == 0 {
-                    continue;
+                if let Ok(mut dec) = Layout::verification(
+                    vec![orinfer_model_sdk::architecture::BatchSegment {
+                        slot: 0,
+                        tokens: rows,
+                    }],
+                    capacity,
+                    owners,
+                ) {
+                    dec.enable_bucketing();
+                    if capture_one(dec)? {
+                        captured += 1;
+                    }
                 }
-                let segs = (0..8)
-                    .map(|slot| orinfer_model_sdk::architecture::BatchSegment { slot, tokens: per })
-                    .collect();
-                if let Ok(mut dec9) = Layout::verification(segs, capacity, owners)
-                    && dec9.append_pad(8, rem, rem, None, capacity, owners).is_ok()
-                    && capture_one(dec9).unwrap_or(false)
-                {
-                    captured += 1;
+            }
+            if prewarm_owners >= 9 {
+                for rows in [16usize, 20, 24, 32, 48, 64, 80, 96, 112, 127] {
+                    if rows > capacity || rows > output_cap {
+                        continue;
+                    }
+                    let per = (rows / 9).max(1);
+                    let rem = rows.saturating_sub(per * 8);
+                    if rem == 0 {
+                        continue;
+                    }
+                    let segs = (0..8)
+                        .map(|slot| orinfer_model_sdk::architecture::BatchSegment {
+                            slot,
+                            tokens: per,
+                        })
+                        .collect();
+                    if let Ok(mut dec9) = Layout::verification(segs, capacity, owners)
+                        && dec9.append_pad(8, rem, rem, None, capacity, owners).is_ok()
+                        && capture_one(dec9)?
+                    {
+                        captured += 1;
+                    }
                 }
             }
         }
         // 3. Mixed canonical Trunks + Tail/Head buckets (both <=8 and >8 owners).
-        if let Some(replay) = contract.decoder_replay.as_ref() {
+        if prewarm_prefill && let Some(replay) = contract.decoder_replay.as_ref() {
             let mut mixed_totals = if capacity >= 6144 {
                 vec![
                     capacity, 4096usize, 2048usize, 1536usize, 1024usize, 768usize, 512usize,
@@ -2330,7 +2331,7 @@ impl Team {
                     ) && mixed
                         .append_pad(1, dec_rows, dec_rows, None, capacity, owners)
                         .is_ok()
-                        && capture_one(mixed).unwrap_or(false)
+                        && capture_one(mixed)?
                     {
                         captured += 1;
                     }
@@ -2338,22 +2339,22 @@ impl Team {
             }
             // 9- and 10-owner mixed Trunks capture WorkPad::Bucketed=1024 graphs
             // (with both <=8 and >8 decoder Tail graphs) when >8 owners are active.
-            if draft_owners >= 9 {
+            if prewarm_owners >= 9 {
                 let mut capture_large_mixed =
-                    |total_rows: usize, dec_rows: usize, total_owners: usize| {
+                    |total_rows: usize, dec_rows: usize, total_owners: usize| -> Result<()> {
                         if total_rows > capacity
                             || dec_rows >= total_rows
                             || dec_rows > output_cap
-                            || total_owners > draft_owners
+                            || total_owners > prewarm_owners
                         {
-                            return;
+                            return Ok(());
                         }
                         let dec_owners = total_owners - 1;
                         let real_dec = dec_owners - 1;
                         let per = (dec_rows / dec_owners).max(1);
                         let rem = dec_rows.saturating_sub(per * real_dec);
                         if rem == 0 {
-                            return;
+                            return Ok(());
                         }
                         let mut segs = Vec::with_capacity(real_dec + 1);
                         segs.push(orinfer_model_sdk::architecture::BatchSegment {
@@ -2378,11 +2379,12 @@ impl Team {
                             if mixed_n
                                 .append_pad(real_dec + 1, rem, rem, None, capacity, owners)
                                 .is_ok()
-                                && capture_one(mixed_n).unwrap_or(false)
+                                && capture_one(mixed_n)?
                             {
                                 captured += 1;
                             }
                         }
+                        Ok(())
                     };
                 for &total_rows in &mixed_totals {
                     let decs: &[usize] = if total_rows == capacity {
@@ -2394,7 +2396,7 @@ impl Team {
                     };
                     for &dec_rows in decs {
                         for total_owners in [9usize, 10usize] {
-                            capture_large_mixed(total_rows, dec_rows, total_owners);
+                            capture_large_mixed(total_rows, dec_rows, total_owners)?;
                         }
                     }
                 }
@@ -2402,7 +2404,7 @@ impl Team {
                 // snapped to 2560..7680; Tail/Head graphs are already shared from mixed_totals.
                 for total_rows in [7680usize, 7168, 6656, 5632, 5120, 4608, 3584, 3072, 2560] {
                     if total_rows < capacity && !mixed_totals.contains(&total_rows) {
-                        capture_large_mixed(total_rows, 64, 9);
+                        capture_large_mixed(total_rows, 64, 9)?;
                     }
                 }
             }
@@ -2456,7 +2458,7 @@ impl Team {
                                 fin.enable_bucketing();
                                 true
                             };
-                            if ready && capture_one(fin).unwrap_or(false) {
+                            if ready && capture_one(fin)? {
                                 captured += 1;
                             }
                         }
@@ -2464,7 +2466,7 @@ impl Team {
                 }
                 // 9-owner Final-window mixed buckets capture WorkPad::Bucketed=1024
                 // graphs (both >8 decoder owners and Producer+>8 total/<=8 decoder owners).
-                if draft_owners >= 9 {
+                if prewarm_owners >= 9 {
                     for &total_rows in &mixed_totals {
                         for (target_dec, target_out) in [
                             (192usize, 12usize),
@@ -2514,7 +2516,7 @@ impl Team {
                                     if fin9
                                         .append_pad(8, rem, pad_out, None, capacity, owners)
                                         .is_ok()
-                                        && capture_one(fin9).unwrap_or(false)
+                                        && capture_one(fin9)?
                                     {
                                         captured += 1;
                                     }
@@ -2556,7 +2558,7 @@ impl Team {
                                         if fin_p9
                                             .append_pad(8, rem6, pad_out6, None, capacity, owners)
                                             .is_ok()
-                                            && capture_one(fin_p9).unwrap_or(false)
+                                            && capture_one(fin_p9)?
                                         {
                                             captured += 1;
                                         }
@@ -2655,13 +2657,13 @@ impl Team {
                                     fin2.enable_bucketing();
                                     true
                                 };
-                                if ready && capture_one(fin2).unwrap_or(false) {
+                                if ready && capture_one(fin2)? {
                                     captured += 1;
                                 }
                             }
                         }
                         // >8-owner Two-Final ([Producer +] 2 Final + 6 Continue + 1 Pad = 9 decoder owners).
-                        if draft_owners >= 10 {
+                        if prewarm_owners >= 10 {
                             let per = (dec_toks / 7).max(1);
                             let rem = keep.saturating_sub(per * 6);
                             let pad_out9 = target_out.saturating_sub(2 + per * 6);
@@ -2702,7 +2704,7 @@ impl Team {
                                     if fin2_9
                                         .append_pad(base + 8, rem, pad_out9, None, capacity, owners)
                                         .is_ok()
-                                        && capture_one(fin2_9).unwrap_or(false)
+                                        && capture_one(fin2_9)?
                                     {
                                         captured += 1;
                                     }
@@ -2714,8 +2716,8 @@ impl Team {
             }
         }
         // 4. DSpark Draft block buckets (1..=16 owners) for the active auto draft block.
-        if let Some(&block) = self.draft_blocks.first() {
-            for n in 1..=draft_owners {
+        if prewarm_decode && let Some(&block) = self.draft_blocks.first() {
+            for n in 1..=prewarm_owners {
                 let segments = (0..n)
                     .map(|slot| orinfer_model_sdk::architecture::BatchSegment {
                         slot,
@@ -2729,7 +2731,7 @@ impl Team {
                 };
                 if let Ok(mut draft) = built {
                     draft.role = super::PacketRole::Draft;
-                    if capture_one(draft).unwrap_or(false) {
+                    if capture_one(draft)? {
                         captured += 1;
                     }
                 }
@@ -2738,10 +2740,10 @@ impl Team {
         if !started_slots.is_empty() {
             self.exchange(Command::Release(None))?;
         }
-        // Pre-reserve zero-HBM VMM virtual address sets for up to `draft_owners`
+        // Pre-reserve zero-HBM VMM virtual address sets for up to `prewarm_owners`
         // so admissions avoid cold `aclrtReserveMemAddress` syscalls without
         // pinning physical owner HBM away from the prefix cache.
-        self.exchange(Command::PrewarmVmmSets(draft_owners))?;
+        self.exchange(Command::PrewarmVmmSets(prewarm_owners))?;
         eprintln!(
             "A2 PREWARM READY after {:.3}s; graphs={captured}; resident={}",
             started.elapsed().as_secs_f64(),
@@ -3047,7 +3049,7 @@ impl Team {
                 budget,
             },
             maintenance,
-            self.graphs_enabled,
+            self.graph_mode,
         )?;
         if let Some((min_free, max_free, min_sess, min_idle)) = budget_hint {
             self.rank_free_range.set((min_free, max_free));
@@ -3520,17 +3522,10 @@ fn forward(
     layout: Layout,
     tokens: Vec<Vec<u32>>,
     full: bool,
-    graphs_enabled: bool,
+    graph_mode: crate::execution::CudaGraphMode,
 ) -> Result<(Vec<Output>, f64, f64)> {
-    let (outputs, timing) = forward_with(
-        peers,
-        layout,
-        tokens,
-        full.into(),
-        None,
-        || {},
-        graphs_enabled,
-    )?;
+    let (outputs, timing) =
+        forward_with(peers, layout, tokens, full.into(), None, || {}, graph_mode)?;
     Ok((outputs, timing.seconds, timing.preparation))
 }
 #[cfg(test)]
@@ -3567,6 +3562,79 @@ fn begin_forward(peers: &Transport, layout: &Layout) -> Result<PreparedForward> 
         states,
         workspace_fits,
     })
+}
+
+fn plan_prewarm_part(states: &[CacheState]) -> Result<PartAction> {
+    if states.is_empty() {
+        return Err("Missing A2 TP cache states".into());
+    }
+    if states.iter().all(|s| *s == CacheState::Graph) {
+        return Ok(PartAction {
+            invalidate: false,
+            prepare: None,
+        });
+    }
+    let missing = states.contains(&CacheState::Missing);
+    let all_missing = states.iter().all(|s| *s == CacheState::Missing);
+    let graphs = states.contains(&CacheState::Graph);
+    Ok(PartAction {
+        invalidate: (!all_missing && missing) || graphs,
+        prepare: Some(true),
+    })
+}
+
+fn plan_prewarm_parts(states: &[SplitStates]) -> Result<SplitPlan> {
+    if states.is_empty() {
+        return Err("Missing A2 TP cache states".into());
+    }
+    let has_tail = states[0].tail.is_some();
+    let has_head = states[0].head.is_some();
+    if states
+        .iter()
+        .any(|s| s.tail.is_some() != has_tail || s.head.is_some() != has_head)
+    {
+        return Err("TP split packet shapes disagree across ranks".into());
+    }
+    let trunk = plan_prewarm_part(&states.iter().map(|s| s.trunk).collect::<Vec<_>>())?;
+    let tail = has_tail
+        .then(|| {
+            let part = states.iter().map(|s| s.tail.unwrap()).collect::<Vec<_>>();
+            plan_prewarm_part(&part)
+        })
+        .transpose()?;
+    let head = has_head
+        .then(|| {
+            let part = states.iter().map(|s| s.head.unwrap()).collect::<Vec<_>>();
+            plan_prewarm_part(&part)
+        })
+        .transpose()?;
+    Ok(SplitPlan { trunk, tail, head })
+}
+
+fn capture_prewarm_layout(peers: &Transport, layout: &Layout) -> Result<bool> {
+    let prepared = begin_forward(peers, layout)?;
+    if !prepared.workspace_fits {
+        return Ok(false);
+    }
+    if prepared.all_graphs() {
+        return Ok(true);
+    }
+    let plan = plan_prewarm_parts(&prepared.states)?;
+    if plan.any_invalidate() {
+        exchange(
+            peers,
+            Command::InvalidateParts(
+                layout.clone(),
+                plan.trunk.invalidate,
+                plan.tail.is_some_and(|a| a.invalidate),
+                plan.head.is_some_and(|a| a.invalidate),
+            ),
+        )?;
+    }
+    if plan.any_prepare() {
+        peers.exchange_heavy(Command::PrepareParts(layout.clone(), plan))?;
+    }
+    Ok(true)
 }
 
 fn part_action(plan: &preparation::Plan) -> PartAction {
@@ -3628,7 +3696,7 @@ fn forward_with(
     readout: Readout,
     budget: Option<CaptureBudget>,
     maintenance: impl FnOnce(),
-    graphs_enabled: bool,
+    graph_mode: crate::execution::CudaGraphMode,
 ) -> Result<(Vec<Output>, Timing)> {
     let prepared = begin_forward(peers, &layout)?;
     finish_forward(
@@ -3641,7 +3709,7 @@ fn forward_with(
             budget,
         },
         maintenance,
-        graphs_enabled,
+        graph_mode,
     )
     .map(|(outputs, timing, _)| (outputs, timing))
 }
@@ -3650,8 +3718,9 @@ fn plan_split_execution(
     layout: &Layout,
     states: &[SplitStates],
     budget: Option<CaptureBudget>,
-    graphs_enabled: bool,
+    graph_mode: crate::execution::CudaGraphMode,
 ) -> Result<PlannedSplit> {
+    let graphs_enabled = graph_mode.uses_graph(layout.execution_phase());
     let repeated = layout.decode
         || layout.bucketed
         || layout.role == super::PacketRole::Draft
@@ -3819,7 +3888,7 @@ fn finish_forward(
     peers: &Transport,
     dispatch: ForwardDispatch,
     maintenance: impl FnOnce(),
-    graphs_enabled: bool,
+    graph_mode: crate::execution::CudaGraphMode,
 ) -> Result<(Vec<Output>, Timing, ForwardBudgetHint)> {
     let ForwardDispatch {
         prepared,
@@ -3835,7 +3904,8 @@ fn finish_forward(
     if let Some(budget) = &mut budget {
         budget.slack_s -= started.elapsed().as_secs_f64();
     }
-    let planned = plan_split_execution(&layout, &states, budget, graphs_enabled)?;
+    let graphs_enabled = graph_mode.uses_graph(layout.execution_phase());
+    let planned = plan_split_execution(&layout, &states, budget, graph_mode)?;
     let PlannedSplit {
         split_packet,
         trunk_plan,

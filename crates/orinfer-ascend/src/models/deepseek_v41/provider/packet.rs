@@ -453,6 +453,13 @@ impl Runtime {
         }
         let capacity = self.team.rows;
         if selection.prefill_rows == 0 {
+            if !self
+                .team
+                .graph_mode()
+                .uses_graph(crate::execution::ExecutionPhase::Decode)
+            {
+                return Ok(());
+            }
             let actual = selection.layout.rows.total;
             if actual == 0 || actual > 127 {
                 return Ok(());
@@ -469,6 +476,13 @@ impl Runtime {
                     .append_pad(slot, pad_len, pad_len, None, capacity, owners)?;
                 selection.tokens.push(vec![0u32; pad_len]);
             }
+            return Ok(());
+        }
+        if !self
+            .team
+            .graph_mode()
+            .uses_graph(crate::execution::ExecutionPhase::Prefill)
+        {
             return Ok(());
         }
         let keep = self.final_decoder_window();

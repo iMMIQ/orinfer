@@ -1,4 +1,4 @@
-"""Fuse the existing three-level TopK tree with the same ordered merge helper."""
+"""Fuse the existing multi-level TopK tree with the same ordered merge helper."""
 
 from copy import deepcopy
 import json
@@ -16,17 +16,33 @@ from orinfer_build.models.deepseek_v41.transform import (
 )
 
 
+def _merge_levels(sources):
+    levels = 0
+    while sources > 1:
+        sources = (sources + 3) // 4
+        levels += 1
+    return levels
+
+
 def merge_chain(steps, index, describe):
     if steps[index]["op"] != "kernel" or describe(steps[index])["op"] != "topk.merge":
         return None
-    first = describe(steps[index])["parameters"]
-    if first["sources"] not in (32, 64):
+    if (
+        index > 0
+        and steps[index - 1]["op"] == "kernel"
+        and describe(steps[index - 1])["op"] == "topk.merge"
+        and steps[index - 1]["buffers"][1] == steps[index]["buffers"][0]
+    ):
         return None
-    chain = steps[index : index + 3]
+    first = describe(steps[index])["parameters"]
+    if first["sources"] not in (16, 32, 64, 128):
+        return None
+    depth = _merge_levels(first["sources"])
+    chain = steps[index : index + depth]
     sources = first["sources"]
     for level, step in enumerate(chain):
         if step["op"] != "kernel":
-            raise ValueError("TopK fusion requires three adjacent merge levels")
+            raise ValueError(f"TopK fusion requires {depth} adjacent merge levels")
         spec = describe(step)
         p = spec["parameters"]
         if (
@@ -42,8 +58,8 @@ def merge_chain(steps, index, describe):
         ):
             raise ValueError("TopK merge tree changes row binding or intermediate address")
         sources = (sources + 3) // 4
-    if len(chain) != 3 or sources != 1:
-        raise ValueError("TopK fusion requires a complete three-level tree")
+    if len(chain) != depth or sources != 1:
+        raise ValueError(f"TopK fusion requires a complete {depth}-level tree")
     return chain
 
 
@@ -100,9 +116,10 @@ def build(plan, output, workers=2, minimum=512, maximum=None, model_dir=None):
                     body.append(old[index])
                     index += 1
                     continue
+                depth = len(chain)
                 check_intermediate_liveness(
-                    old[index + 3 :] + packet["head"],
-                    [s["buffers"][1] for s in chain[:2]],
+                    old[index + depth :] + packet["head"],
+                    [s["buffers"][1] for s in chain[:-1]],
                     describe,
                     model["batch"],
                     definitions,
@@ -145,7 +162,7 @@ def build(plan, output, workers=2, minimum=512, maximum=None, model_dir=None):
                 )
                 body.append(launch)
                 changed += 1
-                index += 3
+                index += depth
             packet["body"] = body
             counts.append(dict(rank=rank["rank"], family=packet["min_rows"], trees=changed))
     if not tasks:
