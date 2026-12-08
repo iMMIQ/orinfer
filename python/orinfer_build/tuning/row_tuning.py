@@ -10,8 +10,11 @@ from pathlib import Path
 from orinfer_build.compiler.compile import primitive
 from orinfer_build.contracts.row_selection import aggregate_winner, ranges
 from orinfer_build.tuning.tuning import (
+    check_guards,
     compile_candidates,
+    gdn_sample,
     geometric_mean,
+    guarded,
     lowest_total_latency,
     measure,
     read_record,
@@ -169,9 +172,8 @@ class RowTuner:
             es = torch.empty(live, device="cuda", dtype=torch.float16)
 
             def fixture(kernel, config):
-                storage = torch.full((live + 1, k), 91, device="cuda", dtype=torch.int8)
-                scales = torch.full((live + 1,), 91, device="cuda", dtype=torch.float16)
-                q, s = storage[:live], scales[:live]
+                storage, q = guarded((live, k), torch.int8)
+                scales, s = guarded((live,), torch.float16)
 
                 def run():
                     launch(kernel, x, signs, q, s, live)
@@ -179,9 +181,7 @@ class RowTuner:
                 def check():
                     launch(reference, x, signs, eq, es, live)
                     assert torch.equal(q, eq) and torch.equal(s, es)
-                    assert bool(torch.all(storage[live:] == 91)) and bool(
-                        torch.all(scales[live:] == 91)
-                    )
+                    check_guards([(storage, live), (scales, live)])
 
                 return run, check, lambda: x.neg_()
 
@@ -240,9 +240,8 @@ class RowTuner:
                 b = c["block_k"]
                 rotated = torch.empty((rows, k), device="cuda", dtype=torch.float16)
                 maxima = torch.empty((rows, (k + b - 1) // b), device="cuda")
-                storage = torch.full((rows + 1, k), 91, device="cuda", dtype=torch.int8)
-                scales = torch.full((rows + 1,), 91, device="cuda", dtype=torch.float16)
-                q, s = storage[:rows], scales[:rows]
+                storage, q = guarded((rows, k), torch.int8)
+                scales, s = guarded((rows,), torch.float16)
 
                 def run():
                     launch(first, x, signs, rotated, maxima, rows)
@@ -258,9 +257,7 @@ class RowTuner:
                     assert torch.equal(q, eq) and torch.equal(s, es), (
                         "Rotation pipeline changed codes/scales"
                     )
-                    assert bool(torch.all(storage[rows:] == 91)) and bool(
-                        torch.all(scales[rows:] == 91)
-                    )
+                    check_guards([(storage, rows), (scales, rows)])
 
                 return run, check, lambda: x.neg_()
 
@@ -656,24 +653,16 @@ class RowTuner:
         reference = build(configs[0])
 
         def inputs(rows):
-            q = torch.nn.functional.normalize(
-                torch.randn((self.hk, rows, 128), device="cuda"), dim=-1
-            ).half()
-            k = torch.nn.functional.normalize(torch.randn_like(q.float()), dim=-1).half()
-            v = torch.randn((self.hv, rows, 128), device="cuda", dtype=torch.float16) * 0.1
-            g = -torch.rand((rows, self.hv), device="cuda") * 0.1
-            beta = torch.rand_like(g)
-            initial = torch.randn((self.hv, 128, 128), device="cuda") * 0.01
+            q, k, v, g, beta, initial = gdn_sample(
+                self.hk, self.hv, (self.hk, rows, 128), (self.hv, rows, 128), (rows, self.hv)
+            )
             expected_state = torch.empty_like(initial)
             expected = torch.empty((rows, self.hv * 128), device="cuda", dtype=torch.float16)
             scratch = torch.empty(1, device="cuda")
 
             def fixture(kernel, _config):
                 state = torch.empty_like(initial)
-                storage = torch.full(
-                    (rows + 1, self.hv * 128), 91, device="cuda", dtype=torch.float16
-                )
-                out = storage[:rows]
+                storage, out = guarded((rows, self.hv * 128), torch.float16)
 
                 def run():
                     state.copy_(initial)
@@ -685,7 +674,7 @@ class RowTuner:
                     assert torch.equal(state, expected_state) and torch.equal(out, expected), (
                         "GDN unrolling changed the FP32 state or FP16 output"
                     )
-                    assert bool(torch.all(storage[rows:] == 91))
+                    check_guards([(storage, rows)])
 
                 return run, check, lambda: v.neg_()
 
@@ -703,9 +692,8 @@ class RowTuner:
     def _private_gdn_dense(self):
         """Measure request-parallel ownership with the same FP32 sum tree."""
         import torch
-        import tilelang
         from kernels.cuda.model.gdn_sequence import _gdn_sequence
-        from kernels.cuda.model.independent_rows import independent_rows
+        from orinfer_build.tuning.gdn_tuning import compile_private_gdn, private_gdn_args
 
         spec = dict(kind="private_gdn", key_heads=self.hk, value_heads=self.hv)
         if str(spec) in self.records:
@@ -718,69 +706,34 @@ class RowTuner:
         ]
 
         def build(config):
-            fn = _gdn_sequence(1, in_place=True, key_heads=self.hk, value_heads=self.hv, **config)
-            roles = {
-                b.name: ("private", "State") if b.name == "State" else ("row", b.name)
-                for b in fn.buffer_map.values()
-            }
-            fn, names = independent_rows(fn, 128, roles, {"State": 0}, dynamic=True)
-            kernel = tilelang.compile(
-                fn,
-                out_idx=[],
-                execution_backend="nvrtc",
-                target={"kind": "cuda", "arch": "sm_87"},
-                pass_configs={
-                    "tl.disable_thread_storage_sync": True,
-                    "tl.disable_shared_memory_reuse": True,
-                }
-                if config["prefetch_qk"]
-                else {},
+            return compile_private_gdn(
+                _gdn_sequence(1, in_place=True, key_heads=self.hk, value_heads=self.hv, **config),
+                config["prefetch_qk"],
+                private=("State",),
             )
-            return kernel, names
 
         reference = build(configs[0])
 
         def inputs(rows):
-            q = torch.nn.functional.normalize(
-                torch.randn((rows, self.hk, 1, 128), device="cuda"), dim=-1
-            ).half()
-            values = dict(
-                Q=q,
-                K=torch.nn.functional.normalize(torch.randn_like(q.float()), dim=-1).half(),
-                V=torch.randn((rows, self.hv, 1, 128), device="cuda", dtype=torch.float16) * 0.1,
-                G=-torch.rand((rows, 1, self.hv), device="cuda") * 0.1,
-                Beta=torch.rand((rows, 1, self.hv), device="cuda"),
+            q, k, v, g, beta, initial = gdn_sample(
+                self.hk,
+                self.hv,
+                (rows, self.hk, 1, 128),
+                (rows, self.hv, 1, 128),
+                (rows, 1, self.hv),
+                state_shape=(rows, self.hv, 128, 128),
             )
-            initial = torch.randn((rows, self.hv, 128, 128), device="cuda") * 0.01
+            values = dict(Q=q, K=k, V=v, G=g, Beta=beta)
 
             def fixture(pair, _config):
-                state = torch.full((rows + 1, self.hv, 128, 128), 91.0, device="cuda")
-                out = torch.full(
-                    (rows + 1, 1, self.hv * 128), 91.0, device="cuda", dtype=torch.float16
-                )
+                state, _ = guarded((rows, self.hv, 128, 128), torch.float32)
+                out, _ = guarded((rows, 1, self.hv * 128), torch.float16)
                 expected_state = torch.empty_like(initial)
                 expected = torch.empty_like(out[:rows])
-
-                def invoke(compiled, current, output):
-                    kernel, names = compiled
-                    pointers = torch.tensor(
-                        [[current[i].data_ptr()] for i in range(rows)],
-                        dtype=torch.uint64,
-                        device="cuda",
-                    )
-                    return kernel, [
-                        pointers
-                        if name is None
-                        else rows
-                        if name == "__rows__"
-                        else output
-                        if name == "Out"
-                        else values[name]
-                        for name in names
-                    ]
-
-                kernel, args = invoke(pair, state, out)
-                original, ref_args = invoke(reference, expected_state, expected)
+                kernel, args = private_gdn_args(pair, rows, values, out, {"State": state})
+                original, ref_args = private_gdn_args(
+                    reference, rows, values, expected, {"State": expected_state}
+                )
 
                 def run():
                     state[:rows].copy_(initial)
@@ -792,7 +745,7 @@ class RowTuner:
                     assert torch.equal(state[:rows], expected_state) and torch.equal(
                         out[:rows], expected
                     ), "Private GDN changed the FP32 state or FP16 output"
-                    assert bool(torch.all(state[rows:] == 91)) and bool(torch.all(out[rows:] == 91))
+                    check_guards([(state, rows), (out, rows)])
 
                 return run, check, lambda: values["V"].neg_()
 

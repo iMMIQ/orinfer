@@ -270,10 +270,14 @@ fn collective_capture_is_coordinated_after_an_asymmetric_cache_eviction() {
                 scope.spawn(move || {
                     assert!(matches!(
                         commands.recv_timeout(Duration::from_secs(5)).unwrap(),
-                        Command::GrowCached(_)
+                        Command::GrowCached(_, None)
                     ));
                     reply
-                        .send(Ok(Reply::SplitCached(SplitStates::monolithic(hit), true)))
+                        .send(Ok(Reply::SplitCached(
+                            SplitStates::monolithic(hit),
+                            true,
+                            true,
+                        )))
                         .unwrap();
                     if recapture {
                         assert!(matches!(
@@ -351,10 +355,10 @@ fn split_packet_reuses_trunk_graph_while_building_tail_and_head_direct_without_i
             scope.spawn(move || {
                 assert!(matches!(
                     commands.recv_timeout(Duration::from_secs(5)).unwrap(),
-                    Command::GrowCached(_)
+                    Command::GrowCached(_, None)
                 ));
                 reply
-                    .send(Ok(Reply::SplitCached(split_state, true)))
+                    .send(Ok(Reply::SplitCached(split_state, true, true)))
                     .unwrap();
                 // Trunk is Graph and Tail/Head are all-Missing -> NO InvalidateParts!
                 assert!(matches!(
@@ -528,9 +532,11 @@ fn prewarm_invalidates_all_ranks_when_any_rank_misses_a_graph() {
             scope.spawn(move || {
                 assert!(matches!(
                     commands.recv_timeout(Duration::from_secs(5)).unwrap(),
-                    Command::GrowCached(_)
+                    Command::GrowCached(..)
                 ));
-                reply.send(Ok(Reply::SplitCached(state, true))).unwrap();
+                reply
+                    .send(Ok(Reply::SplitCached(state, true, true)))
+                    .unwrap();
                 assert!(matches!(
                     commands.recv_timeout(Duration::from_secs(5)).unwrap(),
                     Command::InvalidateParts(_, true, false, false)

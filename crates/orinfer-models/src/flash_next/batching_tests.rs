@@ -1,5 +1,141 @@
 use super::*;
 use std::collections::BTreeSet;
+
+const PROFILES: [usize; 7] = [2, 4, 8, 16, 32, 64, 128];
+const POINTERS: &str = "FlashBatchPointers";
+
+fn section(prefix: &str, name: &str, count: usize) -> Vec<Operation> {
+    (0..count)
+        .map(|i| Operation::Kernel {
+            name: format!("{prefix}/{name}/k{i}"),
+        })
+        .collect()
+}
+
+fn populate_decode_programs(m: &mut Manifest) {
+    m.state_pointer_table = Some(crate::model::StatePointerTable {
+        buffer: POINTERS.into(),
+        max_rows: 128,
+    });
+    for packet in ["inputs", "end", "outputs"] {
+        let name = format!("flash_decode/packet/{packet}");
+        m.programs
+            .insert(name.clone(), vec![Operation::Kernel { name }]);
+    }
+    m.programs.insert(
+        "flash_decode/begin".into(),
+        section("flash_decode", "begin", 1),
+    );
+    m.programs.insert(
+        "flash_decode/head".into(),
+        section("flash_decode", "head", 9),
+    );
+    m.programs.insert(
+        "flash_decode_ple".into(),
+        vec![Operation::Kernel {
+            name: "flash_decode_ple/k0".into(),
+        }],
+    );
+    for layer in 0..48 {
+        let attention = layer % 4 == 3;
+        if layer == 1 {
+            m.programs.insert(
+                "flash_decode/layer1/ple".into(),
+                section("flash_decode", "layer1/ple", 7),
+            );
+        }
+        let pre = 12 - usize::from(attention) + usize::from(layer == 1);
+        let post = 29 - usize::from(attention);
+        let state = if attention { 19 } else { 3 };
+        m.programs.insert(
+            format!("flash_decode/layer{layer}/pre"),
+            section("flash_decode", &format!("layer{layer}/pre"), pre),
+        );
+        m.programs.insert(
+            format!("flash_decode/layer{layer}/post"),
+            section("flash_decode", &format!("layer{layer}/post"), post),
+        );
+        m.programs.insert(
+            format!("flash_decode_state/layer{layer}"),
+            section("flash_decode_state", &format!("layer{layer}"), state),
+        );
+    }
+}
+
+fn populate_causal_rows(m: &mut Manifest) {
+    for family in ["target", "verify", "restore"] {
+        for layer in 0..48 {
+            let sec = if family == "restore" {
+                format!("layer{layer}")
+            } else {
+                format!("layer{layer}/private")
+            };
+            let count = if family == "restore" {
+                if layer == 1 {
+                    3
+                } else if layer % 4 == 3 {
+                    1
+                } else {
+                    2
+                }
+            } else if family == "verify" {
+                if layer % 4 == 3 { 20 } else { 4 }
+            } else if layer % 4 == 3 {
+                19
+            } else {
+                2
+            };
+            let name = format!("causal_rows/{family}/{sec}");
+            m.programs
+                .insert(name, section(&format!("causal_rows/{family}"), &sec, count));
+        }
+        if family != "restore" {
+            let prefix = format!("causal_rows/{family}");
+            m.programs.insert(
+                format!("{prefix}/layer1/ple"),
+                section(
+                    &prefix,
+                    "layer1/ple",
+                    if family == "verify" { 3 } else { 2 },
+                ),
+            );
+        }
+    }
+    m.programs.insert(
+        "causal_rows/draft".into(),
+        section("causal_rows", "draft", 19),
+    );
+    for name in ["causal_rows/verify/capture", "causal_rows/target/capture"] {
+        m.programs
+            .insert(name.into(), vec![Operation::Kernel { name: name.into() }]);
+    }
+    let target_cap = m.batch_layout.as_ref().map_or(512, |l| l.segment_tokens);
+    let entries: Vec<_> = m
+        .programs
+        .keys()
+        .filter(|name| name.starts_with("causal_rows/") || name.as_str() == "mtp_restore")
+        .map(|name| {
+            let cap = if name == "causal_rows/draft" {
+                512
+            } else if name.contains("/verify/")
+                || name.contains("/restore/")
+                || name == "mtp_restore"
+            {
+                8
+            } else {
+                target_cap
+            };
+            (name.clone(), cap)
+        })
+        .collect();
+    if let Some(rows) = m.row_execution.as_mut() {
+        for (name, cap) in entries {
+            rows.programs.insert(name.clone());
+            rows.program_capacities.insert(name, cap);
+        }
+    }
+}
+
 fn manifest() -> Manifest {
     let mut m: Manifest = serde_json::from_value(serde_json::json!({
         "schema_version":2,"target":"sm_87","model":"test","chunk_tokens":4096,
@@ -64,8 +200,7 @@ fn manifest() -> Manifest {
     let variant = format!("{entry}/rows/1-1024");
     m.dynamic_batch_kernels
         .insert(variant.clone(), dynamic(&variant, 1024));
-    register(&mut m).unwrap();
-    m.programs.remove("flash_decode/local");
+    populate_decode_programs(&mut m);
     m.prefill_plans = vec![crate::model::PrefillPlan {
         chunk_tokens: 4096,
         min_tokens: 1,
@@ -166,7 +301,7 @@ fn mixed_manifest() -> Manifest {
     ] {
         m.buffers.push(serde_json::from_value(serde_json::json!({"name":name,"dtype":"u8","shape":[bytes],"layout":"native_contiguous","alignment":256,"access":"read_write","data":null})).unwrap());
     }
-    register(&mut m).unwrap();
+    populate_causal_rows(&mut m);
     for name in m.programs.values().flatten().filter_map(|op| match op {
         Operation::Kernel { name } if name.starts_with("causal_rows/") => Some(name),
         _ => None,
@@ -188,7 +323,6 @@ fn mixed_manifest() -> Manifest {
         m.dynamic_batch_kernels
             .insert(name.clone(), dynamic(&name, 8));
     }
-    super::super::causal_rows::configure(&mut m).unwrap();
 
     m
 }
@@ -387,7 +521,7 @@ fn verification_manifest() -> Manifest {
         capture_program: "mtp_capture".into(),
     }];
     m.mtp.as_mut().unwrap().mixed_verification_tokens = vec![2, 4];
-    super::super::mixed::register(&mut m).unwrap();
+    populate_causal_rows(&mut m);
     m
 }
 #[test]
@@ -397,7 +531,7 @@ fn causal_mixed_controls_use_live_segment_lengths_and_owners() {
     let marker = "causal_rows/verify/layer0/private/k0";
     m.dynamic_batch_kernels
         .insert(marker.into(), dynamic(marker, 8));
-    super::super::mixed::register(&mut m).unwrap();
+    populate_causal_rows(&mut m);
     for name in m.programs.values().flatten().filter_map(|op| {
         if let Operation::Kernel { name } = op {
             name.starts_with("causal_rows/").then_some(name)
@@ -413,7 +547,6 @@ fn causal_mixed_controls_use_live_segment_lengths_and_owners() {
         m.dynamic_batch_kernels
             .insert(name.clone(), dynamic(&name, 8));
     }
-    super::super::causal_rows::configure(&mut m).unwrap();
     for tokens in 2..=8 {
         let segments = [
             BatchSegment {
@@ -440,8 +573,7 @@ fn causal_mixed_controls_use_live_segment_lengths_and_owners() {
     layout.segment_tokens = 512;
     layout.profiles = BTreeMap::from([(512, "flash_recurrent".into())]);
     m.prefill_batch_profiles.retain(|p| p.tokens == 1024);
-    super::super::mixed::register(&mut m).unwrap();
-    super::super::causal_rows::configure(&mut m).unwrap();
+    populate_causal_rows(&mut m);
     for tokens in [1, 2, 3, 7, 17, 129, 257, 511, 512] {
         let segments = [
             BatchSegment { slot: 9, tokens },
@@ -663,7 +795,7 @@ fn decode_uses_actual_rows_without_padding_or_per_request_copies() {
     }
 }
 #[test]
-fn invalid_decode_work_and_incomplete_packages_are_rejected() {
+fn invalid_decode_work_is_rejected() {
     let m = manifest();
     for segments in [
         vec![],
@@ -675,27 +807,6 @@ fn invalid_decode_work_and_incomplete_packages_are_rejected() {
     ] {
         assert!(plan(&m, &segments).is_err());
     }
-    let mut broken = manifest();
-    broken
-        .batch_layout
-        .as_mut()
-        .unwrap()
-        .row_strides
-        .insert("M1_Ple".into(), 20480);
-    assert!(register(&mut broken).is_err());
-    let mut incomplete = manifest();
-    incomplete
-        .dynamic_batch_kernels
-        .remove("flash_decode/begin/k0");
-    assert!(register(&mut incomplete).is_err());
-}
-#[test]
-fn old_fixed_capacity_inputs_are_rejected() {
-    let mut m = manifest();
-    m.row_execution = None;
-    m.dynamic_batch_kernels.clear();
-    m.programs.clear();
-    assert!(register(&mut m).is_err());
 }
 
 #[test]
@@ -721,7 +832,6 @@ fn request_table_keeps_recurrence_ownership_and_inactive_rows_separate() {
         .find(|b| b.name == POINTERS)
         .unwrap()
         .shape = vec![128 * (48 * 3 + 10)];
-    register(&mut m).unwrap();
     assert_eq!(m.state_pointer_table.as_ref().unwrap().max_rows, 128);
     for count in [0, 1, 2, 3, 8, 15, 128] {
         let segments: Vec<_> = (0..count)
@@ -752,8 +862,6 @@ fn request_table_keeps_recurrence_ownership_and_inactive_rows_separate() {
                 .all(Option::is_none)
         );
     }
-    m.batch_layout.as_mut().unwrap().state_columns.swap(0, 1);
-    assert!(register(&mut m).is_err());
 }
 
 #[test]

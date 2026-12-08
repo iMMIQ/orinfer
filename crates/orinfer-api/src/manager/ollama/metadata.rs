@@ -73,26 +73,43 @@ fn input(
         .map(|Json(value)| value)
         .map_err(|e| (e.status(), e.body_text()))
 }
+fn authorized_json(
+    manager: &Manager,
+    headers: &HeaderMap,
+    body: std::result::Result<Json<Value>, JsonRejection>,
+) -> std::result::Result<Value, Box<Response>> {
+    if let Some(e) = denied(manager, headers) {
+        return Err(Box::new(e));
+    }
+    input(body).map_err(|(status, message)| Box::new(response::error(status, message)))
+}
+async fn resolved_model(
+    manager: &Manager,
+    headers: &HeaderMap,
+    body: std::result::Result<Json<Value>, JsonRejection>,
+) -> std::result::Result<String, Box<Response>> {
+    let value = authorized_json(manager, headers, body)?;
+    let name = value
+        .get("model")
+        .or_else(|| value.get("name"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            Box::new(response::error(
+                StatusCode::BAD_REQUEST,
+                "model is required",
+            ))
+        })?;
+    Ok(resolve(manager, name).await)
+}
 pub(super) async fn show(
     State(manager): State<Arc<Manager>>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    if let Some(e) = denied(&manager, &headers) {
-        return e;
-    }
-    let value = match input(body) {
-        Ok(v) => v,
-        Err((status, message)) => return response::error(status, message),
+    let name = match resolved_model(&manager, &headers, body).await {
+        Ok(name) => name,
+        Err(resp) => return *resp,
     };
-    let Some(name) = value
-        .get("model")
-        .or_else(|| value.get("name"))
-        .and_then(Value::as_str)
-    else {
-        return response::error(StatusCode::BAD_REQUEST, "model is required");
-    };
-    let name = resolve(&manager, name).await;
     let Some(record) = manager.records.read().await.get(&name).cloned() else {
         return response::error(StatusCode::NOT_FOUND, format!("Unknown model: {name}"));
     };
@@ -176,12 +193,9 @@ pub(super) async fn copy(
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    if let Some(e) = denied(&manager, &headers) {
-        return e;
-    }
-    let value = match input(body) {
+    let value = match authorized_json(&manager, &headers, body) {
         Ok(v) => v,
-        Err((status, message)) => return response::error(status, message),
+        Err(resp) => return *resp,
     };
     let (Some(source), Some(destination)) =
         (value["source"].as_str(), value["destination"].as_str())
@@ -217,21 +231,10 @@ pub(super) async fn delete(
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    if let Some(e) = denied(&manager, &headers) {
-        return e;
-    }
-    let value = match input(body) {
-        Ok(v) => v,
-        Err((status, message)) => return response::error(status, message),
+    let name = match resolved_model(&manager, &headers, body).await {
+        Ok(name) => name,
+        Err(resp) => return *resp,
     };
-    let Some(name) = value
-        .get("model")
-        .or_else(|| value.get("name"))
-        .and_then(Value::as_str)
-    else {
-        return response::error(StatusCode::BAD_REQUEST, "model is required");
-    };
-    let name = resolve(&manager, name).await;
     if !manager.records.read().await.contains_key(&name) {
         return response::error(StatusCode::NOT_FOUND, format!("Unknown model: {name}"));
     }

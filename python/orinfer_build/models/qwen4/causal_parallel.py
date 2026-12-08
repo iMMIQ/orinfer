@@ -5,8 +5,15 @@ import hashlib
 from orinfer_build.compiler.compile import compile_function, instantiate as invoke
 from orinfer_build.compiler.private_rows import PrivateRows
 from orinfer_build.models.qwen35.causal_parallel import symbolic_rows
-from orinfer_build.models.qwen35.parallel import geometry
-from orinfer_build.models.qwen4.parallel import LANES, ROW_BUFFERS, SCRATCH, state_role
+from orinfer_build.models.qwen35.parallel import deferred_gdn_pointers, geometry
+from orinfer_build.models.qwen4.parallel import (
+    LANES,
+    ROW_BUFFERS,
+    SCRATCH,
+    ple_factory,
+    qsa_factory,
+    state_role,
+)
 
 TABLE = "Qwen4VerifyPointers"
 OFFSET = "Qwen4VerifyRowOffset"
@@ -14,16 +21,7 @@ VERIFY = 24
 
 
 def build(b):
-    from kernels.cuda.model import (
-        flash_mtp,
-        gdn_deferred,
-        ple,
-        qsa,
-        qsa_attention,
-        qsa_selection,
-        qwen4,
-        speculative_factors,
-    )
+    from kernels.cuda.model import flash_mtp, gdn_deferred, speculative_factors
     from kernels.cuda.model.gdn_sequence import _gdn_sequence
     from kernels.cuda.operators.op08_gdn_conv_prep import gdn_conv_prep
     from kernels.cuda.operators.op09_gdn_gates import _compile_gates
@@ -74,73 +72,26 @@ def build(b):
         ),
         "gated_norm": lambda: invoke(_compile_gated_norm, None, heads=hv, gate="sigmoid"),
         "ple_prefix": lambda: invoke(flash_mtp.history_prefix, VERIFY, hc_w, 9, dynamic_rows=True),
-        "ple_conv": lambda: invoke(
-            ple.ple_conv, VERIFY, hc_w, taps=4, dilation=3, dtype="float16", dynamic_rows=True
-        ),
-        "ple_history": lambda: invoke(
-            ple.ple_history, VERIFY, hc_w, history=9, dtype="float16", dynamic_rows=True
-        ),
-        "ple_add": lambda: invoke(qwen4.ple_add, VERIFY, hc_w, dynamic_rows=True),
-        "index_query": lambda: invoke(qsa.index_query, VERIFY, capacity=ctx, dynamic_rows=True),
-        "index_compress": lambda: invoke(
-            qsa.index_compress, VERIFY, ctx, mrope=True, dynamic_rows=True
-        ),
         "pending_prefix": lambda: invoke(flash_mtp.pending_prefix, VERIFY, dynamic_rows=True),
-        "index_pending": lambda: invoke(qsa.index_pending, VERIFY, dynamic_rows=True),
-        "index_scores": lambda: invoke(
-            qsa.index_scores,
-            VERIFY,
-            ctx,
-            dynamic_rows=True,
-            stripes=8,
-            query_major=True,
-            query_tile=4,
-            key_tile=64,
-        ),
-        "select_partial": lambda: invoke(
-            qsa_selection.select_streaming,
-            VERIFY,
-            ctx,
-            True,
-            parts=2,
-            query_major=True,
-            dense_scores=True,
-            direct_blocks=2048,
-        ),
-        "select_merge": lambda: invoke(
-            qsa_selection.merge,
-            VERIFY,
-            2,
-            True,
-            threads=256,
-            warp_sort=True,
-            score_capacity=ctx,
-            direct_blocks=2048,
-        ),
-        "qk_norm": lambda: invoke(
-            qsa.attn_qk_norm_warp_fast, VERIFY, capacity=ctx, dynamic_rows=True, query_heads=qh
-        ),
-        "kv_store": lambda: invoke(qsa.kv_store, VERIFY, ctx, dynamic_rows=True),
-        "sparse_attn": lambda: invoke(
-            qsa_attention.sparse_attention,
-            VERIFY,
-            ctx,
-            splits=8,
-            packed=True,
-            block_size=32,
-            threads=128,
-            single_buffer=True,
-            split_size=256,
-            dynamic_rows=True,
-            skip_empty=True,
-            async_scales=True,
-            vector_dequant=True,
-            explicit_barriers=True,
-            query_heads=qh,
-        ),
-        "sparse_merge": lambda: invoke(
-            qsa.sparse_merge, VERIFY, splits=8, dynamic_rows=True, split_size=256, query_heads=qh
-        ),
+        **{
+            role: (lambda r=role: ple_factory(r, VERIFY, hc_w, True))
+            for role in ("ple_conv", "ple_history", "ple_add")
+        },
+        **{
+            role: (lambda r=role: qsa_factory(r, VERIFY, ctx, qh, True))
+            for role in (
+                "index_query",
+                "index_compress",
+                "index_pending",
+                "index_scores",
+                "select_partial",
+                "select_merge",
+                "qk_norm",
+                "kv_store",
+                "sparse_attn",
+                "sparse_merge",
+            )
+        },
     }
 
     b.weights.fixed(OFFSET, "i32", [1], "sequence")
@@ -167,30 +118,19 @@ def build(b):
                 entries.append((1, f"ple/{role}", fn, variables, modes, pointers))
 
         if kind == "linear_attention":
-            roles = ("gates", "history", "conv", "recurrent", "factors", "gated_norm")
-            for role in roles:
+            for role in ("gates", "history", "conv", "recurrent", "factors", "gated_norm"):
                 verify_role = role in ("history", "recurrent", "factors")
                 src_name = f"qwen4_rows/{'verify/' if verify_role else ''}layer{layer}/{'' if verify_role else 'private/'}{role}"
                 fn, variables = symbolic_rows(factories[role]())
                 pointers = b.aot.compiler.pointers(original[src_name])
                 if role == "recurrent" and decode["kind"] == "deferred":
-                    pointers.update(
-                        {
-                            arg: dict(kind="buffer", name=f"L{layer}_{target}")
-                            for arg, target in dict(
-                                LogK="GdnLogKey",
-                                LogD="GdnLogDelta",
-                                LogG="GdnLogGate",
-                                Count="GdnLogCount",
-                            ).items()
-                        }
-                    )
+                    pointers.update(deferred_gdn_pointers(layer))
                 modes, pointers = private.bind(
                     fn, pointers, extents=dict.fromkeys(variables, VERIFY)
                 )
                 entries.append((layer, role, fn, variables, modes, pointers))
         else:
-            roles = (
+            for role in (
                 "index_query",
                 "index_compress",
                 "pending_prefix",
@@ -202,11 +142,11 @@ def build(b):
                 "kv_store",
                 "sparse_attn",
                 "sparse_merge",
-            )
-            for role in roles:
-                src_name = f"qwen4_rows/verify/layer{layer}/{role}"
+            ):
                 fn, variables = symbolic_rows(factories[role]())
-                pointers = b.aot.compiler.pointers(original[src_name])
+                pointers = b.aot.compiler.pointers(
+                    original[f"qwen4_rows/verify/layer{layer}/{role}"]
+                )
                 modes, pointers = private.bind(
                     fn, pointers, extents=dict.fromkeys(variables, VERIFY)
                 )

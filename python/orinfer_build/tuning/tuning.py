@@ -43,6 +43,44 @@ def retain_valid_timings(records, invalid):
         }
 
 
+def compile_nvrtc(fn, passes=None):
+    import tilelang
+
+    return tilelang.compile(
+        fn,
+        out_idx=[],
+        execution_backend="nvrtc",
+        target={"kind": "cuda", "arch": "sm_87"},
+        pass_configs=passes or {},
+    )
+
+
+def guarded(shape, dtype, sentinel=91):
+    import torch
+
+    backing = torch.full((shape[0] + 1, *shape[1:]), sentinel, device="cuda", dtype=dtype)
+    return backing, backing[: shape[0]]
+
+
+def check_guards(pairs, sentinel=91):
+    import torch
+
+    for backing, live in pairs:
+        assert bool(torch.all(backing[live:] == sentinel))
+
+
+def gdn_sample(hk, hv, shape_q, shape_v, shape_g, *, g_scale=0.1, state_shape=None):
+    import torch
+
+    q = torch.nn.functional.normalize(torch.randn(shape_q, device="cuda"), dim=-1).half()
+    k = torch.nn.functional.normalize(torch.randn_like(q.float()), dim=-1).half()
+    v = torch.randn(shape_v, device="cuda", dtype=torch.float16) * 0.1
+    g = -torch.rand(shape_g, device="cuda") * g_scale
+    beta = torch.rand_like(g)
+    initial = torch.randn(state_shape or (hv, 128, 128), device="cuda") * 0.01
+    return q, k, v, g, beta, initial
+
+
 def compile_candidates(configs, build, *, tolerate_failures=False):
     kernels, legal, rejected = [], [], []
     for config in configs:

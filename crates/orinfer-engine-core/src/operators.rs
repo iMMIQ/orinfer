@@ -4,6 +4,11 @@ use crate::{
     artifact::{Access, Buffer, Dtype, Result},
     weights::TensorIdentity,
 };
+use orinfer_model_sdk::{
+    architecture::{BatchLayout, ExpertBank},
+    model::{KvGrowth, Manifest, Operation, PrefillPlan, SegmentControls, StatePointerTable},
+    operators::rows::RowExecution,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -39,6 +44,102 @@ impl From<&Buffer<TensorIdentity>> for BufferContract {
     }
 }
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Offline-compiled MTP runtime profile fields stored inside a Schema-3 execution package.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompiledMtp {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batch_verification_tokens: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mixed_verification_tokens: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batch_draft_profiles: Vec<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub batch_commit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_state_table: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub batch_warm: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub batch_warm_capacity: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batch_programs: Vec<String>,
+}
+
+/// Self-contained execution plan produced offline and hydrated directly at load time.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompiledPlan {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub programs: BTreeMap<String, Vec<Operation>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefill_plans: Vec<PrefillPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_execution: Option<RowExecution>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kv_growth: BTreeMap<String, KvGrowth>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub graph_branches: BTreeMap<String, Vec<[String; 4]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_pointer_table: Option<StatePointerTable>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_controls: Option<SegmentControls>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_layout: Option<BatchLayout>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expert_banks: Vec<ExpertBank>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtp: Option<CompiledMtp>,
+}
+
+impl CompiledPlan {
+    pub fn apply(self, metadata: &mut Manifest, indirect_packets: bool) -> Result<Vec<ExpertBank>> {
+        metadata.programs = self.programs;
+        metadata.prefill_plans = self.prefill_plans;
+        metadata.row_execution = self.row_execution;
+        metadata.graph_branches = self.graph_branches;
+        if let Some(table) = self.state_pointer_table {
+            metadata.state_pointer_table = Some(table);
+        }
+        if let Some(controls) = self.segment_controls {
+            metadata.segment_controls = Some(controls);
+        }
+        if let Some(layout) = self.batch_layout {
+            metadata.batch_layout = Some(layout);
+        }
+        if !self.kv_growth.is_empty() {
+            let kv = metadata
+                .kv_cache
+                .as_mut()
+                .ok_or("Execution package declares KV growth without KV cache metadata")?;
+            kv.growth = self.kv_growth;
+        }
+        if let Some(compiled) = self.mtp {
+            let spec = metadata
+                .mtp
+                .as_mut()
+                .ok_or("Execution package declares MTP runtime without MTP metadata")?;
+            spec.batch_verification_tokens = compiled.batch_verification_tokens;
+            spec.mixed_verification_tokens = compiled.mixed_verification_tokens;
+            spec.batch_draft_profiles = compiled.batch_draft_profiles;
+            spec.batch_commit = compiled.batch_commit;
+            spec.commit_state_table = compiled.commit_state_table;
+            spec.batch_warm = compiled.batch_warm;
+            spec.batch_warm_capacity = compiled.batch_warm_capacity;
+            spec.batch_programs = compiled.batch_programs;
+            if !indirect_packets {
+                spec.batch_programs
+                    .retain(|program| program != "mtp_packet_indirect");
+            }
+        }
+        Ok(self.expert_banks)
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionPackage {
@@ -47,6 +148,7 @@ pub struct ExecutionPackage {
     pub architecture: Architecture,
     pub compute_policy: ComputePolicy,
     pub config_signature: Value,
+    #[serde(default)]
     pub prefill_profiles: Vec<PrefillProfile>,
     #[serde(default)]
     pub batch_profiles: Vec<usize>,
@@ -60,6 +162,8 @@ pub struct ExecutionPackage {
     pub catalog: orinfer_model_sdk::catalog::Catalog,
     pub toolchain: BTreeMap<String, String>,
     pub bindings: crate::artifact::FileIdentity,
+    #[serde(default)]
+    pub plan: CompiledPlan,
 }
 impl ExecutionPackage {
     pub fn validate(
@@ -84,7 +188,7 @@ impl ExecutionPackage {
 
     fn validate_metadata(&self) -> Result<()> {
         let target = orinfer_model_sdk::device::Target::from_package(&self.target)?;
-        if self.schema_version != 2
+        if self.schema_version != 3
             || self.architecture.is_empty()
             || self.compute_policy.is_empty()
         {

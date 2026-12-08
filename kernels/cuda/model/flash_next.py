@@ -10,46 +10,7 @@ qsa.py and qsa_attention.py; prepared FP16 KV tiles are only temporary.
 import tilelang.language as T
 
 from orinfer_build.compiler.cuda.common import orin_jit
-from kernels.cuda.model.floating_core import mma_loop
 from kernels.shared.rows import row_count
-
-
-@orin_jit
-def dense_projection(
-    M: int,
-    N: int,
-    K: int,
-    weight_dtype: str = "float16",
-    output_dtype: str = "float16",
-    dynamic_rows: bool = False,
-    block_n: int = 64,
-    block_m: int = 16,
-):
-    """FP16 input, FP16/BF16 weights, FP32 accumulation; optional F32 output."""
-    if any(type(v) is not int or v <= 0 for v in (M, N, K)) or K % 64:
-        raise ValueError("Invalid dense projection dimensions")
-    if weight_dtype not in ("float16", "bfloat16") or output_dtype not in ("float16", "float32"):
-        raise ValueError("Invalid dense projection dtype")
-    if type(block_n) is not int or block_n not in (32, 64, 128):
-        raise ValueError("Invalid dense projection output tile")
-    if type(block_m) is not int or block_m not in (16, 32, 64, 128):
-        raise ValueError("Invalid dense projection row tile")
-    M = row_count(M, dynamic_rows)
-
-    project = mma_loop(M, K, block_m, block_n, 64, dtype=weight_dtype)
-
-    @T.prim_func
-    def main(
-        A: T.Tensor((M, K), T.float16),
-        Weight: T.Tensor((N, K), weight_dtype),
-        Output: T.Tensor((M, N), output_dtype),
-    ):
-        with T.Kernel(T.ceildiv(M, block_m), T.ceildiv(N, block_n), threads=128) as (by, bx):
-            acc = T.alloc_fragment((block_m, block_n), T.float32)
-            project(A, Weight, acc, by, bx, 0)
-            T.copy(acc, Output[by * block_m, bx * block_n])
-
-    return main
 
 
 _BF16_LOAD = """
@@ -192,44 +153,6 @@ def swiglu(M: int, width: int, dynamic_rows: bool = False):
                     Output[index // width, index % width] = (
                         v / (1.0 + T.exp(-v)) * T.cast(Up[index // width, index % width], T.float32)
                     )
-
-    return main
-
-
-@orin_jit
-def gdn_sigmoid_norm(
-    M: int, heads: int = 48, width: int = 128, eps: float = 1e-6, dynamic_rows: bool = False
-):
-    """(X[M,heads,width], Z, Weight[width] F32, Y), FP16 activations.
-
-    Weight is ordinary RMSNorm gamma, not zero-centered gamma. The output
-    gate is sigmoid; reusing Qwen3.5's SiLU gate changes model semantics.
-    """
-    if any(type(v) is not int or v <= 0 for v in (M, heads, width)) or not 0 < eps < 1:
-        raise ValueError("Invalid GDN norm dimensions")
-    size = 1 << (width - 1).bit_length()
-    M = row_count(M, dynamic_rows)
-
-    @T.prim_func
-    def main(
-        X: T.Tensor((M, heads, width), T.float16),
-        Z: T.Tensor((M, heads, width), T.float16),
-        Weight: T.Tensor((width,), T.float32),
-        Y: T.Tensor((M, heads, width), T.float16),
-    ):
-        with T.Kernel(M, heads, threads=128) as (row, head):
-            x = T.alloc_fragment((size,), T.float32)
-            square = T.alloc_fragment((size,), T.float32)
-            total = T.alloc_fragment((1,), T.float32)
-            for j in T.Parallel(size):
-                x[j] = T.if_then_else(j < width, T.cast(X[row, head, j], T.float32), 0.0)
-                square[j] = x[j] * x[j]
-            T.reduce_sum(square, total, dim=0)
-            for j in T.Parallel(width):
-                z = T.cast(Z[row, head, j], T.float32)
-                Y[row, head, j] = (
-                    x[j] * T.rsqrt(total[0] / width + eps) * Weight[j] / (1.0 + T.exp(-z))
-                )
 
     return main
 
@@ -379,73 +302,5 @@ def qsa_prepare(
             prepare(
                 QGate, Key, Value, QWeight, KWeight, Position, Query, KCache, VCache, Gate, Position
             )
-
-    return main
-
-
-@orin_jit
-def qsa_short_attention(
-    M: int, capacity: int, heads: int = 24, kv_heads: int = 2, width: int = 256, budget: int = 2048
-):
-    """Causal softmax GQA + sigmoid gate while all cells fit QSA's budget.
-
-    This correctness-first SIMT implementation reads only causal live KV.
-    No context truncation, sparse approximation or CPU attention computation.
-    Private caches and caller-owned outputs have stable addresses for graphs.
-    """
-    if any(type(v) is not int or v <= 0 for v in (M, capacity, heads, kv_heads, width, budget)):
-        raise ValueError("Invalid QSA attention dimensions")
-    if capacity > budget or M > capacity or heads % kv_heads:
-        raise ValueError("Dense QSA requires the full request to fit the selection budget")
-    size = 1 << (width - 1).bit_length()
-
-    @T.prim_func
-    def main(
-        Query: T.Tensor((M, heads, width), T.float16),
-        KCache: T.Tensor((capacity, kv_heads, width), T.float16),
-        VCache: T.Tensor((capacity, kv_heads, width), T.float16),
-        Gate: T.Tensor((M, heads, width), T.float16),
-        Position: T.Tensor((1,), T.int32),
-        Output: T.Tensor((M, heads, width), T.float16),
-    ):
-        with T.Kernel(M, heads, threads=128) as (row, head):
-            query = T.alloc_fragment((size,), T.float32)
-            product = T.alloc_fragment((size,), T.float32)
-            result = T.alloc_fragment((size,), T.float32)
-            score = T.alloc_fragment((1,), T.float32)
-            maximum = T.alloc_local((1,), T.float32)
-            denominator = T.alloc_local((1,), T.float32)
-            previous = T.alloc_local((1,), T.float32)
-            probability = T.alloc_local((1,), T.float32)
-            maximum[0] = -3.402823466e38
-            denominator[0] = 0.0
-            T.clear(result)
-            for j in T.Parallel(size):
-                query[j] = T.if_then_else(j < width, T.cast(Query[row, head, j], T.float32), 0.0)
-            for cell in T.serial(T.min(capacity, T.max(0, Position[0] + row + 1))):
-                for j in T.Parallel(size):
-                    product[j] = T.if_then_else(
-                        j < width,
-                        query[j] * T.cast(KCache[cell, head // (heads // kv_heads), j], T.float32),
-                        0.0,
-                    )
-                T.reduce_sum(product, score, dim=0)
-                score[0] *= width**-0.5
-                previous[0] = T.exp(maximum[0] - T.max(maximum[0], score[0]))
-                maximum[0] = T.max(maximum[0], score[0])
-                probability[0] = T.exp(score[0] - maximum[0])
-                denominator[0] = denominator[0] * previous[0] + probability[0]
-                for j in T.Parallel(width):
-                    result[j] = result[j] * previous[0] + probability[0] * T.cast(
-                        VCache[cell, head // (heads // kv_heads), j], T.float32
-                    )
-            for j in T.Parallel(width):
-                Output[row, head, j] = T.if_then_else(
-                    denominator[0] > 0,
-                    result[j]
-                    / denominator[0]
-                    / (1.0 + T.exp(-T.cast(Gate[row, head, j], T.float32))),
-                    0.0,
-                )
 
     return main

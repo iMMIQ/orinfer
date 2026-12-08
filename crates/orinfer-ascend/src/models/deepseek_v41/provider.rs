@@ -84,6 +84,25 @@ pub(super) struct Metadata {
     pub(super) max_context: usize,
     pub(super) vocab: usize,
 }
+impl Descriptor {
+    pub(super) fn validate(&self) -> Result<()> {
+        if self.schema_version != 1
+            || self.architecture != "deepseek_v41"
+            || self.compute_policy != "w4a8"
+            || self.metadata.target != "ascend910b"
+            || self.metadata.vocab != 129280
+            || self
+                .metadata
+                .chat_format
+                .as_deref()
+                .is_some_and(|f| f != "deepseek_v41")
+        {
+            return Err("Unsupported native A2 model descriptor".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Package {
@@ -323,19 +342,7 @@ impl Runtime {
         let cache_root = descriptor.parent().ok_or("Missing A2 cache root")?;
         let root = cache_root.parent().ok_or("Missing A2 model root")?;
         let model: Descriptor = crate::model::read(&descriptor)?;
-        if model.schema_version != 1
-            || model.architecture != "deepseek_v41"
-            || model.compute_policy != "w4a8"
-            || model.metadata.target != "ascend910b"
-            || model.metadata.vocab != 129280
-            || model
-                .metadata
-                .chat_format
-                .as_deref()
-                .is_some_and(|f| f != "deepseek_v41")
-        {
-            return Err("Unsupported native A2 model descriptor".into());
-        }
+        model.validate()?;
         let package_root = crate::operators::resolve(cache_root, &model.execution_package)?;
         let raw = std::fs::read(resolve_file(&package_root, "package.json")?)
             .map_err(|e| e.to_string())?;
@@ -639,40 +646,30 @@ impl Runtime {
             self.team.defer_release(slot);
         }
     }
-    pub(super) fn ensure_pad_slot(&mut self) -> Result<Option<usize>> {
+    fn ensure_reserved_pad_slot(
+        &mut self,
+        producer: bool,
+        min_owners: usize,
+        candidate: impl FnOnce(usize) -> usize,
+    ) -> Result<Option<usize>> {
         const MAX_PAD_TOKENS: usize = 512;
-        if let Some(slot) = self.pad_slot {
+        let current = if producer {
+            &mut self.producer_pad_slot
+        } else {
+            &mut self.pad_slot
+        };
+        if let Some(slot) = *current {
             if !self.active.contains(&slot) {
                 return Ok(Some(slot));
             }
-            self.pad_slot = None;
+            *current = None;
         }
         let owners = self.team.model.batch.as_ref().map_or(0, |b| b.owners);
-        if owners < 2 || self.active.contains(&0) {
+        if owners < min_owners {
             return Ok(None);
         }
-        let (_, fits) = self.team.check_owner_budget(MAX_PAD_TOKENS, 0, 0)?;
-        if !fits {
-            return Ok(None);
-        }
-        self.team.start_owner(0, MAX_PAD_TOKENS, None, false)?;
-        self.pad_slot = Some(0);
-        Ok(Some(0))
-    }
-    pub(super) fn ensure_producer_pad_slot(&mut self) -> Result<Option<usize>> {
-        const MAX_PAD_TOKENS: usize = 512;
-        if let Some(slot) = self.producer_pad_slot {
-            if !self.active.contains(&slot) {
-                return Ok(Some(slot));
-            }
-            self.producer_pad_slot = None;
-        }
-        let owners = self.team.model.batch.as_ref().map_or(0, |b| b.owners);
-        if owners < 3 {
-            return Ok(None);
-        }
-        let slot = owners - 1;
-        if self.active.contains(&slot) || self.pad_slot == Some(slot) {
+        let slot = candidate(owners);
+        if self.active.contains(&slot) || (producer && self.pad_slot == Some(slot)) {
             return Ok(None);
         }
         let (_, fits) = self.team.check_owner_budget(MAX_PAD_TOKENS, 0, 0)?;
@@ -680,8 +677,18 @@ impl Runtime {
             return Ok(None);
         }
         self.team.start_owner(slot, MAX_PAD_TOKENS, None, false)?;
-        self.producer_pad_slot = Some(slot);
+        if producer {
+            self.producer_pad_slot = Some(slot);
+        } else {
+            self.pad_slot = Some(slot);
+        }
         Ok(Some(slot))
+    }
+    pub(super) fn ensure_pad_slot(&mut self) -> Result<Option<usize>> {
+        self.ensure_reserved_pad_slot(false, 2, |_| 0)
+    }
+    pub(super) fn ensure_producer_pad_slot(&mut self) -> Result<Option<usize>> {
+        self.ensure_reserved_pad_slot(true, 3, |owners| owners - 1)
     }
     fn validate_input(
         &self,
@@ -824,30 +831,17 @@ impl Runtime {
         // Prefer pooled non-zero slots in round-robin order so short requests
         // reuse idle owner arenas without slot-0 full-session syncs or hotspots.
         let owners = self.team.model.batch.as_ref().unwrap().owners;
-        let slot = if owners > 2 {
-            let max_normal = owners - 1;
+        let max_normal = if owners > 2 { owners - 1 } else { owners };
+        let slot = if max_normal > 1 {
             let start = self.next_slot.clamp(1, max_normal - 1);
             if let Some(slot) = (start..max_normal)
                 .chain(1..start)
-                .find(|slot| !self.active.contains(slot))
+                .find(|s| !self.active.contains(s))
             {
                 self.next_slot = if slot + 1 < max_normal { slot + 1 } else { 1 };
                 slot
-            } else if !self.active.contains(&max_normal) {
+            } else if owners > 2 && !self.active.contains(&max_normal) {
                 max_normal
-            } else if !self.active.contains(&0) {
-                0
-            } else {
-                return Err("A2 owner capacity exhausted".into());
-            }
-        } else if owners > 1 {
-            let start = self.next_slot.clamp(1, owners - 1);
-            if let Some(slot) = (start..owners)
-                .chain(1..start)
-                .find(|slot| !self.active.contains(slot))
-            {
-                self.next_slot = if slot + 1 < owners { slot + 1 } else { 1 };
-                slot
             } else if !self.active.contains(&0) {
                 0
             } else {
@@ -1485,30 +1479,34 @@ impl Runtime {
             shared,
             1,
         );
-        let (values, timing) = if self.team.is_resident(&layout) {
+        let prepare_readout = |this: &mut Self| -> Result<_> {
             let mut readout =
-                packet::target_readout(requests, full, &BTreeMap::new(), self.vocab(), &selected)?;
-            self.prepare_host_inputs(&layout, &selected, requests, &mut readout);
+                packet::target_readout(requests, full, &BTreeMap::new(), this.vocab(), &selected)?;
+            this.prepare_host_inputs(&layout, &selected, requests, &mut readout);
             if let Some(first) = readout.first_input.as_ref() {
-                let pairs = tokens
+                let pairs: Vec<_> = tokens
                     .iter()
                     .enumerate()
                     .map(|(lane, tok)| {
-                        if let Some(&(req_idx, _)) = selected.get(lane) {
-                            let req = &requests[req_idx];
-                            let worker_hist = if req.prefilling {
-                                &req.input[..req.offset.min(req.input.len())]
-                            } else {
-                                &req.history[..req.history.len().saturating_sub(1)]
-                            };
-                            (worker_hist, tok.as_slice())
-                        } else {
-                            (&[][..], tok.as_slice())
-                        }
+                        selected
+                            .get(lane)
+                            .map_or((&[][..], tok.as_slice()), |&(idx, _)| {
+                                let req = &requests[idx];
+                                let hist = if req.prefilling {
+                                    &req.input[..req.offset.min(req.input.len())]
+                                } else {
+                                    &req.history[..req.history.len().saturating_sub(1)]
+                                };
+                                (hist, tok.as_slice())
+                            })
                     })
-                    .collect::<Vec<_>>();
-                self.team.prefetch_first_primary(first, &pairs);
+                    .collect();
+                this.team.prefetch_first_primary(first, &pairs);
             }
+            Ok(readout)
+        };
+        let (values, timing) = if self.team.is_resident(&layout) {
+            let readout = prepare_readout(self)?;
             self.team
                 .fast_forward(layout, tokens, readout, maintenance)?
         } else {
@@ -1530,29 +1528,7 @@ impl Runtime {
                 self.speculation_policy
                     .target_budget(full, layout.decode, work, uses, slack)
             };
-            let mut readout =
-                packet::target_readout(requests, full, &BTreeMap::new(), self.vocab(), &selected)?;
-            self.prepare_host_inputs(&layout, &selected, requests, &mut readout);
-            if let Some(first) = readout.first_input.as_ref() {
-                let pairs = tokens
-                    .iter()
-                    .enumerate()
-                    .map(|(lane, tok)| {
-                        if let Some(&(req_idx, _)) = selected.get(lane) {
-                            let req = &requests[req_idx];
-                            let worker_hist = if req.prefilling {
-                                &req.input[..req.offset.min(req.input.len())]
-                            } else {
-                                &req.history[..req.history.len().saturating_sub(1)]
-                            };
-                            (worker_hist, tok.as_slice())
-                        } else {
-                            (&[][..], tok.as_slice())
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                self.team.prefetch_first_primary(first, &pairs);
-            }
+            let readout = prepare_readout(self)?;
             self.team.finish_forward(
                 prepared,
                 layout,

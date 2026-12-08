@@ -593,50 +593,6 @@ def expert_histogram_local(M, E=512, K=10, block=1024, dynamic_rows=False):
 
 
 @orin_jit
-def expert_histogram_local_smem(M, E=512, K=10, block=1024, dynamic_rows=False):
-    """SMEM-staged deterministic local histogram: bit-exact Partial and Slots."""
-    if (
-        any(type(x) is not int or x <= 0 for x in (M, E, K, block))
-        or K > E
-        or E % 256
-        or block not in (512, 1024, 2048)
-    ):
-        raise ValueError("Invalid SMEM segmented MoE histogram geometry")
-    M = row_count(M, dynamic_rows)
-    segments = (M * K + block - 1) // block
-    count = M
-
-    @T.prim_func
-    def main(
-        IDs: T.Tensor((M, K), T.int32),
-        Partial: T.Tensor((E, segments), T.int32),
-        Slots: T.Tensor((M, K), T.int32),
-    ):
-        with T.Kernel(segments, threads=256) as segment:
-            tid = T.get_thread_binding()
-            smem_ids = T.alloc_shared((block,), T.int32)
-            base = segment * block
-            total = count * K
-            for step in T.unroll(block // 256):
-                j = step * 256 + tid
-                idx = base + j
-                smem_ids[j] = T.if_then_else(idx < total, IDs[idx // K, idx % K], -1)
-            T.sync_threads()
-            for ep in T.unroll(E // 256):
-                expert = ep * 256 + tid
-                cnt = T.alloc_local((1,), T.int32)
-                cnt[0] = 0
-                for j in T.serial(block):
-                    if smem_ids[j] == expert:
-                        idx = base + j
-                        Slots[idx // K, idx % K] = cnt[0]
-                        cnt[0] += 1
-                Partial[expert, segment] = cnt[0]
-
-    return main
-
-
-@orin_jit
 def expert_histogram_offsets(M, E=512, K=10, block=1024, dynamic_rows=False):
     if (
         any(type(x) is not int or x <= 0 for x in (M, E, K, block))
@@ -698,59 +654,6 @@ def expert_histogram_finish(M, E=512, K=10, block=1024, dynamic_rows=False):
                     Slots[row, rank] += Offsets[IDs[row, rank], assignment // block]
 
     return main
-
-
-@orin_jit
-def single_route_metadata(E: int = 512, top_k: int = 10, capacity: int = 11):
-    """Single-token dispatch in expert-ID order, with no atomics or host reads.
-
-    IDs must be distinct and in [0, E), as guaranteed by router_topk. Each
-    selected expert owns exactly one row/tile. Preserve the unused tile tail.
-    """
-    if (
-        any(type(v) is not int or v <= 0 for v in (E, top_k, capacity))
-        or not top_k <= E
-        or capacity < top_k
-    ):
-        raise ValueError("Invalid single-token MoE routing geometry")
-
-    @T.prim_func
-    def single_route_metadata_kernel(
-        IDs: T.Tensor((1, top_k), T.int32),
-        Counts: T.Tensor((E,), T.int32),
-        Relative: T.Tensor((1, top_k), T.int32),
-        Offsets: T.Tensor((E,), T.int32),
-        TileOffsets: T.Tensor((E,), T.int32),
-        TileExpert: T.Tensor((capacity,), T.int32),
-        TileRow: T.Tensor((capacity,), T.int32),
-        TileCount: T.Tensor((1,), T.int32),
-    ):
-        with T.Kernel(1, threads=128):
-            ids = T.alloc_shared((top_k,), T.int32)
-            T.copy(IDs[0, 0], ids)
-            counts = T.alloc_fragment((E,), T.int32)
-            offsets = T.alloc_fragment((E,), T.int32)
-            T.clear(counts)
-            T.clear(offsets)
-            for rank in T.unroll(top_k):
-                for expert in T.Parallel(E):
-                    counts[expert] += T.cast(ids[rank] == expert, T.int32)
-                    offsets[expert] += T.cast(ids[rank] < expert, T.int32)
-            T.copy(counts, Counts)
-            T.copy(offsets, Offsets)
-            T.copy(offsets, TileOffsets)
-            for rank in T.Parallel(top_k):
-                position = T.alloc_var(T.int32)
-                position = 0
-                for other in T.unroll(top_k):
-                    position += T.cast(ids[other] < ids[rank], T.int32)
-                Relative[0, rank] = 0
-                TileExpert[position] = ids[rank]
-                TileRow[position] = 0
-            if T.get_thread_binding() == 0:
-                TileCount[0] = top_k
-
-    return single_route_metadata_kernel
 
 
 @orin_jit

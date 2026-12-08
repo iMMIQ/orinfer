@@ -139,7 +139,7 @@ def seal(package, directory):
     path = Path(directory) / "bindings.json"
     atomic_json(path, registry, compact=True)
     path.chmod(0o644)
-    factored["schema_version"] = 2
+    factored["schema_version"] = 3
     factored["bindings"] = dict(file=path.name, sha256=file_hash(path))
     return factored
 

@@ -42,7 +42,6 @@ from orinfer_build.models.deepseek_v41.export_release import TensorRelease
 from orinfer_build.models.deepseek_v41.floating import bf16_parts
 from orinfer_build.models.deepseek_v41.official import Checkpoint, Decoder
 from orinfer_build.models.deepseek_v41.weight_layout import transposed_nz_blocks
-from orinfer_build.weights.safetensors_source import local_header
 
 KV_SOURCE_LAYERS = (2, 8, 14, 20)
 SYNC_OPS = {
@@ -311,34 +310,24 @@ def quantize_per_channel_i8_f32(weights: np.ndarray) -> tuple[np.ndarray, np.nda
 def quantize_exact_w8(
     weights: np.ndarray, ue8m0_scales: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Per-output-channel exact-grid lossless INT8 with BF16 scales.
-
-    When max|w| <= 127 * (0.5 * s_min), step = 0.5 * s_min is an exact power of two in BF16 and
-    recovers every official MXFP4 E2M1 weight with 0.0 error. On wider dynamic-range rows, picks
-    the minimum-MSE BF16 scale among {0.5 * s_min, s_min, amax / 127}.
-    """
+    """Per-output-channel exact-grid lossless INT8 with BF16 scales."""
     w = np.asarray(weights, dtype=np.float32)
     s_min = np.asarray(ue8m0_scales, dtype=np.float32).min(axis=1)
     amax = np.abs(w).max(axis=1).clip(1e-30)
-
-    enc_a, dec_a = bf16_round_scale(amax / 127.0)
-    qa = np.rint(w / dec_a[:, None]).clip(-127, 127).astype(np.int8)
-    err_a = np.square(w - qa.astype(np.float32) * dec_a[:, None], dtype=np.float64).sum(axis=1)
-
-    enc_b, dec_b = bf16_round_scale(np.maximum(0.5 * s_min, 1e-30))
-    qb = np.rint(w / dec_b[:, None]).clip(-127, 127).astype(np.int8)
-    err_b = np.square(w - qb.astype(np.float32) * dec_b[:, None], dtype=np.float64).sum(axis=1)
-
-    enc_c, dec_c = bf16_round_scale(np.maximum(s_min, 1e-30))
-    qc = np.rint(w / dec_c[:, None]).clip(-127, 127).astype(np.int8)
-    err_c = np.square(w - qc.astype(np.float32) * dec_c[:, None], dtype=np.float64).sum(axis=1)
-
-    best_q, best_enc, best_err = qa.copy(), enc_a.copy(), err_a.copy()
-    use_c = err_c < best_err
-    best_q[use_c], best_enc[use_c], best_err[use_c] = qc[use_c], enc_c[use_c], err_c[use_c]
-    use_b = err_b <= best_err
-    best_q[use_b], best_enc[use_b], best_err[use_b] = qb[use_b], enc_b[use_b], err_b[use_b]
-
+    best_q = best_enc = best_err = None
+    for strict, cand in (
+        (False, amax / 127.0),
+        (True, np.maximum(s_min, 1e-30)),
+        (False, np.maximum(0.5 * s_min, 1e-30)),
+    ):
+        enc, dec = bf16_round_scale(cand)
+        q = np.rint(w / dec[:, None]).clip(-127, 127).astype(np.int8)
+        err = np.square(w - q.astype(np.float32) * dec[:, None], dtype=np.float64).sum(axis=1)
+        if best_err is None:
+            best_q, best_enc, best_err = q.copy(), enc.copy(), err.copy()
+        else:
+            use = (err < best_err) if strict else (err <= best_err)
+            best_q[use], best_enc[use], best_err[use] = q[use], enc[use], err[use]
     energy = max(float(np.square(w, dtype=np.float64).sum()), 1e-30)
     return best_q, best_enc, float(best_err.sum() / energy)
 
@@ -438,62 +427,27 @@ def _prepare_expert_group(
     return up_qs, up_ss, dn_qs, dn_ss, float(np.mean(nmse_up)), float(np.mean(nmse_dn))
 
 
-def _prepare_target_bank(task):
-    official_dir, layer, rank, is_w8, prep_dir, cache_dir = task
-    dest = Path(prep_dir) / f"L{layer:02d}_r{rank}"
+def _prepare_bank(task):
+    official_dir, layer, rank, prefixes, up_w8, dn_w8, prep_dir, cache_dir, is_draft = task
+    dest = Path(prep_dir) / (f"L{layer}_r{rank}" if is_draft else f"L{layer:02d}_r{rank}")
     marker = dest / "done.json"
     if marker.exists():
         rec = json.loads(marker.read_text())
-        if rec.get("is_w8") == is_w8:
+        if (
+            (rec.get("up_w8") == up_w8 and rec.get("dn_w8") == dn_w8)
+            if is_draft
+            else (rec.get("is_w8") == up_w8)
+        ):
             return rec
-
-    ckpt = Checkpoint(Path(official_dir), Decoder(Path(cache_dir)))
-    ssz = None if is_w8 else SSZQuantizer(Path(cache_dir))
-    try:
-        prefixes = [f"layers.{layer}.ffn.experts.{rank * 48 + local}" for local in range(48)]
-        up_qs, up_ss, dn_qs, dn_ss, mean_up, mean_dn = _prepare_expert_group(
-            ckpt, ssz, prefixes, up_w8=is_w8, dn_w8=is_w8
-        )
-        save_expert_bank(dest, up_qs, up_ss, dn_qs, dn_ss, up_w8=is_w8, dn_w8=is_w8)
-        rec = dict(
-            layer=layer,
-            rank=rank,
-            is_w8=is_w8,
-            mean_nmse_up=mean_up,
-            mean_nmse_down=mean_dn,
-        )
-        atomic_json(marker, rec)
-        return rec
-    finally:
-        ckpt.close()
-
-
-def _prepare_draft_bank(task):
-    official_dir, draft_idx, rank, up_w8, dn_w8, prep_dir, cache_dir = task
-    dl = 40 + draft_idx
-    dest = Path(prep_dir) / f"L{dl}_r{rank}"
-    marker = dest / "done.json"
-    if marker.exists():
-        rec = json.loads(marker.read_text())
-        if rec.get("up_w8") == up_w8 and rec.get("dn_w8") == dn_w8:
-            return rec
-
     ckpt = Checkpoint(Path(official_dir), Decoder(Path(cache_dir)))
     ssz = None if (up_w8 and dn_w8) else SSZQuantizer(Path(cache_dir))
     try:
-        prefixes = [f"mtp.{draft_idx}.ffn.experts.{rank * 16 + local}" for local in range(16)]
         up_qs, up_ss, dn_qs, dn_ss, mean_up, mean_dn = _prepare_expert_group(
             ckpt, ssz, prefixes, up_w8=up_w8, dn_w8=dn_w8
         )
         save_expert_bank(dest, up_qs, up_ss, dn_qs, dn_ss, up_w8=up_w8, dn_w8=dn_w8)
-        rec = dict(
-            layer=dl,
-            rank=rank,
-            up_w8=up_w8,
-            dn_w8=dn_w8,
-            mean_nmse_up=mean_up,
-            mean_nmse_down=mean_dn,
-        )
+        extra = dict(up_w8=up_w8, dn_w8=dn_w8) if is_draft else dict(is_w8=up_w8)
+        rec = dict(layer=layer, rank=rank, **extra, mean_nmse_up=mean_up, mean_nmse_down=mean_dn)
         atomic_json(marker, rec)
         return rec
     finally:
@@ -741,40 +695,23 @@ class NoRotRelease(TensorRelease):
         if has_q:
             q_norm_w = q_norm_w / s_q
 
-        self._replace_shared(
-            rank_defs,
-            f"w.{pref}.attn_norm.weight.0-5120.0-1.f32",
-            attn_norm_w.reshape(5120, 1).astype("<f4"),
-            "F32",
-        )
-        self._replace_shared(
-            rank_defs,
-            f"w.{pref}.ffn_norm.weight.0-5120.0-1.f32",
-            ffn_norm_w.reshape(5120, 1).astype("<f4"),
-            "F32",
-        )
-        self._replace_shared(
-            rank_defs,
-            f"w.{pref}.attn.q_norm.weight.0-1280.0-1.f32",
-            q_norm_w.reshape(1280, 1).astype("<f4"),
-            "F32",
-        )
-        self._replace_shared(
-            rank_defs,
-            f"w.{pref}.attn.kv_norm.weight.0-512.0-1.f32",
-            ckpt.read(f"{pref}.attn.kv_norm.weight").reshape(512, 1).astype("<f4"),
-            "F32",
-        )
+        for bname, vals in (
+            (f"w.{pref}.attn_norm.weight.0-5120.0-1.f32", attn_norm_w.reshape(5120, 1)),
+            (f"w.{pref}.ffn_norm.weight.0-5120.0-1.f32", ffn_norm_w.reshape(5120, 1)),
+            (f"w.{pref}.attn.q_norm.weight.0-1280.0-1.f32", q_norm_w.reshape(1280, 1)),
+            (
+                f"w.{pref}.attn.kv_norm.weight.0-512.0-1.f32",
+                ckpt.read(f"{pref}.attn.kv_norm.weight").reshape(512, 1),
+            ),
+        ):
+            self._replace_shared(rank_defs, bname, vals.astype("<f4"), "F32")
 
         for hc_name in ("hc_attn_fn", "hc_ffn_fn"):
             padded = np.zeros((32, 20480), dtype="<f4")
             padded[:24] = ckpt.read(f"{pref}.{hc_name}").astype("<f4")
             self._replace_shared(rank_defs, f"w.{pref}.{hc_name}", padded.reshape(-1), "F32")
             self._replace_shared(
-                rank_defs,
-                f"parts.w.{pref}.{hc_name}",
-                bf16_parts(padded).astype("<u2"),
-                "BF16",
+                rank_defs, f"parts.w.{pref}.{hc_name}", bf16_parts(padded).astype("<u2"), "BF16"
             )
 
         gw = ckpt.matrix(f"{pref}.ffn.gate.weight").astype("<f4")
@@ -785,69 +722,35 @@ class NoRotRelease(TensorRelease):
             rank_defs, f"w.{pref}.ffn.gate.weight.0-384.0-5120.bf16", to_bf16_u16(gw), "BF16"
         )
 
-        wqa = ckpt.matrix(f"{pref}.attn.wq_a.weight")
-        wkv = ckpt.matrix(f"{pref}.attn.wkv.weight")
-        if layer in self.bf16_qkv_layers:
-            self._replace_shared(
-                rank_defs,
-                f"w.{pref}.attn.wq_a.weight.0-1280.0-5120.i8",
-                to_bf16_u16(wqa),
-                "BF16",
-                suffix=".norot_bf16",
-            )
-            self._replace_shared(
-                rank_defs,
-                f"w.{pref}.attn.wkv.weight.0-512.0-5120.i8",
-                to_bf16_u16(wkv),
-                "BF16",
-                suffix=".norot_bf16",
-            )
-        else:
-            if has_attn:
-                wqa = wqa * s_attn[None, :]
-                wkv = wkv * s_attn[None, :]
-            q_wqa, s_wqa = quantize_per_channel_i8_f32(wqa)
-            q_wkv, s_wkv = quantize_per_channel_i8_f32(wkv)
-            self._replace_shared(
-                rank_defs, f"w.{pref}.attn.wq_a.weight.0-1280.0-5120.i8", q_wqa, "I8"
-            )
-            self._replace_shared(
-                rank_defs, f"w.{pref}.attn.wq_a.weight_scale.0-1280.0-1.f32", s_wqa, "F32"
-            )
-            self._replace_shared(
-                rank_defs, f"w.{pref}.attn.wkv.weight.0-512.0-5120.i8", q_wkv, "I8"
-            )
-            self._replace_shared(
-                rank_defs, f"w.{pref}.attn.wkv.weight_scale.0-512.0-1.f32", s_wkv, "F32"
-            )
+        for part, dim in (("wq_a", 1280), ("wkv", 512)):
+            mat = ckpt.matrix(f"{pref}.attn.{part}.weight")
+            bbase = f"w.{pref}.attn.{part}.weight"
+            if layer in self.bf16_qkv_layers:
+                self._replace_shared(
+                    rank_defs,
+                    f"{bbase}.0-{dim}.0-5120.i8",
+                    to_bf16_u16(mat),
+                    "BF16",
+                    suffix=".norot_bf16",
+                )
+            else:
+                q_m, s_m = quantize_per_channel_i8_f32(mat * s_attn[None, :] if has_attn else mat)
+                self._replace_shared(rank_defs, f"{bbase}.0-{dim}.0-5120.i8", q_m, "I8")
+                self._replace_shared(rank_defs, f"{bbase}_scale.0-{dim}.0-1.f32", s_m, "F32")
 
         if layer in (2, 8, 14):
-            cwkv = ckpt.matrix(f"{pref}.attn.compressor.wkv.weight").astype("<f4")
-            cwgate = ckpt.matrix(f"{pref}.attn.compressor.wgate.weight").astype("<f4")
-            self._replace_shared(
-                rank_defs, f"w.{pref}.attn.compressor.wkv.weight.0-512.0-5120.f32", cwkv, "F32"
-            )
-            self._replace_shared(
-                rank_defs,
-                f"parts.w.{pref}.attn.compressor.wkv.weight.0-512.0-5120.f32",
-                bf16_parts(cwkv).astype("<u2"),
-                "BF16",
-            )
-            self._replace_shared(
-                rank_defs, f"w.{pref}.attn.compressor.wgate.weight.0-512.0-5120.f32", cwgate, "F32"
-            )
-            self._replace_shared(
-                rank_defs,
-                f"parts.w.{pref}.attn.compressor.wgate.weight.0-512.0-5120.f32",
-                bf16_parts(cwgate).astype("<u2"),
-                "BF16",
-            )
+            for cname in ("wkv", "wgate"):
+                mat = ckpt.matrix(f"{pref}.attn.compressor.{cname}.weight").astype("<f4")
+                bname = f"w.{pref}.attn.compressor.{cname}.weight.0-512.0-5120.f32"
+                self._replace_shared(rank_defs, bname, mat, "F32")
+                self._replace_shared(
+                    rank_defs, f"parts.{bname}", bf16_parts(mat).astype("<u2"), "BF16"
+                )
         elif layer == 20:
-            cwkv = ckpt.matrix(f"{pref}.attn.compressor.wkv.weight")
             self._replace_shared(
                 rank_defs,
                 f"w.{pref}.attn.compressor.wkv.weight.0-512.0-5120.bf16",
-                to_bf16_u16(cwkv),
+                to_bf16_u16(ckpt.matrix(f"{pref}.attn.compressor.wkv.weight")),
                 "BF16",
             )
 
@@ -862,9 +765,7 @@ class NoRotRelease(TensorRelease):
                 "BF16",
             )
             idx_wqb = ckpt.matrix(f"{pref}.attn.indexer.wq_b.weight")
-            if has_q:
-                idx_wqb = idx_wqb * s_q[None, :]
-            qi, si = quantize_per_channel_i8_f32(idx_wqb)
+            qi, si = quantize_per_channel_i8_f32(idx_wqb * s_q[None, :] if has_q else idx_wqb)
             self._replace_shared(
                 rank_defs, f"w.{pref}.attn.indexer.wq_b.weight.0-4096.0-1280.i8", qi, "I8"
             )
@@ -876,23 +777,18 @@ class NoRotRelease(TensorRelease):
         if has_q:
             wqb_full = wqb_full * s_q[None, :]
         wob_full = ckpt.matrix(f"{pref}.attn.wo_b.weight")
-        sh_w1_m = ckpt.matrix(f"{pref}.ffn.shared_experts.w1.weight")
-        sh_w3_m = ckpt.matrix(f"{pref}.ffn.shared_experts.w3.weight")
-        sh_w2_m = ckpt.matrix(f"{pref}.ffn.shared_experts.w2.weight")
+        sh_w1_m, sh_w3_m, sh_w2_m = (
+            ckpt.matrix(f"{pref}.ffn.shared_experts.{k}.weight") for k in ("w1", "w3", "w2")
+        )
         if has_ffn:
-            sh_w1_m = sh_w1_m * s_ffn[None, :]
-            sh_w3_m = sh_w3_m * s_ffn[None, :]
+            sh_w1_m, sh_w3_m = sh_w1_m * s_ffn[None, :], sh_w3_m * s_ffn[None, :]
         if has_shw:
-            sh_w3_m = sh_w3_m / s_shw[:, None]
-            sh_w2_m = sh_w2_m * s_shw[None, :]
-        sh_w1_q, sh_w1_s = quantize_per_channel_i8_f32(sh_w1_m)
-        sh_w3_q, sh_w3_s = quantize_per_channel_i8_f32(sh_w3_m)
-        sh_w2_q, sh_w2_s = quantize_per_channel_i8_f32(sh_w2_m)
+            sh_w3_m, sh_w2_m = sh_w3_m / s_shw[:, None], sh_w2_m * s_shw[None, :]
+        (sh_w1_q, sh_w1_s), (sh_w3_q, sh_w3_s), (sh_w2_q, sh_w2_s) = (
+            quantize_per_channel_i8_f32(m) for m in (sh_w1_m, sh_w3_m, sh_w2_m)
+        )
         self._replace_shared(
-            rank_defs,
-            f"w.{pref}.ffn.shared_experts.w2.weight_scale.0-5120.0-1.f32",
-            sh_w2_s,
-            "F32",
+            rank_defs, f"w.{pref}.ffn.shared_experts.w2.weight_scale.0-5120.0-1.f32", sh_w2_s, "F32"
         )
 
         first = layer // 4 * 4
@@ -900,86 +796,46 @@ class NoRotRelease(TensorRelease):
         for ri in range(8):
             grp = f"weights/gpu/rank-{ri:02}/layers-{first:02}-{first + 3:02}.safetensors"
             exp_grp = f"weights/gpu/rank-{ri:02}/layer-{layer:02}-w8.safetensors" if is_w8 else grp
-
             q_wqb, s_wqb = quantize_per_channel_i8_f32(wqb_full[ri * 4096 : (ri + 1) * 4096])
-            self.replace_tensor(
-                rank_defs[ri][f"w.{pref}.attn.wq_b.weight.{ri * 4096}-4096.0-1280.i8"],
-                q_wqb,
-                suffix=".norot",
-                dtype="I8",
-                group=grp,
-            )
-            self.replace_tensor(
-                rank_defs[ri][f"w.{pref}.attn.wq_b.weight_scale.{ri * 4096}-4096.0-1.f32"],
-                s_wqb,
-                suffix=".norot",
-                dtype="F32",
-                group=grp,
-            )
-            self.replace_tensor(
-                rank_defs[ri][f"w.{pref}.attn.wo_b.weight.0-5120.{ri * 1024}-1024.bf16"],
-                to_bf16_u16(wob_full[:, ri * 1024 : (ri + 1) * 1024]),
-                suffix=".norot",
-                dtype="BF16",
-                group=grp,
-            )
             sh_up = np.concatenate(
-                [sh_w1_q[ri * 288 : (ri + 1) * 288], sh_w3_q[ri * 288 : (ri + 1) * 288]],
-                axis=0,
+                [sh_w1_q[ri * 288 : (ri + 1) * 288], sh_w3_q[ri * 288 : (ri + 1) * 288]], axis=0
             )
             sh_sc = np.concatenate(
-                [
-                    sh_w1_s[ri * 288 : (ri + 1) * 288, 0],
-                    sh_w3_s[ri * 288 : (ri + 1) * 288, 0],
-                ],
+                [sh_w1_s[ri * 288 : (ri + 1) * 288, 0], sh_w3_s[ri * 288 : (ri + 1) * 288, 0]],
                 axis=0,
             )
-            sh_dn = np.ascontiguousarray(sh_w2_q[:, ri * 288 : (ri + 1) * 288])
-            self.replace_tensor(
-                rank_defs[ri][f"w.shared.{layer}.{ri}.up"],
-                sh_up,
-                suffix=".norot",
-                dtype="I8",
-                group=grp,
-            )
-            self.replace_tensor(
-                rank_defs[ri][f"w.shared.{layer}.{ri}.scale"],
-                sh_sc,
-                suffix=".norot",
-                dtype="F32",
-                group=grp,
-            )
-            self.replace_tensor(
-                rank_defs[ri][f"w.shared.{layer}.{ri}.down"],
-                sh_dn,
-                suffix=".norot",
-                dtype="I8",
-                group=grp,
-            )
-
+            for bname, vals, dt in (
+                (f"w.{pref}.attn.wq_b.weight.{ri * 4096}-4096.0-1280.i8", q_wqb, "I8"),
+                (f"w.{pref}.attn.wq_b.weight_scale.{ri * 4096}-4096.0-1.f32", s_wqb, "F32"),
+                (
+                    f"w.{pref}.attn.wo_b.weight.0-5120.{ri * 1024}-1024.bf16",
+                    to_bf16_u16(wob_full[:, ri * 1024 : (ri + 1) * 1024]),
+                    "BF16",
+                ),
+                (f"w.shared.{layer}.{ri}.up", sh_up, "I8"),
+                (f"w.shared.{layer}.{ri}.scale", sh_sc, "F32"),
+                (
+                    f"w.shared.{layer}.{ri}.down",
+                    np.ascontiguousarray(sh_w2_q[:, ri * 288 : (ri + 1) * 288]),
+                    "I8",
+                ),
+            ):
+                self.replace_tensor(
+                    rank_defs[ri][bname], vals, suffix=".norot", dtype=dt, group=grp
+                )
             edir = self.prep_dir / f"L{layer:02d}_r{ri}"
-            self._replace_expert_bank(
-                rank_defs[ri],
-                edir,
-                f"w.L{layer}.['w1', 'w3']",
-                "up",
-                is_w8=is_w8,
-                group=exp_grp,
-                w8_packed_suffix=".norot_w8",
-                w8_scale_suffix=".norot_w8",
-                w4_suffix=".norot_ssz",
-            )
-            self._replace_expert_bank(
-                rank_defs[ri],
-                edir,
-                f"w.L{layer}.['w2']",
-                "down",
-                is_w8=is_w8,
-                group=exp_grp,
-                w8_packed_suffix=".norot_w8",
-                w8_scale_suffix=".norot_w8",
-                w4_suffix=".norot_ssz",
-            )
+            for pfx, stem in ((f"w.L{layer}.['w1', 'w3']", "up"), (f"w.L{layer}.['w2']", "down")):
+                self._replace_expert_bank(
+                    rank_defs[ri],
+                    edir,
+                    pfx,
+                    stem,
+                    is_w8=is_w8,
+                    group=exp_grp,
+                    w8_packed_suffix=".norot_w8",
+                    w8_scale_suffix=".norot_w8",
+                    w4_suffix=".norot_ssz",
+                )
 
     def _plan_vision_and_draft_weights(self, ckpt, ranks, rank_defs):
         vis_grp = "vision.safetensors"
@@ -1277,77 +1133,7 @@ class NoRotRelease(TensorRelease):
             self.model["row_selections"] = new_rs
 
     def _assemble_shard_groups(self):
-        extra_shards_entries = {}
-        for group, record in self.old_records.items():
-            path = self.source / group
-            start, header = local_header(path)
-            for name in sorted(record["tensors"], key=lambda n: header[n]["data_offsets"][0]):
-                spec = header[name]
-                entry = dict(
-                    dtype=spec["dtype"],
-                    shape=spec["shape"],
-                    bytes=spec["data_offsets"][1] - spec["data_offsets"][0],
-                    source=dict(file=str(path), offset=start + spec["data_offsets"][0]),
-                )
-                if name in self.transforms:
-                    replacement = self.transforms[name]
-                    if replacement in self.file_replacements:
-                        fr = self.file_replacements[replacement]
-                        target_grp = fr["group"]
-                        if replacement != name:
-                            self.index["weight_map"].pop(name, None)
-                        self.index["weight_map"][replacement] = target_grp
-                        new_entry = dict(
-                            dtype=fr["dtype"],
-                            shape=fr["shape"],
-                            bytes=fr["bytes"],
-                            source=dict(file=fr["file"], offset=fr["offset"]),
-                        )
-                        self.rewrite_groups.add(group)
-                        if target_grp == group:
-                            self.groups[group].append((replacement, new_entry))
-                        else:
-                            extra_shards_entries.setdefault(target_grp, []).append(
-                                (replacement, new_entry)
-                            )
-                            self.rewrite_groups.add(target_grp)
-                        continue
-                    values = self.payloads[replacement]
-                    if replacement != name:
-                        self.index["weight_map"].pop(name, None)
-                    self.index["weight_map"][replacement] = group
-                    entry.update(
-                        dtype=self.payload_dtypes[replacement],
-                        shape=list(values.shape),
-                        bytes=values.nbytes,
-                        source=dict(replacement=replacement),
-                    )
-                    name = replacement
-                    self.rewrite_groups.add(group)
-                self.groups[group].append((name, entry))
-
-        for tgt_grp, items in extra_shards_entries.items():
-            self.groups[tgt_grp].extend(items)
-            self.rewrite_groups.add(tgt_grp)
-
-        for name, values in self.payloads.items():
-            if name in self.index["weight_map"]:
-                continue
-            grp = self.override_groups[name]
-            self.index["weight_map"][name] = grp
-            self.groups[grp].append(
-                (
-                    name,
-                    dict(
-                        dtype=self.payload_dtypes[name],
-                        shape=list(values.shape),
-                        bytes=values.nbytes,
-                        source=dict(replacement=name),
-                    ),
-                )
-            )
-            self.rewrite_groups.add(grp)
-
+        self.prepare_overrides()
         for grp, items in self.groups.items():
             sz = sum(e["bytes"] for _, e in items)
             if sz >= 4 << 30:
@@ -1390,68 +1176,31 @@ class NoRotRelease(TensorRelease):
             ckpt.close()
 
 
-def _compile_new_kernel(job):
+def _compile_op_job(job):
     from kernels.ascend import dense, engram, memory, model_ops
     from kernels.shared.rows import row_count
     from orinfer_build.compiler.ascend.build import compile_kernel
     from orinfer_build.contracts.row_parameters import dynamic_parameters
 
-    key, mod_name, fn_name, arguments, specs, symbolic, capacity, grid_limit, cache_dir = job
-    mod = {"dense": dense, "engram": engram, "memory": memory, "model_ops": model_ops}[mod_name]
-    fn = getattr(mod, fn_name)
-    call_args = dict(arguments)
-    m = row_count(capacity, True)
-    for ax, factor in symbolic.items():
-        call_args[ax] = m * factor
-    func = fn(**call_args)
-    params = dynamic_parameters(arguments, symbolic, capacity)
-    manifest = compile_kernel(
-        func,
-        f"{mod_name}.{fn_name}",
-        specs,
-        params,
-        Path(cache_dir),
-        row_capacity=capacity,
-        grid_limit=grid_limit,
-    )
-    return key, str(Path(manifest).relative_to(Path(cache_dir).parent))
-
-
-def _sync_existing_kernel(job):
-    from kernels.ascend import dense, engram, memory, model_ops
-    from kernels.shared.rows import row_count
-    from orinfer_build.compiler.ascend.build import compile_kernel
-    from orinfer_build.contracts.row_parameters import dynamic_parameters
-
-    old_rel, spec, cache_dir = job
-    op = spec["op"]
+    key, op, params, specs, dyn, cap, grid, cache_dir = job
     mod_name, fn_name = op.split(".", 1)
-    mod = {"dense": dense, "engram": engram, "memory": memory, "model_ops": model_ops}[mod_name]
-    fn = getattr(mod, fn_name)
-    params = dict(spec["parameters"])
-    cap = params.pop("_row_capacity", None)
-    grid = params.pop("_grid_limit", 64)
-    dyn = params.pop("_dynamic_arguments", None)
+    fn = getattr(
+        {"dense": dense, "engram": engram, "memory": memory, "model_ops": model_ops}[mod_name],
+        fn_name,
+    )
     call_args = dict(params)
     if cap is not None:
         m = row_count(cap, True)
         if dyn:
             for ax, factor in dyn.items():
                 call_args[ax] = m * factor
-        elif "rows" in call_args and call_args["rows"] == cap:
+        elif call_args.get("rows") == cap:
             call_args["rows"] = m
-    func = fn(**call_args)
     out_params = dynamic_parameters(params, dyn, cap) if dyn else dict(params)
     manifest = compile_kernel(
-        func,
-        op,
-        spec["operands"],
-        out_params,
-        Path(cache_dir),
-        row_capacity=cap,
-        grid_limit=grid,
+        fn(**call_args), op, specs, out_params, Path(cache_dir), row_capacity=cap, grid_limit=grid
     )
-    return old_rel, str(Path(manifest).relative_to(Path(cache_dir).parent))
+    return key, str(Path(manifest).relative_to(Path(cache_dir).parent))
 
 
 def compile_kernels_command(args):
@@ -1465,22 +1214,19 @@ def compile_kernels_command(args):
         shutil.rmtree(out_pkg)
     out_dir.mkdir(parents=True, exist_ok=True)
     shutil.copytree(base_pkg, out_pkg, copy_function=os.link)
-    cache_dir = out_pkg / "cache"
+    cache_dir = str(out_pkg / "cache")
+    op_specs = lambda pairs: [operand(n, dt, sh, acc) for n, dt, sh, acc in pairs]  # noqa: E731
 
-    def op_specs(pairs):
-        return [operand(n, dt, sh, acc) for n, dt, sh, acc in pairs]
-
-    def bf16_proj_job(key, rows, out_dim, tile_m, tile_n, block_k, stages):
+    def bf16_proj_job(key, rows, out_dim, tile_m, tile_n, stages):
         return (
             key,
-            "dense",
-            "projection",
+            "dense.projection",
             dict(
                 rows=rows,
                 output=out_dim,
                 reduction=5120,
                 integer=False,
-                block_k=block_k,
+                block_k=512,
                 tile_n=tile_n,
                 tile_m=tile_m,
                 pipeline_stages=stages,
@@ -1499,32 +1245,13 @@ def compile_kernels_command(args):
             {"rows": 1},
             rows,
             20,
-            str(cache_dir),
-        )
-
-    def engram_cast_job(key, rows):
-        return (
-            key,
-            "engram",
-            "cast_fp32",
-            dict(rows=rows, width=5120, tile=2048),
-            op_specs(
-                [
-                    ("hidden", "bf16", (rows * 4 * 5120,), "read"),
-                    ("out", "f32", (rows * 4 * 5120,), "write"),
-                ]
-            ),
-            {"rows": 1},
-            rows,
-            20,
-            str(cache_dir),
+            cache_dir,
         )
 
     jobs = [
         (
             "draft_gather",
-            "memory",
-            "gather_quantized_rows",
+            "memory.gather_quantized_rows",
             dict(rows=1536, table_rows=512, width=5120),
             op_specs(
                 [
@@ -1539,12 +1266,11 @@ def compile_kernels_command(args):
             {"rows": 3, "table_rows": 1},
             512,
             64,
-            str(cache_dir),
+            cache_dir,
         ),
         (
             "draft_swiglu",
-            "model_ops",
-            "swiglu_packed_quant",
+            "model_ops.swiglu_packed_quant",
             dict(rows=1536, width=2304),
             op_specs(
                 [
@@ -1556,34 +1282,46 @@ def compile_kernels_command(args):
             {"rows": 3},
             512,
             64,
-            str(cache_dir),
+            cache_dir,
         ),
-        engram_cast_job("engram_cast_32", 32),
-        engram_cast_job("engram_cast_256", 256),
-        engram_cast_job("engram_cast_2048", 2048),
-        bf16_proj_job("bf16_wqa_32", 32, 1280, 16, 64, 512, 0),
-        bf16_proj_job("bf16_wkv_32", 32, 512, 16, 64, 512, 0),
-        bf16_proj_job("bf16_wqa_2048", 2048, 1280, 128, 128, 512, 0),
-        bf16_proj_job("bf16_wqa_2048_m16", 2048, 1280, 16, 64, 512, 3),
-        bf16_proj_job("bf16_wqa_2048_m32", 2048, 1280, 32, 64, 512, 3),
-        bf16_proj_job("bf16_wqa_2048_m64", 2048, 1280, 32, 128, 512, 2),
-        bf16_proj_job("bf16_wqa_2048_m127", 2048, 1280, 64, 128, 512, 2),
-        bf16_proj_job("bf16_wkv_2048", 2048, 512, 128, 128, 512, 0),
-        bf16_proj_job("bf16_wkv_2048_m16", 2048, 512, 16, 64, 512, 3),
-        bf16_proj_job("bf16_wkv_2048_m32", 2048, 512, 32, 64, 512, 3),
-        bf16_proj_job("bf16_wkv_2048_m64", 2048, 512, 32, 128, 512, 2),
-        bf16_proj_job("bf16_wkv_2048_m127", 2048, 512, 64, 128, 512, 2),
-        bf16_proj_job("bf16_wqa_256", 256, 1280, 128, 128, 512, 0),
-        bf16_proj_job("bf16_wqa_256_m64", 256, 1280, 32, 128, 512, 2),
-        bf16_proj_job("bf16_wkv_256", 256, 512, 128, 128, 512, 0),
-        bf16_proj_job("bf16_wkv_256_m64", 256, 512, 32, 128, 512, 2),
+        *[
+            (
+                f"engram_cast_{rows}",
+                "engram.cast_fp32",
+                dict(rows=rows, width=5120, tile=2048),
+                op_specs(
+                    [
+                        ("hidden", "bf16", (rows * 4 * 5120,), "read"),
+                        ("out", "f32", (rows * 4 * 5120,), "write"),
+                    ]
+                ),
+                {"rows": 1},
+                rows,
+                20,
+                cache_dir,
+            )
+            for rows in (32, 256, 2048)
+        ],
+        *[
+            bf16_proj_job(f"bf16_{tag}_{suffix}", rows, out_dim, tm, tn, st)
+            for tag, out_dim in (("wqa", 1280), ("wkv", 512))
+            for suffix, rows, tm, tn, st in (
+                ("32", 32, 16, 64, 0),
+                ("2048", 2048, 128, 128, 0),
+                ("2048_m16", 2048, 16, 64, 3),
+                ("2048_m32", 2048, 32, 64, 3),
+                ("2048_m64", 2048, 32, 128, 2),
+                ("2048_m127", 2048, 64, 128, 2),
+                ("256", 256, 128, 128, 0),
+                ("256_m64", 256, 32, 128, 2),
+            )
+        ],
     ]
 
     t0 = time.monotonic()
-    with ProcessPoolExecutor(
-        max_workers=args.workers, mp_context=multiprocessing.get_context("spawn")
-    ) as pool:
-        manifests = dict(pool.map(_compile_new_kernel, jobs))
+    ctx = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=args.workers, mp_context=ctx) as pool:
+        manifests = dict(pool.map(_compile_op_job, jobs))
 
     model = decode(json.loads((base_pkg / "model.json").read_text()))
     existing = set()
@@ -1602,12 +1340,14 @@ def compile_kernels_command(args):
     for rel in sorted(existing):
         sp = json.loads((base_pkg / rel).read_text())
         if sp["op"] in SYNC_OPS:
-            sync_jobs.append((rel, sp, str(cache_dir)))
+            params = dict(sp["parameters"])
+            cap = params.pop("_row_capacity", None)
+            grid = params.pop("_grid_limit", 64)
+            dyn = params.pop("_dynamic_arguments", None)
+            sync_jobs.append((rel, sp["op"], params, sp["operands"], dyn, cap, grid, cache_dir))
 
-    with ProcessPoolExecutor(
-        max_workers=args.workers, mp_context=multiprocessing.get_context("spawn")
-    ) as pool:
-        remap = dict(pool.map(_sync_existing_kernel, sync_jobs))
+    with ProcessPoolExecutor(max_workers=args.workers, mp_context=ctx) as pool:
+        remap = dict(pool.map(_compile_op_job, sync_jobs))
 
     summary = dict(
         package_root=str(out_pkg),
@@ -1641,15 +1381,24 @@ def export_command(args):
         else (list(KV_SOURCE_LAYERS) if args.bf16_qkv == "kv-sources" else [])
     )
 
+    ctx = multiprocessing.get_context("spawn")
     target_tasks = [
-        (str(args.official_dir), L, r, L in w8_set, str(prep_dir), str(cache_dir))
+        (
+            str(args.official_dir),
+            L,
+            r,
+            [f"layers.{L}.ffn.experts.{r * 48 + local}" for local in range(48)],
+            L in w8_set,
+            L in w8_set,
+            str(prep_dir),
+            str(cache_dir),
+            False,
+        )
         for L in range(40)
         for r in range(8)
     ]
-    with ProcessPoolExecutor(
-        max_workers=args.workers, mp_context=multiprocessing.get_context("spawn")
-    ) as pool:
-        target_recs = list(pool.map(_prepare_target_bank, target_tasks))
+    with ProcessPoolExecutor(max_workers=args.workers, mp_context=ctx) as pool:
+        target_recs = list(pool.map(_prepare_bank, target_tasks))
 
     draft_mode = None if args.draft_mode == "none" else args.draft_mode
     draft_recs = []
@@ -1657,14 +1406,22 @@ def export_command(args):
         up_w8 = draft_mode == "full_w8"
         dn_w8 = draft_mode in ("ssz_up_w8_down", "full_w8")
         draft_tasks = [
-            (str(args.official_dir), di, r, up_w8, dn_w8, str(draft_prep_dir), str(cache_dir))
+            (
+                str(args.official_dir),
+                40 + di,
+                r,
+                [f"mtp.{di}.ffn.experts.{r * 16 + local}" for local in range(16)],
+                up_w8,
+                dn_w8,
+                str(draft_prep_dir),
+                str(cache_dir),
+                True,
+            )
             for di in range(3)
             for r in range(8)
         ]
-        with ProcessPoolExecutor(
-            max_workers=min(args.workers, 24), mp_context=multiprocessing.get_context("spawn")
-        ) as pool:
-            draft_recs = list(pool.map(_prepare_draft_bank, draft_tasks))
+        with ProcessPoolExecutor(max_workers=min(args.workers, 24), mp_context=ctx) as pool:
+            draft_recs = list(pool.map(_prepare_bank, draft_tasks))
 
     kinfo = json.loads(args.kernels_json.read_text())
     source_exec = Path(kinfo["package_root"]).parent
@@ -1710,29 +1467,18 @@ def export_command(args):
 
     w4_recs = [r for r in target_recs if not r["is_w8"]]
     w8_recs = [r for r in target_recs if r["is_w8"]]
+    mean_k = lambda recs, key: float(np.mean([r[key] for r in recs])) if recs else 0.0  # noqa: E731
     print(
         json.dumps(
             dict(
                 model=str(model_out),
                 execution_package=digest,
-                w4_mean_nmse_up=float(np.mean([r["mean_nmse_up"] for r in w4_recs]))
-                if w4_recs
-                else 0.0,
-                w4_mean_nmse_dn=float(np.mean([r["mean_nmse_down"] for r in w4_recs]))
-                if w4_recs
-                else 0.0,
-                w8_mean_nmse_up=float(np.mean([r["mean_nmse_up"] for r in w8_recs]))
-                if w8_recs
-                else 0.0,
-                w8_mean_nmse_dn=float(np.mean([r["mean_nmse_down"] for r in w8_recs]))
-                if w8_recs
-                else 0.0,
-                draft_mean_nmse_up=float(np.mean([r["mean_nmse_up"] for r in draft_recs]))
-                if draft_recs
-                else 0.0,
-                draft_mean_nmse_dn=float(np.mean([r["mean_nmse_down"] for r in draft_recs]))
-                if draft_recs
-                else 0.0,
+                w4_mean_nmse_up=mean_k(w4_recs, "mean_nmse_up"),
+                w4_mean_nmse_dn=mean_k(w4_recs, "mean_nmse_down"),
+                w8_mean_nmse_up=mean_k(w8_recs, "mean_nmse_up"),
+                w8_mean_nmse_dn=mean_k(w8_recs, "mean_nmse_down"),
+                draft_mean_nmse_up=mean_k(draft_recs, "mean_nmse_up"),
+                draft_mean_nmse_dn=mean_k(draft_recs, "mean_nmse_down"),
                 elapsed_s=round(time.monotonic() - t0, 1),
             ),
             indent=2,

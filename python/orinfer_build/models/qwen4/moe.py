@@ -3,6 +3,7 @@
 from orinfer_build.compiler.compile import primitive
 from orinfer_build.models.qwen35.moe import (
     banks as qwen35_banks,
+    emit_routing,
     emitter,
     projections as qwen35_projections,
     workspace as qwen35_workspace,
@@ -24,11 +25,10 @@ def build(
     from kernels.cuda.model import hyperconnection as hc, moe, qwen4, rotation_a8
     from kernels.cuda.operators.op30_activation_quantization import _compile as a8_compile
     from orinfer_build.common.gpu import gpu_lock
-    from orinfer_build.tuning.expert_tuning import MoeTuner
 
     qwen35_workspace(b)
     w, h, f = b.weights, b.h, b.f
-    e, top = b.text["num_experts"], b.text["num_experts_per_tok"]
+    top = b.text["num_experts_per_tok"]
     bank_up, bank_down = qwen35_banks(b, prefix, draft=False)
     signs_up = w.immutable(prefix + ".experts.gate_up_proj.signs")
     signs_down = w.immutable(prefix + ".experts.down_proj.signs")
@@ -59,82 +59,8 @@ def build(
         **rot_in_cfg,
     )
 
-    # 3. Router + shared_expert_gate (BF16 -> FP16 combined weight, FP32 logits)
-    router = w.combined(
-        prefix + ".router", [prefix + ".gate.weight", prefix + ".shared_expert_gate.weight"]
-    )
-    if not hasattr(b, "moe_router_tuner"):
-        b.moe_router_tuner = MoeTuner(b.output / "moe-tuning", b.aot.identity)
-    with gpu_lock(b.lock):
-        router_selection = b.moe_router_tuner.router(h, e)
-        topk_selection = b.moe_router_tuner.topk(e, top)
-    for suffix, config in b.row_choices(router_selection, rows):
-        emit(
-            "router",
-            moe.router_projection,
-            dict(X=norm, W=router, Logits="MoeLogits", SharedGate="MoeGate"),
-            rows,
-            h,
-            e,
-            suffix=suffix,
-            **config,
-        )
-    for suffix, config in b.row_choices(topk_selection, rows):
-        options = {k: v for k, v in config.items() if k != "algorithm"}
-        emit(
-            "topk",
-            moe.router_topk_warp if config["algorithm"] == "warp" else moe.router_topk,
-            dict(Logits="MoeLogits", IDs="MoeIDs", Prob="MoeProb"),
-            rows,
-            e,
-            top,
-            suffix=suffix,
-            **options,
-        )
-    emit(
-        "histogram_local",
-        moe.expert_histogram_local,
-        dict(IDs="MoeIDs", Partial="MoePartial", Slots="MoeRelative"),
-        rows,
-        e,
-        top,
-    )
-    emit(
-        "histogram_offsets",
-        moe.expert_histogram_offsets,
-        dict(Partial="MoePartial", Offsets="MoeSegmentOffsets", Counts="MoeCounts"),
-        rows,
-        e,
-        top,
-    )
-    emit(
-        "histogram_finish",
-        moe.expert_histogram_finish,
-        dict(IDs="MoeIDs", Offsets="MoeSegmentOffsets", Slots="MoeRelative"),
-        rows,
-        e,
-        top,
-    )
-    # 4. Dispatch rotated MoeRotA8/MoeRotAS to MoeA8/MoeAS
-    emit(
-        "dispatch",
-        moe.expert_dispatch,
-        dict(
-            A="MoeRotA8",
-            Scale="MoeRotAS",
-            IDs="MoeIDs",
-            RelativeSlot="MoeRelative",
-            RowOffsets="MoeOffsets",
-            D="MoeA8",
-            DS="MoeAS",
-            SlotMap="MoeSlots",
-        ),
-        rows,
-        h,
-        e,
-        top,
-        h,
-    )
+    # 3-4. Router, topk, histogram, and dispatch rotated MoeRotA8/MoeRotAS -> MoeA8/MoeAS
+    emit_routing(b, emit, prefix, norm, "MoeRotA8", "MoeRotAS", rows)
 
     # 5. W8 Shared Expert (unrotated!)
     for role, offset in (("gate", 0), ("up", f)):

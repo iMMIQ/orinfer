@@ -444,47 +444,6 @@ mod tests {
         }
         data
     }
-    #[test]
-    #[ignore = "Real audio CPU frontend timings; requires ORINFER_AUDIO_CPU_FIXTURE"]
-    fn profile_cpu_frontend() {
-        let fixture: Value = serde_json::from_slice(
-            &std::fs::read(std::env::var("ORINFER_AUDIO_CPU_FIXTURE").unwrap()).unwrap(),
-        )
-        .unwrap();
-        let output = std::path::Path::new(fixture["output"].as_str().unwrap());
-        assert!(!output.exists());
-        let mut rows = vec![];
-        for case in fixture["cases"].as_array().unwrap() {
-            let path = std::path::Path::new(case.as_str().unwrap());
-            let bytes = std::fs::read(path).unwrap();
-            let mut decode_ms = vec![];
-            let mut mel_ms = vec![];
-            for iteration in 0..8 {
-                let start = std::time::Instant::now();
-                let samples = decode(
-                    bytes.clone(),
-                    path.extension().unwrap().to_str().unwrap(),
-                    &super::super::preparation::Context::unbounded(),
-                )
-                .unwrap();
-                let decoded = start.elapsed().as_secs_f64() * 1000.;
-                let start = std::time::Instant::now();
-                let input = orinfer_engine::audio::log_mel(&samples, &|| Ok(())).unwrap();
-                std::hint::black_box(input);
-                if iteration > 0 {
-                    decode_ms.push(decoded);
-                    mel_ms.push(start.elapsed().as_secs_f64() * 1000.);
-                }
-            }
-            decode_ms.sort_by(f64::total_cmp);
-            mel_ms.sort_by(f64::total_cmp);
-            rows.push(
-                json!({"path":path,"decode_resample_median_ms":decode_ms[decode_ms.len()/2],
-                "log_mel_median_ms":mel_ms[mel_ms.len()/2]}),
-            );
-        }
-        std::fs::write(output, serde_json::to_vec_pretty(&rows).unwrap()).unwrap();
-    }
 
     #[test]
     fn decoder_downmixes_and_resamples_with_preserved_duration() {

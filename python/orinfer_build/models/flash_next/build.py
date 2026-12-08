@@ -38,7 +38,7 @@ from orinfer_build.common.files import file_hash, write_json
 def inventory(data, package, manifest, compiler):
     if data["architecture"] != "flash_next" or data["schema_version"] != 1:
         raise ValueError("Expected a Flash Next schema-1 model descriptor")
-    if package.get("schema_version") != 2 or not manifest.get("row_execution"):
+    if package.get("schema_version") != 3 or not manifest.get("row_execution"):
         raise ValueError("The native model must provide its shared row construction contract")
     fixed = fixed_extents(manifest)
     dynamic = {k["name"]: k for k in package["dynamic_batch_kernels"]}
@@ -183,64 +183,60 @@ def rebuild(args):
         or args.q4_out_proj_only
         or args.q4_shexp_only
     ):
+        from functools import partial
         from orinfer_build.compiler.cuda.common import configure
+        from orinfer_build.models.flash_next import passes as flash_passes
         from orinfer_build.packaging.compact import compact_package
+        from orinfer_build.quantization.convert_weights import publish as convert_weights
 
         if args.gdn_prefill_only:
-            from functools import partial
-            from orinfer_build.models.flash_next.gdn_prefill import publish as publish_gdn
-
-            publish = partial(publish_gdn, data)
+            publish = partial(flash_passes.publish_gdn_prefill, data)
         elif args.decode_rows_only:
-            from functools import partial
-            from orinfer_build.models.flash_next.decode_rows import publish as publish_decode_rows
-
-            publish = partial(publish_decode_rows, data=data)
-        elif args.q4_out_proj_only:
-            from orinfer_build.models.flash_next.q4_out_proj import publish as publish_q4_out_proj
-
-            publish = None
-        elif args.q4_shexp_only:
-            from orinfer_build.models.flash_next.q4_shexp import publish as publish_q4_shexp
-
+            publish = partial(flash_passes.publish_decode_rows, data=data)
+        elif args.q4_out_proj_only or args.q4_shexp_only:
             publish = None
         elif args.qsa_attention_only:
-            from functools import partial
-            from orinfer_build.models.flash_next.qsa_prefill import publish as publish_qsa
             from orinfer_build.tuning.auxiliary_tuning import publish_qsa_prefill
 
             def publish(package, manifest, compiler):
                 canonical = publish_qsa_prefill(package, manifest, compiler)
-                return canonical + publish_qsa(data, package, manifest, compiler)
+                return canonical + flash_passes.publish_qsa_prefill(
+                    data, package, manifest, compiler
+                )
         elif args.hc_prefill_only:
-            from functools import partial
-            from orinfer_build.models.flash_next.hc_prefill import publish as publish_hc_prefill
-
-            publish = partial(publish_hc_prefill, scopes=data["buffer_scopes"], data=data)
+            publish = partial(
+                flash_passes.publish_hc_prefill, scopes=data["buffer_scopes"], data=data
+            )
         elif args.q4_prefill_only:
-            from functools import partial
             from orinfer_build.tuning.auxiliary_tuning import publish_q4_prefill
 
             publish = partial(publish_q4_prefill, data)
         elif args.expert_decode_only:
-            from orinfer_build.models.flash_next.expert_decode import publish
+            publish = partial(flash_passes.publish_expert_decode, data=data)
         else:
-            from functools import partial
-            from orinfer_build.models.flash_next.expert_prefill import publish as publish_expert
-
-            publish = partial(publish_expert, data)
+            publish = partial(flash_passes.publish_expert_prefill, data)
 
         configure()
         with atomic_model(args.model_output) as staging:
             root = clone_model(args.model, staging, origin)
             compiler = Compiler(origin, root, args.output, buffers)
             if args.q4_out_proj_only:
-                bindings = publish_q4_out_proj(
-                    data, package, manifest, compiler, weights_dir=staging / "cache/weights"
+                bindings = convert_weights(
+                    "flash_next_out_proj",
+                    data,
+                    package,
+                    manifest,
+                    compiler,
+                    weights_dir=staging / "cache/weights",
                 )
             elif args.q4_shexp_only:
-                bindings = publish_q4_shexp(
-                    data, package, manifest, compiler, weights_dir=staging / "cache/weights"
+                bindings = convert_weights(
+                    "flash_next_shexp",
+                    data,
+                    package,
+                    manifest,
+                    compiler,
+                    weights_dir=staging / "cache/weights",
                 )
             else:
                 bindings = publish(package, manifest, compiler)
@@ -474,7 +470,9 @@ def rebuild(args):
             )
             print("BUILT", number, "/", len(groups), spec, "cache" if hit else "tuned", flush=True)
         if args.hc_combine_norm:
-            from orinfer_build.models.flash_next.hc_fusion import publish as publish_hc_combine_norm
+            from orinfer_build.models.flash_next.passes import (
+                publish_hc_fusion as publish_hc_combine_norm,
+            )
 
             replacements.update(
                 publish_hc_combine_norm(package, manifest, compiler, args.output / "hc")

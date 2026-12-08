@@ -4,16 +4,61 @@ import inspect
 import math
 
 from orinfer_build.tuning.row_tuning import launch
-from orinfer_build.tuning.tuning import lowest_total_latency
+from orinfer_build.tuning.tuning import (
+    check_guards,
+    compile_nvrtc,
+    gdn_sample,
+    guarded,
+    lowest_total_latency,
+)
 from orinfer_build.contracts.row_selection import aggregate_winner
+
+
+def compile_private_gdn(fn, prefetch=False, private=("State", "LogK", "LogD", "LogG", "Count")):
+    from kernels.cuda.model.independent_rows import independent_rows
+
+    private_set = set(private)
+    names = {b.name for b in fn.buffer_map.values()} & private_set
+    columns = {name: i for i, name in enumerate(sorted(names))}
+    roles = {
+        b.name: ("private", b.name) if b.name in private_set else ("row", b.name)
+        for b in fn.buffer_map.values()
+    }
+    fn, inputs = independent_rows(fn, 128, roles, columns, dynamic=True)
+    passes = (
+        {"tl.disable_thread_storage_sync": True, "tl.disable_shared_memory_reuse": True}
+        if prefetch
+        else {}
+    )
+    return compile_nvrtc(fn, passes), inputs, columns
+
+
+def private_gdn_args(compiled, rows, values, out, private_tensors):
+    import torch
+
+    kernel, names, columns = compiled
+    table = torch.tensor(
+        [[private_tensors[name][i].data_ptr() for name in columns] for i in range(rows)],
+        device="cuda",
+        dtype=torch.uint64,
+    )
+    args = [
+        table
+        if name is None
+        else rows
+        if name == "__rows__"
+        else out
+        if name == "Out"
+        else values[name]
+        for name in names
+    ]
+    return kernel, args
 
 
 def select(tuner, dense):
     import torch
-    import tilelang
     from kernels.cuda.model.gdn_sequence import _gdn_sequence
     from kernels.cuda.model.gdn_deferred import recurrent
-    from kernels.cuda.model.independent_rows import independent_rows
     from orinfer_build.models.qwen35.parallel import geometry
 
     hk, hv = tuner.hk, tuner.hv
@@ -24,33 +69,10 @@ def select(tuner, dense):
     ]
     cycles = math.lcm(*(config.get("capacity", 1) for config in configs))
 
-    def compile_function(fn, prefetch=False):
-        private = {"State", "LogK", "LogD", "LogG", "Count"}
-        names = {b.name for b in fn.buffer_map.values()} & private
-        columns = {name: i for i, name in enumerate(sorted(names))}
-        roles = {
-            b.name: ("private", b.name) if b.name in private else ("row", b.name)
-            for b in fn.buffer_map.values()
-        }
-        fn, inputs = independent_rows(fn, 128, roles, columns, dynamic=True)
-        passes = (
-            {"tl.disable_thread_storage_sync": True, "tl.disable_shared_memory_reuse": True}
-            if prefetch
-            else {}
-        )
-        kernel = tilelang.compile(
-            fn,
-            out_idx=[],
-            execution_backend="nvrtc",
-            target={"kind": "cuda", "arch": "sm_87"},
-            pass_configs=passes,
-        )
-        return kernel, inputs, columns
-
     def build(config):
         if not config["deferred"]:
             return None
-        return compile_function(
+        return compile_private_gdn(
             recurrent(
                 config["capacity"],
                 key_heads=hk,
@@ -62,47 +84,29 @@ def select(tuner, dense):
 
     def inputs(rows):
         config = geometry(dense, rows)
-        reference = compile_function(
+        reference = compile_private_gdn(
             inspect.unwrap(_gdn_sequence)(1, in_place=True, key_heads=hk, value_heads=hv, **config),
             config["prefetch_qk"],
         )
-        q = torch.nn.functional.normalize(torch.randn(rows, hk, 1, 128, device="cuda"), dim=-1)
-        values = dict(
-            Q=q.half(),
-            K=torch.nn.functional.normalize(torch.randn_like(q), dim=-1).half(),
-            V=torch.randn(rows, hv, 1, 128, device="cuda").half() * 0.1,
-            G=-torch.rand(rows, 1, hv, device="cuda") * 0.1,
-            Beta=torch.rand(rows, 1, hv, device="cuda"),
+        q, k, v, g, beta, initial = gdn_sample(
+            hk,
+            hv,
+            (rows, hk, 1, 128),
+            (rows, hv, 1, 128),
+            (rows, 1, hv),
+            state_shape=(rows, hv, 128, 128),
         )
-        initial = torch.randn(rows, hv, 128, 128, device="cuda") * 0.01
+        values = dict(Q=q, K=k, V=v, G=g, Beta=beta)
         expected = torch.empty(rows, 1, hv * 128, device="cuda", dtype=torch.float16)
         expected_state = torch.empty_like(initial)
 
         def runner(compiled, state, out, logs, traces=None):
-            kernel, names, columns = compiled
-            private = dict(State=state, **logs)
-            table = torch.tensor(
-                [[private[name][i].data_ptr() for name in columns] for i in range(rows)],
-                device="cuda",
-                dtype=torch.uint64,
-            )
-            args = [
-                table
-                if name is None
-                else rows
-                if name == "__rows__"
-                else out
-                if name == "Out"
-                else values[name]
-                for name in names
-            ]
+            kernel, args = private_gdn_args(compiled, rows, values, out, dict(State=state, **logs))
 
             def run():
                 state[:rows].copy_(initial)
                 if logs:
                     logs["Count"][:rows].zero_()
-                # Equal complete cycles, including the dense merge. Reset and
-                # state copies are charged identically to both strategies.
                 for step in range(cycles):
                     launch(kernel, *args)
                     if traces is not None:
@@ -117,8 +121,8 @@ def select(tuner, dense):
         reference_trace = runner(reference, expected_state, expected, {}, expected_traces)
 
         def fixture(compiled, config):
-            state = torch.full((rows + 1, hv, 128, 128), 91.0, device="cuda")
-            out = torch.full((rows + 1, 1, hv * 128), 91, device="cuda", dtype=torch.float16)
+            state, _ = guarded((rows, hv, 128, 128), torch.float32)
+            out, _ = guarded((rows, 1, hv * 128), torch.float16)
             logs = {}
             if config["deferred"]:
                 for name, shape, dtype in [
@@ -127,7 +131,7 @@ def select(tuner, dense):
                     ("LogG", [config["capacity"], hv], torch.float32),
                     ("Count", [hv, 128], torch.int32),
                 ]:
-                    logs[name] = torch.full((rows + 1, *shape), 91, device="cuda", dtype=dtype)
+                    logs[name], _ = guarded((rows, *shape), dtype)
             run = runner(compiled or reference, state, out, logs)
             traces = torch.empty_like(expected_traces)
             trace = runner(compiled or reference, state, out, logs, traces)
@@ -136,9 +140,7 @@ def select(tuner, dense):
                 run_reference()
                 assert torch.equal(state[:rows], expected_state)
                 assert torch.equal(out[:rows], expected)
-                assert bool(torch.all(state[rows:] == 91)) and bool(torch.all(out[rows:] == 91))
-                assert all(bool(torch.all(value[rows:] == 91)) for value in logs.values())
-                # Validate every pending-log phase outside the timed work.
+                check_guards([(state, rows), (out, rows), *((v, rows) for v in logs.values())])
                 reference_trace()
                 trace()
                 assert torch.equal(traces, expected_traces)
@@ -210,18 +212,18 @@ def chunked(tuner):
         )
 
     def inputs(rows, validation=False):
-        q = torch.nn.functional.normalize(
-            torch.randn(tuner.hk, rows, 128, device="cuda"), dim=-1
-        ).half()
-        k = torch.nn.functional.normalize(torch.randn_like(q.float()), dim=-1).half()
-        v = torch.randn(tuner.hv, rows, 128, device="cuda").half() * 0.1
-        g = -torch.rand(rows, tuner.hv, device="cuda") * (0.1 if not validation else 10)
-        beta = torch.rand_like(g)
+        q, k, v, g, beta, initial = gdn_sample(
+            tuner.hk,
+            tuner.hv,
+            (tuner.hk, rows, 128),
+            (tuner.hv, rows, 128),
+            (rows, tuner.hv),
+            g_scale=10 if validation else 0.1,
+        )
         if validation:
             k.copy_(k[:, :1].expand_as(k))
             beta.fill_(1)
             g[:, ::2] = 0
-        initial = torch.randn(tuner.hv, 128, 128, device="cuda") * 0.01
         expected_state = torch.empty_like(initial)
         expected = torch.empty(rows, tuner.hv * 128, device="cuda", dtype=torch.float16)
         scratch = torch.empty(1, device="cuda")
@@ -234,8 +236,7 @@ def chunked(tuner):
             d = torch.empty(tuner.hv, chunks, c, c, device="cuda", dtype=torch.float16)
             gp = torch.empty(tuner.hv, chunks, c, 2, device="cuda")
             state = torch.empty_like(initial)
-            backing = torch.full((rows + 1, tuner.hv * 128), 91, device="cuda", dtype=torch.float16)
-            out = backing[:rows]
+            backing, out = guarded((rows, tuner.hv * 128), torch.float16)
 
             def run():
                 state.copy_(initial)
@@ -247,7 +248,7 @@ def chunked(tuner):
                 launch(reference, q, k, v, g, beta, expected_state, scratch, expected, rows)
                 torch.testing.assert_close(state, expected_state, atol=5e-4, rtol=0.005)
                 torch.testing.assert_close(out, expected, atol=6e-5, rtol=0.002)
-                assert bool(torch.all(backing[rows:] == 91))
+                check_guards([(backing, rows)])
 
             return run, check, lambda: v.neg_()
 

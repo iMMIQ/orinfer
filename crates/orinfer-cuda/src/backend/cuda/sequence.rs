@@ -209,13 +209,6 @@ impl Executor {
             .filter(|s| s.leased && !s.quarantined)
             .map(|_| self.active_sequence)
     }
-    #[cfg(test)]
-    pub(crate) fn set_graph_mode_for_test(
-        &mut self,
-        mode: crate::execution::CudaGraphMode,
-    ) -> crate::execution::CudaGraphMode {
-        std::mem::replace(&mut self.cuda_graph, mode)
-    }
     /// Bind each source arena and a disjoint transient scratch row. No request
     /// address is supplied by a caller outside this retained executor.
     pub(crate) fn upload_scratch_rows(
@@ -1076,22 +1069,6 @@ impl Executor {
                 .iter()
                 .flat_map(|s| s.reservations.values())
                 .map(|r| r.mapped)
-                .sum::<usize>()
-    }
-    #[cfg(test)]
-    pub(crate) fn shared_kv_bytes(&self) -> usize {
-        self.session
-            .virtual_buffers
-            .borrow()
-            .iter()
-            .filter(|(n, _)| self.sequence_strides.contains_key(*n))
-            .map(|(_, v)| v.mapped.saturating_sub(v.physical_bytes()))
-            .sum::<usize>()
-            + self
-                .sequences
-                .iter()
-                .flat_map(|s| s.reservations.values())
-                .map(|v| v.mapped.saturating_sub(v.physical_bytes()))
                 .sum::<usize>()
     }
     pub(crate) fn active_kv_bytes(&self) -> usize {
@@ -1973,12 +1950,14 @@ impl Executor {
         decode: bool,
         allow_capture: bool,
     ) -> Result<()> {
-        self.execute_batch_operation(
+        self.execute_batch_operation_with(
             orinfer_model_sdk::packet::BatchOperation::Ordinary,
             key,
             operations,
             decode,
             allow_capture,
+            true,
+            &mut || {},
         )
     }
     fn reserve_graph_nodes(&self, incoming: usize, shared: bool) -> Result<()> {
@@ -2227,23 +2206,7 @@ impl Executor {
         self.batch_statistics.set(stats);
         Ok(true)
     }
-    pub(crate) fn execute_batch_operation(
-        &mut self,
-        operation: orinfer_model_sdk::packet::BatchOperation,
-        segments: Vec<(usize, usize)>,
-        operations: &[Invocation],
-        decode: bool,
-        allow_capture: bool,
-    ) -> Result<()> {
-        self.execute_batch_operation_with(
-            operation,
-            segments,
-            operations,
-            decode,
-            allow_capture,
-            &mut || {},
-        )
-    }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_batch_operation_with(
         &mut self,
         operation: orinfer_model_sdk::packet::BatchOperation,
@@ -2251,6 +2214,7 @@ impl Executor {
         operations: &[Invocation],
         decode: bool,
         allow_capture: bool,
+        sync_after: bool,
         overlap: &mut dyn FnMut(),
     ) -> Result<()> {
         self.execute_batch_operations(
@@ -2262,49 +2226,11 @@ impl Executor {
             },
             decode,
             allow_capture,
-            true,
+            sync_after,
             overlap,
         )
     }
-    pub(crate) fn execute_batch_operation_async_with(
-        &mut self,
-        operation: orinfer_model_sdk::packet::BatchOperation,
-        segments: Vec<(usize, usize)>,
-        operations: &[Invocation],
-        decode: bool,
-        allow_capture: bool,
-        overlap: &mut dyn FnMut(),
-    ) -> Result<()> {
-        self.execute_batch_operations(
-            operation,
-            segments,
-            BatchOperations {
-                calls: operations,
-                retained: None,
-            },
-            decode,
-            allow_capture,
-            false,
-            overlap,
-        )
-    }
-    pub(crate) fn execute_cached_batch_operation(
-        &mut self,
-        operation: orinfer_model_sdk::packet::BatchOperation,
-        segments: Vec<(usize, usize)>,
-        operations: &std::rc::Rc<Vec<Invocation>>,
-        decode: bool,
-        allow_capture: bool,
-    ) -> Result<()> {
-        self.execute_cached_batch_operation_with(
-            operation,
-            segments,
-            operations,
-            decode,
-            allow_capture,
-            &mut || {},
-        )
-    }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_cached_batch_operation_with(
         &mut self,
         operation: orinfer_model_sdk::packet::BatchOperation,
@@ -2312,6 +2238,7 @@ impl Executor {
         operations: &std::rc::Rc<Vec<Invocation>>,
         decode: bool,
         allow_capture: bool,
+        sync_after: bool,
         overlap: &mut dyn FnMut(),
     ) -> Result<()> {
         self.execute_batch_operations(
@@ -2323,29 +2250,7 @@ impl Executor {
             },
             decode,
             allow_capture,
-            true,
-            overlap,
-        )
-    }
-    pub(crate) fn execute_cached_batch_operation_async_with(
-        &mut self,
-        operation: orinfer_model_sdk::packet::BatchOperation,
-        segments: Vec<(usize, usize)>,
-        operations: &std::rc::Rc<Vec<Invocation>>,
-        decode: bool,
-        allow_capture: bool,
-        overlap: &mut dyn FnMut(),
-    ) -> Result<()> {
-        self.execute_batch_operations(
-            operation,
-            segments,
-            BatchOperations {
-                calls: operations,
-                retained: Some(operations),
-            },
-            decode,
-            allow_capture,
-            false,
+            sync_after,
             overlap,
         )
     }

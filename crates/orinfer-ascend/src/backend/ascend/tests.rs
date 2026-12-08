@@ -945,27 +945,6 @@ fn large_fills_preserve_view_guards_tails_and_completion_ownership() {
 }
 
 #[test]
-#[ignore = "Validates chunked fills on the physical A2 device"]
-fn large_fills_preserve_view_guards_tails_and_completion_ownership_on_device() {
-    use std::{fs::OpenOptions, os::fd::AsRawFd};
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open("artifacts/gpu-experiment.lock")
-        .unwrap();
-    assert_eq!(
-        // SAFETY: The retained file owns the hardware lock until session destruction.
-        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
-    let session = Session::new(0, Limits::default()).unwrap();
-    check_chunked_fill(&session);
-    check_grouped_fill(&session);
-}
-
-#[test]
 fn failed_record_fences_queued_dma_and_failed_creation_rolls_back() {
     let mut fixture = Fixture::new();
     let session = fixture.session();

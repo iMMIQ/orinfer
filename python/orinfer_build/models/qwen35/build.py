@@ -173,6 +173,9 @@ def configuration(config, context):
 
 
 class Builder:
+    PREFIX = "qwen_rows/"
+    DEFAULT_PROJECTION_KIND = "q4"
+
     def __init__(self, source, root, output, cache, context, lock):
         from orinfer_build.models.qwen35.compiler import Aot
         from orinfer_build.packaging.frontend import prepare_chat_template
@@ -412,7 +415,7 @@ class Builder:
         weight_dependent=False,
     ):
         return self.aot.emit(
-            "qwen_rows/" + name,
+            self.PREFIX + name,
             key,
             build,
             bindings,
@@ -423,6 +426,24 @@ class Builder:
             uses_gpu=uses_gpu,
             weight_dependent=weight_dependent,
         )
+
+    def emit_skip(self, name, rows):
+        from kernels.cuda.model import packet_io
+
+        return self.emit(
+            name,
+            "skip-noop",
+            lambda: primitive(packet_io.token_input),
+            dict(Token="Token", Input="Input"),
+            rows,
+            dynamic=False,
+        )
+
+    @staticmethod
+    def row_choices(selection, capacity, fixed=()):
+        from orinfer_build.contracts.row_selection import choices
+
+        yield from choices(selection, capacity, fixed)
 
     def embedding(self, name, input, output, rows=CAPACITY):
         from kernels.cuda.model import qwen35, e8p_q4
@@ -537,12 +558,6 @@ class Builder:
             rows,
             dynamic=dynamic,
         )
-
-    @staticmethod
-    def row_choices(selection, capacity, fixed=()):
-        from orinfer_build.contracts.row_selection import choices
-
-        yield from choices(selection, capacity, fixed)
 
     def attention(
         self, name, *, q, gate, position, length, output, prefix="", rows=CAPACITY, staging=False
@@ -688,11 +703,13 @@ class Builder:
         rows=CAPACITY,
         dynamic=True,
         head=False,
-        kind="q4",
+        kind=None,
+        min_row=1,
     ):
         w = self.weights
         if stride == n:
             stride = None
+        kind = self.DEFAULT_PROJECTION_KIND if kind is None else kind
         if kind == "q4":
             kind = (
                 "w8"
@@ -736,11 +753,13 @@ class Builder:
 
         shapes = [(rows, dynamic, name)]
         if dynamic:
-            shapes += [(r, False, f"{name}/rows/{r}-{r}") for r in SPECIALIZATIONS if r <= rows]
+            shapes += [
+                (r, False, f"{name}/rows/{r}-{r}") for r in SPECIALIZATIONS if min_row <= r <= rows
+            ]
         for live, symbolic, binding in shapes:
             key = f"{kind}-{live}-{symbolic}-{n}-{k}-{stride}-{head}-pk{w.packed_k if kind == 'e8p_q4' else 0}"
 
-            def build():
+            def build(live=live, symbolic=symbolic):
                 return self.compile_projection(
                     weight, kind, n, k, live, symbolic, "float32" if head else "float16", stride
                 )
@@ -759,7 +778,8 @@ class Builder:
         if dynamic and rows > 1:
             if not hasattr(self, "bounded_projection_choices"):
                 self.bounded_projection_choices = {}
-            geometry = (kind, n, k, min(rows, 128), head, stride, w.packed_k)
+            pk = w.packed_k if kind == "e8p_q4" else 0
+            geometry = (kind, n, k, min(rows, 128), head, stride, pk)
             if geometry not in self.bounded_projection_choices:
                 with gpu_lock(self.lock):
                     self.bounded_projection_choices[geometry] = list(
@@ -776,9 +796,13 @@ class Builder:
                         )
                     )
             for suffix, config, kernel in self.bounded_projection_choices[geometry]:
-                key = (
-                    f"{kind}-bounded-{min(rows, 128)}-{n}-{k}-{stride}-{head}-{w.packed_k}-"
-                    + json.dumps(config, sort_keys=True)
+                if min_row > 1 and suffix.startswith("/rows/"):
+                    lo, hi = map(int, suffix[6:].split("-"))
+                    if hi < min_row:
+                        continue
+                    suffix = f"/rows/{max(lo, min_row)}-{hi}"
+                key = f"{kind}-bounded-{min(rows, 128)}-{n}-{k}-{stride}-{head}-{pk}-" + json.dumps(
+                    config, sort_keys=True
                 )
                 self.emit(name + suffix, key, lambda kernel=kernel: kernel, bind, min(rows, 128))
 
@@ -1070,10 +1094,54 @@ class Builder:
             dict(Step="Step"),
         )
 
+    def emit_greedy_head(self, name, rows, dynamic):
+        from kernels.cuda.model.greedy import greedy_merge, greedy_partials
+
+        self.emit(
+            name + "/partials",
+            f"greedy-partials-{rows}-{dynamic}",
+            lambda rows=rows, dynamic=dynamic: primitive(
+                greedy_partials, self.v, rows, dynamic_rows=dynamic
+            ),
+            dict(
+                Logits="HeadLogits",
+                Values="GreedyValues",
+                Indices="GreedyIndices",
+                Invalid="GreedyInvalid",
+            ),
+            rows,
+            dynamic=dynamic,
+        )
+        self.emit(
+            name + "/merge",
+            f"greedy-merge-{rows}-{dynamic}",
+            lambda rows=rows, dynamic=dynamic: primitive(
+                greedy_merge, self.v, rows, dynamic_rows=dynamic
+            ),
+            dict(
+                Values="GreedyValues",
+                Indices="GreedyIndices",
+                Invalid="GreedyInvalid",
+                Output="Pairs",
+            ),
+            rows,
+            dynamic=dynamic,
+        )
+
+    def emit_selection(self):
+        from kernels.cuda.model.flash_control import selection
+
+        self.emit(
+            "select/selection",
+            "selection",
+            lambda: primitive(selection),
+            dict(Pair="Pairs", Token="Token", Status="TokenStatus"),
+            1,
+            dynamic=False,
+        )
+
     def head(self):
         from kernels.cuda.operators.op23_final_norm import final_norm
-        from kernels.cuda.model.greedy import greedy_partials, greedy_merge
-        from kernels.cuda.model.flash_control import selection
 
         w = self.weights
         self.emit(
@@ -1102,46 +1170,30 @@ class Builder:
                 dynamic=dynamic,
                 head=True,
             )
-            self.emit(
-                name + "/partials",
-                f"greedy-partials-{rows}-{dynamic}",
-                lambda: primitive(greedy_partials, self.v, rows, dynamic_rows=dynamic),
-                dict(
-                    Logits="HeadLogits",
-                    Values="GreedyValues",
-                    Indices="GreedyIndices",
-                    Invalid="GreedyInvalid",
-                ),
-                rows,
-                dynamic=dynamic,
-            )
-            self.emit(
-                name + "/merge",
-                f"greedy-merge-{rows}-{dynamic}",
-                lambda: primitive(greedy_merge, self.v, rows, dynamic_rows=dynamic),
-                dict(
-                    Values="GreedyValues",
-                    Indices="GreedyIndices",
-                    Invalid="GreedyInvalid",
-                    Output="Pairs",
-                ),
-                rows,
-                dynamic=dynamic,
-            )
-        self.emit(
-            "select/selection",
-            "selection",
-            lambda: primitive(selection),
-            dict(Pair="Pairs", Token="Token", Status="TokenStatus"),
-            1,
-            dynamic=False,
+            self.emit_greedy_head(name, rows, dynamic)
+        self.emit_selection()
+
+    def _publish_spec(self):
+        return dict(
+            model=f"{self.config.get('quantization_config', {}).get('source', 'Qwen3.5')}-e8p_q4-A8",
+            weight_parameters=self.state["parameters"],
+            weight_scope="Original BF16 -> signed-block128 e8p_q4 Q4A8; embedding/vision precision from quantization policy, sensitive output/MTP projections W8; one packed resident copy; no permanent W8 expansion",
+            prefill_kind="qwen_q4_rows",
+            extra_metadata=dict(audio=self.audio) if self.audio else {},
+            extra_kv=dict(prefill_workspace={}),
+            include_choice_contracts=False,
+            prefer_compat_tokenizer=False,
         )
 
     def publish(self, engine):
+        from orinfer_build.contracts.plan import qwen_rows_plan
+        from orinfer_build.models.sampling import append as append_sampling
         from orinfer_build.packaging.frontend import prepare_generation_config, prepare_tokenizer
 
         w = self.weights
         total = w.finish()
+        spec = self._publish_spec()
+        compat = (self.source / "tokenizer-compat") if spec["prefer_compat_tokenizer"] else None
         for name in [
             "LICENSE",
             "config.json",
@@ -1150,15 +1202,24 @@ class Builder:
             "chat_template.jinja",
             "merges.txt",
             "vocab.json",
+            *(("generation_config.json",) if spec["prefer_compat_tokenizer"] else ()),
         ]:
-            if (self.source / name).is_file():
-                shutil.copyfile(self.source / name, self.root / name)
-        prepare_tokenizer(self.source, self.root / "tokenizer.json")
-        prepare_generation_config(self.source, self.root / "generation_config.json")
+            src = (
+                (compat / name) if (compat and (compat / name).is_file()) else (self.source / name)
+            )
+            if src.is_file():
+                shutil.copyfile(src, self.root / name)
+        if not spec["prefer_compat_tokenizer"] or not (self.root / "tokenizer.json").is_file():
+            prepare_tokenizer(self.source, self.root / "tokenizer.json")
+        if (
+            not spec["prefer_compat_tokenizer"]
+            or not (self.root / "generation_config.json").is_file()
+        ):
+            prepare_generation_config(self.source, self.root / "generation_config.json")
         metadata = dict(
             schema_version=2,
             target="sm_87",
-            model=f"{self.config.get('quantization_config', {}).get('source', 'Qwen3.5')}-e8p_q4-A8",
+            model=spec["model"],
             chunk_tokens=CAPACITY,
             max_context=self.context,
             vocab=self.v,
@@ -1171,13 +1232,13 @@ class Builder:
             logits="Logits",
             position="Step",
             weight_bytes=total,
-            weight_parameters=self.state["parameters"],
-            weight_scope="Original BF16 -> signed-block128 e8p_q4 Q4A8; embedding/vision precision from quantization policy, sensitive output/MTP projections W8; one packed resident copy; no permanent W8 expansion",
+            weight_parameters=spec["weight_parameters"],
+            weight_scope=spec["weight_scope"],
+            **spec["extra_metadata"],
             kv_cache=dict(
-                direct_prefill=True, demand_mapping=True, buffers=self.kv, prefill_workspace={}
+                direct_prefill=True, demand_mapping=True, buffers=self.kv, **spec["extra_kv"]
             ),
             vision=self.vision,
-            **(dict(audio=self.audio) if self.audio else {}),
             mtp=self.mtp,
             packet_table=self.packet_spec,
             gdn_execution=self.gdn_execution,
@@ -1194,23 +1255,23 @@ class Builder:
             architecture=self.architecture,
             compute_policy="int8_quality",
             config_signature=config_signature(self.config),
-            prefill_profiles=[dict(tokens=CAPACITY, min_tokens=1, kind="qwen_q4_rows")],
+            prefill_profiles=[dict(tokens=CAPACITY, min_tokens=1, kind=spec["prefill_kind"])],
             kernels=self.aot.kernels,
             dynamic_batch_kernels=self.aot.dynamic,
             buffer_contracts=[
                 {k: v for k, v in b.items() if k != "data"} for b in w.buffers.values()
             ],
             toolchain=self.aot.identity,
+            plan=qwen_rows_plan(self.architecture, self.config, metadata, self.aot.kernels),
             plan_kernel_contracts=[
                 k["name"]
                 for k in self.aot.kernels
                 if "/rows/" in k["name"]
                 or "/skip/" in k["name"]
-                or k["name"].startswith("qwen_rows/packet/")
+                or (spec["include_choice_contracts"] and "/choice/" in k["name"])
+                or k["name"].startswith(self.PREFIX + "packet/")
             ],
         )
-        from orinfer_build.models.sampling import append as append_sampling
-
         append_sampling(
             dict(metadata=metadata, buffer_scopes=w.scopes),
             package,
@@ -1227,6 +1288,7 @@ class Builder:
             frontend_assets={
                 name: file_hash(self.root / name)
                 for name in ["tokenizer.json", "chat_template.jinja", "generation_config.json"]
+                if not spec["prefer_compat_tokenizer"] or (self.root / name).is_file()
             },
             metadata=metadata,
         )
@@ -1239,7 +1301,8 @@ class Builder:
         plan = json.loads(result.stdout)["manifest"]
         if len(plan["kernels"]) != len(package["kernels"]) or not plan.get("sampling"):
             raise ValueError("Native execution bindings were lost during publication")
-        shutil.rmtree(self.root / "cache/shared-rows")
+        if (self.root / "cache/shared-rows").exists():
+            shutil.rmtree(self.root / "cache/shared-rows")
         write_json(
             self.output / "result.json",
             dict(
@@ -1252,12 +1315,12 @@ class Builder:
         return digest
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
+def run_builder_cli(description, builder_cls, default_cache_name, default_context):
+    p = argparse.ArgumentParser(description=description)
     for name in ["source", "model-output", "output"]:
         p.add_argument("--" + name, type=Path, required=True)
-    p.add_argument("--cache", type=Path, default=work_path("cache", "build", "qwen35"))
-    p.add_argument("--context", type=int, default=262144)
+    p.add_argument("--cache", type=Path, default=work_path("cache", "build", default_cache_name))
+    p.add_argument("--context", type=int, default=default_context)
     p.add_argument("--gpu-lock", type=Path, default=gpu_lock_path())
     p.add_argument(
         "--gpu-lock-held",
@@ -1270,11 +1333,15 @@ def main():
         p.error("Model output must differ from quantized checkpoint")
     a.output.mkdir(parents=True, exist_ok=True)
     with atomic_model(a.model_output) as staging:
-        b = Builder(
+        b = builder_cls(
             a.source, staging, a.output, a.cache, a.context, None if a.gpu_lock_held else a.gpu_lock
         )
         digest = b.publish(a.engine.resolve(strict=True))
     print("COMPLETE", digest, flush=True)
+
+
+def main():
+    run_builder_cli(__doc__, Builder, "qwen35", 262144)
 
 
 if __name__ == "__main__":

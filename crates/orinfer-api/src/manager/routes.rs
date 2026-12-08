@@ -240,42 +240,103 @@ async fn rebuild_multipart_with_model(
     Ok(out)
 }
 
-/// Forward `/v1/audio/transcriptions` directly as raw multipart to the worker's
-/// `/v1/audio/transcriptions` route, eliminating base64 inflation (which caused
-/// 24 MiB audio uploads to exceed the 32 MiB JSON body limit with 413).
-async fn forward_transcriptions(manager: Arc<Manager>, headers: HeaderMap, body: Body) -> Response {
-    if !authorized(&manager, &headers) {
-        return counted_error(&manager, StatusCode::UNAUTHORIZED, "Invalid API key");
+async fn admit_request_body(
+    manager: &Arc<Manager>,
+    headers: &HeaderMap,
+    body: Body,
+    multiplier: usize,
+) -> std::result::Result<
+    (
+        tokio::sync::OwnedSemaphorePermit,
+        tokio::sync::OwnedSemaphorePermit,
+        Bytes,
+    ),
+    Box<Response>,
+> {
+    if !authorized(manager, headers) {
+        return Err(Box::new(counted_error(
+            manager,
+            StatusCode::UNAUTHORIZED,
+            "Invalid API key",
+        )));
     }
     let Ok(slot) = Arc::clone(&manager.requests).try_acquire_owned() else {
-        return counted_error(
-            &manager,
+        return Err(Box::new(counted_error(
+            manager,
             StatusCode::TOO_MANY_REQUESTS,
             "Global request queue is full",
-        );
+        )));
     };
     let body_mib = manager.config.worker_options.request_body_mib;
-    let reserve = (body_mib * 2) as u32;
+    let reserve = (body_mib * multiplier) as u32;
     let Ok(mut memory) = Arc::clone(&manager.body_memory)
         .acquire_many_owned(reserve)
         .await
     else {
-        return counted_error(
-            &manager,
+        return Err(Box::new(counted_error(
+            manager,
             StatusCode::SERVICE_UNAVAILABLE,
             "Service is stopping",
-        );
+        )));
     };
-    let bytes = match axum::body::to_bytes(body, body_mib << 20).await {
-        Ok(b) => b,
-        Err(e) => return counted_error(&manager, StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
-    };
-    let input_bytes = bytes.len();
-    let charge = input_bytes
-        .saturating_mul(2)
+    let bytes = axum::body::to_bytes(body, body_mib << 20)
+        .await
+        .map_err(|e| {
+            Box::new(counted_error(
+                manager,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                e.to_string(),
+            ))
+        })?;
+    let charge = bytes
+        .len()
+        .saturating_mul(multiplier)
         .div_ceil(1 << 20)
         .clamp(1, reserve as usize) as u32;
     drop(memory.split((reserve - charge) as usize));
+    Ok((slot, memory, bytes))
+}
+
+fn with_forwarded_headers(
+    mut upstream: reqwest::RequestBuilder,
+    headers: &HeaderMap,
+) -> reqwest::RequestBuilder {
+    for key in ["authorization", "x-request-id"] {
+        if let Some(value) = headers.get(key) {
+            upstream = upstream.header(key, value);
+        }
+    }
+    upstream
+}
+
+async fn finish_upstream(
+    manager: &Manager,
+    upstream: reqwest::RequestBuilder,
+    lease: Lease,
+    slot: tokio::sync::OwnedSemaphorePermit,
+    memory: tokio::sync::OwnedSemaphorePermit,
+    native_model: Option<String>,
+) -> Response {
+    let response = match upstream.send().await {
+        Ok(r) => r,
+        Err(e) => return counted_error(manager, StatusCode::BAD_GATEWAY, e.to_string()),
+    };
+    manager
+        .http_counters
+        .completed
+        .fetch_add(1, Ordering::Relaxed);
+    stream_upstream_response(response, lease, slot, memory, native_model)
+}
+
+/// Forward `/v1/audio/transcriptions` directly as raw multipart to the worker's
+/// `/v1/audio/transcriptions` route, eliminating base64 inflation (which caused
+/// 24 MiB audio uploads to exceed the 32 MiB JSON body limit with 413).
+async fn forward_transcriptions(manager: Arc<Manager>, headers: HeaderMap, body: Body) -> Response {
+    let (slot, memory, bytes) = match admit_request_body(&manager, &headers, body, 2).await {
+        Ok(value) => value,
+        Err(resp) => return *resp,
+    };
+    let input_bytes = bytes.len();
     let name = match peek_multipart_model(&headers, &bytes).await {
         Ok(name) => name,
         Err(e) => return counted_error(&manager, StatusCode::BAD_REQUEST, e),
@@ -295,15 +356,13 @@ async fn forward_transcriptions(manager: Arc<Manager>, headers: HeaderMap, body:
         Ok(budget) => lease.1 = Some(budget),
         Err(message) => return counted_error(&manager, StatusCode::SERVICE_UNAVAILABLE, message),
     }
-    let mut upstream = lease
-        .0
-        .client
-        .post("http://localhost/v1/audio/transcriptions");
-    for key in ["authorization", "x-request-id"] {
-        if let Some(value) = headers.get(key) {
-            upstream = upstream.header(key, value);
-        }
-    }
+    let mut upstream = with_forwarded_headers(
+        lease
+            .0
+            .client
+            .post("http://localhost/v1/audio/transcriptions"),
+        &headers,
+    );
     upstream = if name == lease.0.model {
         if let Some(ct) = headers.get("content-type") {
             upstream = upstream.header("content-type", ct);
@@ -315,15 +374,7 @@ async fn forward_transcriptions(manager: Arc<Manager>, headers: HeaderMap, body:
             Err(e) => return counted_error(&manager, StatusCode::BAD_REQUEST, e),
         }
     };
-    let response = match upstream.send().await {
-        Ok(r) => r,
-        Err(e) => return counted_error(&manager, StatusCode::BAD_GATEWAY, e.to_string()),
-    };
-    manager
-        .http_counters
-        .completed
-        .fetch_add(1, Ordering::Relaxed);
-    stream_upstream_response(response, lease, slot, memory, None)
+    finish_upstream(&manager, upstream, lease, slot, memory, None).await
 }
 
 async fn gateway_request(
@@ -333,38 +384,11 @@ async fn gateway_request(
     protocol: Option<ollama::Kind>,
     scoring: Option<&str>,
 ) -> Response {
-    if !authorized(&manager, &headers) {
-        return counted_error(&manager, StatusCode::UNAUTHORIZED, "Invalid API key");
-    }
-    let Ok(slot) = Arc::clone(&manager.requests).try_acquire_owned() else {
-        return counted_error(
-            &manager,
-            StatusCode::TOO_MANY_REQUESTS,
-            "Global request queue is full",
-        );
-    };
-    let body_mib = manager.config.worker_options.request_body_mib;
-    let reserve = (body_mib * 3) as u32;
-    let Ok(mut memory) = Arc::clone(&manager.body_memory)
-        .acquire_many_owned(reserve)
-        .await
-    else {
-        return counted_error(
-            &manager,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Service is stopping",
-        );
-    };
-    let bytes = match axum::body::to_bytes(body, body_mib << 20).await {
-        Ok(b) => b,
-        Err(e) => return counted_error(&manager, StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
+    let (slot, memory, bytes) = match admit_request_body(&manager, &headers, body, 3).await {
+        Ok(value) => value,
+        Err(resp) => return *resp,
     };
     let input_bytes = bytes.len();
-    let charge = input_bytes
-        .saturating_mul(3)
-        .div_ceil(1 << 20)
-        .clamp(1, reserve as usize) as u32;
-    drop(memory.split((reserve - charge) as usize));
 
     // Zero-parse fast path for OpenAI JSON routes: peek only routing & budget
     // fields and forward original `Bytes` directly when no alias rewrite or
@@ -394,12 +418,10 @@ async fn gateway_request(
             && !record.options.default_request_params.is_empty();
         let needs_rewrite = name != lease.0.model;
         let path = scoring.unwrap_or("/v1/chat/completions");
-        let mut upstream = lease.0.client.post(format!("http://localhost{path}"));
-        for key in ["authorization", "x-request-id"] {
-            if let Some(value) = headers.get(key) {
-                upstream = upstream.header(key, value);
-            }
-        }
+        let upstream = with_forwarded_headers(
+            lease.0.client.post(format!("http://localhost{path}")),
+            &headers,
+        );
         let upstream = if !needs_defaults && !needs_rewrite {
             if scoring != Some("/v1/chat/completions/render") {
                 match reserve_request_budget(&manager, &record, peek_output, input_bytes).await {
@@ -441,15 +463,7 @@ async fn gateway_request(
             }
             upstream.json(&request)
         };
-        let response = match upstream.send().await {
-            Ok(r) => r,
-            Err(e) => return counted_error(&manager, StatusCode::BAD_GATEWAY, e.to_string()),
-        };
-        manager
-            .http_counters
-            .completed
-            .fetch_add(1, Ordering::Relaxed);
-        return stream_upstream_response(response, lease, slot, memory, None);
+        return finish_upstream(&manager, upstream, lease, slot, memory, None).await;
     }
 
     // Ollama native protocol path.
@@ -515,25 +529,15 @@ async fn gateway_request(
         Ok(budget) => lease.1 = Some(budget),
         Err(message) => return counted_error(&manager, StatusCode::SERVICE_UNAVAILABLE, message),
     }
-    let mut upstream = lease
-        .0
-        .client
-        .post("http://localhost/v1/chat/completions")
-        .json(&request);
-    for key in ["authorization", "x-request-id"] {
-        if let Some(value) = headers.get(key) {
-            upstream = upstream.header(key, value);
-        }
-    }
-    let response = match upstream.send().await {
-        Ok(r) => r,
-        Err(e) => return counted_error(&manager, StatusCode::BAD_GATEWAY, e.to_string()),
-    };
-    manager
-        .http_counters
-        .completed
-        .fetch_add(1, Ordering::Relaxed);
-    stream_upstream_response(response, lease, slot, memory, Some(native.model))
+    let upstream = with_forwarded_headers(
+        lease
+            .0
+            .client
+            .post("http://localhost/v1/chat/completions")
+            .json(&request),
+        &headers,
+    );
+    finish_upstream(&manager, upstream, lease, slot, memory, Some(native.model)).await
 }
 
 #[derive(Deserialize)]

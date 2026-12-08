@@ -21,12 +21,3 @@ pub enum Decode {
     Dense,
     Deferred { capacity: usize },
 }
-
-impl Execution {
-    pub fn deferred_capacity(&self) -> Option<usize> {
-        match self.decode {
-            Decode::Dense => None,
-            Decode::Deferred { capacity } => Some(capacity),
-        }
-    }
-}

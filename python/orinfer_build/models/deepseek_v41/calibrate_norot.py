@@ -132,10 +132,8 @@ def _cpu_factor_and_gptq(w_np: np.ndarray, h_np: np.ndarray, damp_frac: float):
     return q, s, perm, float(damp)
 
 
-def _cpu_gptq_expert_job(job):
-    """Run UP + DOWN GPTQ for one expert on 1 dedicated CPU core via page-cache IPC files."""
-    local_e, in_path, out_path, has_dn_h, damp_dn = job
-    with open(in_path, "rb") as f:
+def _read_ipc_in(path: str, has_dn_h: bool):
+    with open(path, "rb") as f:
         w_up = np.fromfile(f, dtype=np.float32, count=4608 * 5120).reshape(4608, 5120)
         h_up = np.fromfile(f, dtype=np.float32, count=5120 * 5120).reshape(5120, 5120)
         w_dn = np.fromfile(f, dtype=np.float32, count=5120 * 2304).reshape(5120, 2304)
@@ -144,23 +142,22 @@ def _cpu_gptq_expert_job(job):
             if has_dn_h
             else None
         )
+    return w_up, h_up, w_dn, h_dn
 
+
+def _cpu_gptq_expert_job(job):
+    """Run UP + DOWN GPTQ for one expert on 1 dedicated CPU core via page-cache IPC files."""
+    local_e, in_path, out_path, has_dn_h, damp_dn = job
+    w_up, h_up, w_dn, h_dn = _read_ipc_in(in_path, has_dn_h)
     q_u, s_u, perm_u, damp_u = _cpu_factor_and_gptq(w_up, h_up, damp_frac=0.05)
-
     if has_dn_h and h_dn is not None:
         q_d, s_d, perm_d, damp_d_val = _cpu_factor_and_gptq(w_dn, h_dn, damp_frac=damp_dn)
     else:
         q_d, s_d, _ = _CPU_SSZ(w_dn)
-        perm_d = np.arange(2304, dtype=np.int32)
-        damp_d_val = 0.0
-
+        perm_d, damp_d_val = np.arange(2304, dtype=np.int32), 0.0
     with open(out_path, "wb") as f:
-        q_u.tofile(f)
-        s_u.tofile(f)
-        perm_u.tofile(f)
-        q_d.tofile(f)
-        s_d.tofile(f)
-        perm_d.tofile(f)
+        for arr in (q_u, s_u, perm_u, q_d, s_d, perm_d):
+            arr.tofile(f)
     return local_e, in_path, out_path, has_dn_h, damp_u, damp_d_val
 
 
@@ -475,6 +472,45 @@ def _quant_a8_tp8_chunks(x, chunks: int = 8):
     return (torch.round(xc / s).clamp(-127.0, 127.0) * s).view(rows, dim).to(x.dtype)
 
 
+def _search_sq(
+    x_probe, w_list, candidates, *, w4: bool = False, tp8_chunks: int = 1, min_gain: float = 2.0
+):
+    import torch
+
+    xv = x_probe.float()
+    we = [w.float() for w in w_list]
+    y_refs = [xv @ w.T for w in we]
+    y_ens = [float(y.square().sum().item()) + 1e-30 for y in y_refs]
+
+    def eval_s(scale):
+        xs = (
+            _quant_a8_tp8_chunks(xv / scale[None, :], tp8_chunks)
+            if tp8_chunks > 1
+            else _quant_a8_per_token(xv / scale[None, :])
+        )
+        errs = []
+        for w, y_ref, y_en in zip(we, y_refs, y_ens, strict=True):
+            ws = w * scale[None, :]
+            if w4:
+                wsc = (ws.abs().amax(dim=-1, keepdim=True).clamp_min(1e-30) * 0.85) / 7.5
+                wq = torch.round(ws / wsc).clamp(-8.0, 7.0) * wsc
+            else:
+                wsc = ws.abs().amax(dim=-1, keepdim=True).clamp_min(1e-30) / 127.0
+                wq = torch.round(ws / wsc).clamp(-127.0, 127.0) * wsc
+            errs.append(float(((xs @ wq.T) - y_ref).square().sum().item() / y_en))
+        return float(np.mean(errs))
+
+    ones = torch.ones(xv.shape[-1], device=xv.device, dtype=torch.float32)
+    raw = eval_s(ones)
+    best_a, best_e, best_s = 0.0, raw, ones
+    for a, s in candidates:
+        e = eval_s(s)
+        if e < best_e:
+            best_e, best_a, best_s = e, a, s
+    gain = (1.0 - best_e / max(raw, 1e-30)) * 100.0
+    return (ones, 0.0, raw, raw, 0.0) if gain < min_gain else (best_s, best_a, raw, best_e, gain)
+
+
 def fit_smoothquant_scale(
     x_probe,
     ch_max_global,
@@ -484,162 +520,67 @@ def fit_smoothquant_scale(
     clamp_max: float = 1e3,
     min_gain_pct: float = 2.0,
 ):
-    """Find SmoothQuant scale minimizing actual per-token A8 + per-channel W8 output MSE."""
     import torch
 
-    xv = x_probe.float()
-    w_col_max = (
-        torch.stack([w.float().abs().amax(dim=0) for w in w_list], dim=0)
-        .amax(dim=0)
-        .clamp_min(1e-8)
-    )
-    w_eval = [w.float() for w in w_list]
-    y_refs = [xv @ w.T for w in w_eval]
-    y_ens = [float(y.square().sum().item()) + 1e-30 for y in y_refs]
-
-    def eval_s(scale):
-        xs = _quant_a8_per_token(xv / scale[None, :])
-        errs = []
-        for w, y_ref, y_en in zip(w_eval, y_refs, y_ens, strict=True):
-            ws = w * scale[None, :]
-            wsc = ws.abs().amax(dim=-1, keepdim=True).clamp_min(1e-30) / 127.0
-            wq = torch.round(ws / wsc).clamp(-127.0, 127.0) * wsc
-            errs.append(float(((xs @ wq.T) - y_ref).square().sum().item() / y_en))
-        return float(np.mean(errs))
-
-    ones = torch.ones_like(ch_max_global)
-    raw = eval_s(ones)
-    best_a, best_e, best_s = 0.0, raw, ones
-    for a in alphas:
-        if a == 0.0:
-            continue
-        s = (ch_max_global.pow(a) / w_col_max.pow(1.0 - a)).clamp(clamp_min, clamp_max)
-        e = eval_s(s)
-        if e < best_e:
-            best_e, best_a, best_s = e, a, s
-
-    gain_pct = (1.0 - best_e / max(raw, 1e-30)) * 100.0
-    if gain_pct < min_gain_pct:
-        return ones, 0.0, raw, raw, 0.0
-    return best_s, best_a, raw, best_e, gain_pct
+    w_col = torch.stack([w.float().abs().amax(0) for w in w_list]).amax(0).clamp_min(1e-8)
+    cands = [
+        (a, (ch_max_global.pow(a) / w_col.pow(1.0 - a)).clamp(clamp_min, clamp_max))
+        for a in alphas
+        if a != 0.0
+    ]
+    return _search_sq(x_probe, w_list, cands, min_gain=min_gain_pct)
 
 
 def fit_shared_swiglu_sq(mid_probe, mid_ch_max, u_unclamped_max, sh_w2):
-    """Exact Ascend TP8 (8x288 A8 + full-2304 W8) clamp-exact SmoothQuant for shared_experts."""
     import torch
 
-    mf = mid_probe.float()
-    w2f = sh_w2.float()
-    w_col_max = w2f.abs().amax(dim=0).clamp_min(1e-8)
-    safe_mask = u_unclamped_max <= SWIGLU_SAFE_U_MAX
-    y_ref = mf @ w2f.T
-    y_en = float(y_ref.square().sum().item()) + 1e-30
-
-    def eval_s(scale):
-        ms = _quant_a8_tp8_chunks(mf / scale[None, :], chunks=8)
-        ws = w2f * scale[None, :]
-        wsc = ws.abs().amax(dim=-1, keepdim=True).clamp_min(1e-30) / 127.0
-        wq = torch.round(ws / wsc).clamp(-127.0, 127.0) * wsc
-        return float(((ms @ wq.T) - y_ref).square().sum().item() / y_en)
-
+    w_col = sh_w2.float().abs().amax(0).clamp_min(1e-8)
+    safe = u_unclamped_max <= SWIGLU_SAFE_U_MAX
     ones = torch.ones_like(mid_ch_max)
-    raw = eval_s(ones)
-    best_a, best_e, best_s = 0.0, raw, ones
-    med = mid_ch_max.median().clamp_min(1e-6)
-    rel = (mid_ch_max / med).clamp_min(1.0)
-    for a in (0.35, 0.50, 0.65, 0.75):
+    rel = (mid_ch_max / mid_ch_max.median().clamp_min(1e-6)).clamp_min(1.0)
+    cands = [
+        (a, torch.where(safe, cand, ones))
+        for a in (0.35, 0.50, 0.65, 0.75)
         for cand in (
-            (mid_ch_max.pow(a) / w_col_max.pow(1.0 - a)).clamp(1.0, 6.0),
+            (mid_ch_max.pow(a) / w_col.pow(1.0 - a)).clamp(1.0, 6.0),
             rel.pow(a).clamp(1.0, 6.0),
-        ):
-            s = torch.where(safe_mask, cand, ones)
-            e = eval_s(s)
-            if e < best_e:
-                best_e, best_a, best_s = e, a, s
-
-    gain_pct = (1.0 - best_e / max(raw, 1e-30)) * 100.0
-    if gain_pct < 2.0:
-        return ones, 0.0, raw, raw, 0.0
-    return best_s, best_a, raw, best_e, gain_pct
+        )
+    ]
+    return _search_sq(mid_probe, [sh_w2], cands, tp8_chunks=8, min_gain=2.0)
 
 
 def fit_ffn_w4a8_sq(x_probe, ch_max_global, w4_samples: list, w8_samples: list):
-    """W4A8-aware ffn_norm SmoothQuant gated directly on routed W4 + A8 MSE."""
     import torch
 
-    xv = x_probe.float()
-    w_all = [w.float() for w in w4_samples] + [w.float() for w in w8_samples]
-    w_col_max = torch.stack([w.abs().amax(dim=0) for w in w_all], dim=0).amax(dim=0).clamp_min(1e-8)
-    w4f = [w.float() for w in w4_samples]
-    y4_refs = [xv @ w.T for w in w4f]
-    y4_ens = [float(y.square().sum().item()) + 1e-30 for y in y4_refs]
-
-    def eval_w4a8(scale):
-        xs = _quant_a8_per_token(xv / scale[None, :])
-        errs = []
-        for w, y_ref, y_en in zip(w4f, y4_refs, y4_ens, strict=True):
-            ws = w * scale[None, :]
-            wsc = (ws.abs().amax(dim=-1, keepdim=True).clamp_min(1e-30) * 0.85) / 7.5
-            wq = torch.round(ws / wsc).clamp(-8.0, 7.0) * wsc
-            errs.append(float(((xs @ wq.T) - y_ref).square().sum().item() / y_en))
-        return float(np.mean(errs))
-
-    ones = torch.ones_like(ch_max_global)
-    raw = eval_w4a8(ones)
-    best_a, best_e, best_s = 0.0, raw, ones
-    med = ch_max_global.median().clamp_min(1e-6)
-    rel = (ch_max_global / med).clamp_min(1.0)
-    for a in (0.15, 0.25, 0.35):
+    w_col = (
+        torch.stack([w.float().abs().amax(0) for w in w4_samples + w8_samples])
+        .amax(0)
+        .clamp_min(1e-8)
+    )
+    rel = (ch_max_global / ch_max_global.median().clamp_min(1e-6)).clamp_min(1.0)
+    cands = [
+        (a, cand)
+        for a in (0.15, 0.25, 0.35)
         for cand in (
-            (ch_max_global.pow(a) / w_col_max.pow(1.0 - a)).clamp(0.5, 2.5),
+            (ch_max_global.pow(a) / w_col.pow(1.0 - a)).clamp(0.5, 2.5),
             rel.pow(a).clamp(1.0, 2.5),
-        ):
-            e = eval_w4a8(cand)
-            if e < best_e:
-                best_e, best_a, best_s = e, a, cand
-
-    gain_pct = (1.0 - best_e / max(raw, 1e-30)) * 100.0
-    if gain_pct < 3.0:
-        return ones, 0.0, 0.0
-    return best_s, best_a, gain_pct
+        )
+    ]
+    s, a, _, _, gain = _search_sq(x_probe, w4_samples, cands, w4=True, min_gain=3.0)
+    return s, a, gain
 
 
 def fit_expert_swiglu_sq(mid_probe, w2, ch_max_m, u_unclamped_max):
-    """Per-expert clamp-exact w3/w2 SmoothQuant gated on combined A8(mid/s) + W4(w2*s) MSE."""
     import torch
 
-    mf = mid_probe.float()
-    w2f = w2.float()
-    safe_mask = u_unclamped_max <= SWIGLU_SAFE_U_MAX
-    med = ch_max_m.median().clamp_min(1e-6)
-    rel = (ch_max_m / med).clamp_min(1.0)
-    if float(torch.where(safe_mask, rel, torch.ones_like(rel)).max().item()) < 2.5:
-        return torch.ones_like(ch_max_m), 0.0, 0.0
-
-    y_ref = mf @ w2f.T
-    y_en = float(y_ref.square().sum().item()) + 1e-30
-
-    def eval_s(s):
-        ms = _quant_a8_per_token(mf / s[None, :])
-        ws = w2f * s[None, :]
-        wsc = (ws.abs().amax(dim=-1, keepdim=True).clamp_min(1e-30) * 0.85) / 7.5
-        wq = torch.round(ws / wsc).clamp(-8.0, 7.0) * wsc
-        return float(((ms @ wq.T) - y_ref).square().sum().item() / y_en)
-
+    safe = u_unclamped_max <= SWIGLU_SAFE_U_MAX
     ones = torch.ones_like(ch_max_m)
-    raw = eval_s(ones)
-    best_a, best_e, best_s = 0.0, raw, ones
-    for a in (0.25, 0.40, 0.55):
-        cand = rel.pow(a).clamp(1.0, 4.0)
-        s = torch.where(safe_mask, cand, ones)
-        e = eval_s(s)
-        if e < best_e:
-            best_e, best_a, best_s = e, a, s
-
-    gain = (1.0 - best_e / max(raw, 1e-30)) * 100.0
-    if gain < 2.0:
+    rel = (ch_max_m / ch_max_m.median().clamp_min(1e-6)).clamp_min(1.0)
+    if float(torch.where(safe, rel, ones).max().item()) < 2.5:
         return ones, 0.0, 0.0
-    return best_s, best_a, gain
+    cands = [(a, torch.where(safe, rel.pow(a).clamp(1.0, 4.0), ones)) for a in (0.25, 0.40, 0.55)]
+    s, a, _, _, gain = _search_sq(mid_probe, [w2], cands, w4=True, min_gain=2.0)
+    return s, a, gain
 
 
 def _apply_engram_layer(
@@ -1487,34 +1428,17 @@ def _worker_fn(rank: int, world_size: int, args_dict: dict, shm_names: dict):
                             q_u = np.fromfile(f, dtype=np.int8, count=4608 * 5120).reshape(
                                 4608, 5120
                             )
-                            s_u = np.fromfile(f, dtype=np.float32, count=4608)
+                            np.fromfile(f, dtype=np.float32, count=4608)
                             perm_u = np.fromfile(f, dtype=np.int32, count=5120)
                             q_d = np.fromfile(f, dtype=np.int8, count=5120 * 2304).reshape(
                                 5120, 2304
                             )
                             s_d = np.fromfile(f, dtype=np.float32, count=5120)
                             perm_d = np.fromfile(f, dtype=np.int32, count=2304)
-                        with open(in_path, "rb") as f:
-                            w_up = np.fromfile(f, dtype=np.float32, count=4608 * 5120).reshape(
-                                4608, 5120
-                            )
-                            h_up = np.fromfile(f, dtype=np.float32, count=5120 * 5120).reshape(
-                                5120, 5120
-                            )
-                            w_dn = np.fromfile(f, dtype=np.float32, count=5120 * 2304).reshape(
-                                5120, 2304
-                            )
-                            h_dn = (
-                                np.fromfile(f, dtype=np.float32, count=2304 * 2304).reshape(
-                                    2304, 2304
-                                )
-                                if has_dn_h
-                                else None
-                            )
+                        w_up, h_up, w_dn, h_dn = _read_ipc_in(in_path, has_dn_h)
                         os.unlink(in_path)
                         os.unlink(out_path)
-
-                        q_u, s_u, nm_u = npu_refine_h_scale(
+                        up_qs[local_e], up_ss[local_e], nmse_up_list[local_e] = npu_refine_h_scale(
                             w_up,
                             h_up,
                             q_u,
@@ -1525,8 +1449,6 @@ def _worker_fn(rank: int, world_size: int, args_dict: dict, shm_names: dict):
                             cd_iters=cd_iters_up,
                             cd_threads=4,
                         )
-                        up_qs[local_e], up_ss[local_e], nmse_up_list[local_e] = q_u, s_u, nm_u
-
                         if has_dn_h and h_dn is not None:
                             q_d, s_d, nm_d = npu_refine_h_scale(
                                 w_dn,

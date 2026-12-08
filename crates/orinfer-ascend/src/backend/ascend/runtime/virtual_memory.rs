@@ -618,9 +618,6 @@ impl Buffer {
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-mod device_tests;
-
 /// CANN resource operations for the shared KV mapping state machine.
 struct Ops<'a> {
     session: &'a Session,

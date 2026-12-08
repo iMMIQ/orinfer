@@ -324,6 +324,48 @@ def _compact_softmax(rows, capacity, ratio, compressed, heads, dimension, live_b
             T.set_flag("MTE3", "V", 7)
             T.wait_flag("MTE3", "V", 7)
 
+    @T.macro
+    def _compact_call(
+        scores,
+        positions,
+        selected,
+        sink,
+        probabilities,
+        flat,
+        active_long,
+        xs,
+        xl_buf,
+        scratch,
+        lanes,
+        ids,
+        mask,
+        p,
+        maximum,
+        other,
+        denominator,
+        sink_value,
+    ):
+        normalize(
+            scores,
+            positions,
+            selected,
+            sink,
+            probabilities,
+            flat,
+            active_long,
+            xs,
+            xl_buf,
+            scratch,
+            lanes,
+            ids,
+            mask,
+            p,
+            maximum,
+            other,
+            denominator,
+            sink_value,
+        )
+
     @T.prim_func
     def main(
         scores: T.Tensor((rows * heads, score_length), "float32"),
@@ -354,7 +396,7 @@ def _compact_softmax(rows, capacity, ratio, compressed, heads, dimension, live_b
                 end = positions[T.min(rows - 1, flat // 128 * 16 + 15)] + 1
                 if live_buckets and compressed and long_length > small:
                     if end <= 2048:
-                        normalize(
+                        _compact_call(
                             scores,
                             positions,
                             selected,
@@ -375,7 +417,7 @@ def _compact_softmax(rows, capacity, ratio, compressed, heads, dimension, live_b
                             sink_value,
                         )
                     elif end <= 4096:
-                        normalize(
+                        _compact_call(
                             scores,
                             positions,
                             selected,
@@ -396,7 +438,7 @@ def _compact_softmax(rows, capacity, ratio, compressed, heads, dimension, live_b
                             sink_value,
                         )
                     else:
-                        normalize(
+                        _compact_call(
                             scores,
                             positions,
                             selected,
@@ -417,7 +459,7 @@ def _compact_softmax(rows, capacity, ratio, compressed, heads, dimension, live_b
                             sink_value,
                         )
                 else:
-                    normalize(
+                    _compact_call(
                         scores,
                         positions,
                         selected,
@@ -509,23 +551,6 @@ def pv(
                     T.copy(y[:valid, :], output[start : start + valid, column : column + 64])
 
     return main
-
-
-def replay_softmax(
-    rows,
-    capacity,
-    ratio=1,
-    compressed=True,
-    compact=True,
-    live_buckets=True,
-    tile_heads=4,
-    bucket=0,
-):
-    if not compressed or not compact or not live_buckets or ratio != 1:
-        raise ValueError("Decoder replay softmax requires the compact C1 attention contract")
-    return _bucketed_softmax(
-        rows, capacity, ratio, compressed, 8, 512, tile_heads, bucket, replay=True
-    )
 
 
 def _bucketed_softmax(
@@ -638,6 +663,79 @@ def _bucketed_softmax(
             T.set_flag("MTE3", "V", 7)
             T.wait_flag("MTE3", "V", 7)
 
+    @T.macro
+    def _dispatch_bucket(scores, positions, selected, sink, probabilities, lower_bound, all_in_b0):
+        with T.Kernel(T.ceildiv(rows * heads, tile_heads * 2), is_npu=True) as (cid, vid):
+            flat = (cid * 2 + vid) * tile_heads
+            row = flat // heads
+            if row < rows:
+                end = positions[T.min(rows - 1, row // 16 * 16 + 15)] + 1
+                if all_in_b0:
+                    if bucket == 0:
+                        normalize(
+                            scores,
+                            positions,
+                            selected,
+                            sink,
+                            probabilities,
+                            flat,
+                            active,
+                            lower_bound,
+                        )
+                elif bucket == 0:
+                    if end <= 2048:
+                        normalize(
+                            scores,
+                            positions,
+                            selected,
+                            sink,
+                            probabilities,
+                            flat,
+                            active,
+                            lower_bound,
+                        )
+                elif bucket == 1:
+                    if end > 2048 and end <= 4096:
+                        normalize(
+                            scores,
+                            positions,
+                            selected,
+                            sink,
+                            probabilities,
+                            flat,
+                            active,
+                            lower_bound,
+                        )
+                else:
+                    if end > 4096:
+                        normalize(
+                            scores,
+                            positions,
+                            selected,
+                            sink,
+                            probabilities,
+                            flat,
+                            active,
+                            lower_bound,
+                        )
+
+    if replay:
+
+        @T.prim_func
+        def replay_main(
+            scores: T.Tensor((rows * heads, score_length), "float32"),
+            positions: T.Tensor((rows,), "int32"),
+            selected: T.Tensor((rows, long_length), "int32"),
+            sink: T.Tensor((heads,), "float32"),
+            probabilities: T.Tensor((rows * heads, probability_length), "bfloat16"),
+            replay_start: T.Tensor((1,), "int32"),
+        ):
+            _dispatch_bucket(
+                scores, positions, selected, sink, probabilities, replay_start[0], False
+            )
+
+        return replay_main
+
     @T.prim_func
     def main(
         scores: T.Tensor((rows * heads, score_length), "float32"),
@@ -646,77 +744,14 @@ def _bucketed_softmax(
         sink: T.Tensor((heads,), "float32"),
         probabilities: T.Tensor((rows * heads, probability_length), "bfloat16"),
     ):
-        with T.Kernel(T.ceildiv(rows * heads, tile_heads * 2), is_npu=True) as (cid, vid):
-            flat = (cid * 2 + vid) * tile_heads
-            row = flat // heads
-            if row < rows:
-                end = positions[T.min(rows - 1, row // 16 * 16 + 15)] + 1
-                if not compressed or long_length == small:
-                    if bucket == 0:
-                        normalize(scores, positions, selected, sink, probabilities, flat, active, 0)
-                elif bucket == 0:
-                    if end <= 2048:
-                        normalize(scores, positions, selected, sink, probabilities, flat, active, 0)
-                elif bucket == 1:
-                    if end > 2048:
-                        if end <= 4096:
-                            normalize(
-                                scores, positions, selected, sink, probabilities, flat, active, 0
-                            )
-                else:
-                    if end > 4096:
-                        normalize(scores, positions, selected, sink, probabilities, flat, active, 0)
+        _dispatch_bucket(
+            scores,
+            positions,
+            selected,
+            sink,
+            probabilities,
+            0,
+            not compressed or long_length == small,
+        )
 
-    @T.prim_func
-    def replay_main(
-        scores: T.Tensor((rows * heads, score_length), "float32"),
-        positions: T.Tensor((rows,), "int32"),
-        selected: T.Tensor((rows, long_length), "int32"),
-        sink: T.Tensor((heads,), "float32"),
-        probabilities: T.Tensor((rows * heads, probability_length), "bfloat16"),
-        replay_start: T.Tensor((1,), "int32"),
-    ):
-        with T.Kernel(T.ceildiv(rows * heads, tile_heads * 2), is_npu=True) as (cid, vid):
-            flat = (cid * 2 + vid) * tile_heads
-            row = flat // heads
-            if row < rows:
-                end = positions[T.min(rows - 1, row // 16 * 16 + 15)] + 1
-                if bucket == 0:
-                    if end <= 2048:
-                        normalize(
-                            scores,
-                            positions,
-                            selected,
-                            sink,
-                            probabilities,
-                            flat,
-                            active,
-                            replay_start[0],
-                        )
-                elif bucket == 1:
-                    if end > 2048:
-                        if end <= 4096:
-                            normalize(
-                                scores,
-                                positions,
-                                selected,
-                                sink,
-                                probabilities,
-                                flat,
-                                active,
-                                replay_start[0],
-                            )
-                else:
-                    if end > 4096:
-                        normalize(
-                            scores,
-                            positions,
-                            selected,
-                            sink,
-                            probabilities,
-                            flat,
-                            active,
-                            replay_start[0],
-                        )
-
-    return replay_main if replay else main
+    return main

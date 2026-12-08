@@ -56,17 +56,6 @@ impl ModelRuntime {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn advance_prefill_step(
-        &mut self,
-        req: &mut RequestState,
-        chunk: usize,
-        bounded: bool,
-        budget_s: f64,
-    ) -> Result<(usize, Vec<u32>)> {
-        let timer = cost::Timer::start(self.execution.batch_statistics());
-        self.advance_prefill_step_timed(req, chunk, bounded, budget_s, timer)
-    }
     pub(super) fn advance_prefill_step_timed(
         &mut self,
         req: &mut RequestState,

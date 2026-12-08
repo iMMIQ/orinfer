@@ -228,13 +228,6 @@ impl Model {
             }
         )
     }
-    pub fn can_admit(
-        &mut self,
-        input: &GenerationInput,
-        options: &crate::scheduler::Options,
-    ) -> Result<bool> {
-        self.can_admit_borrowed(&AdmissionInput::from(input), options)
-    }
     pub fn can_admit_borrowed(
         &mut self,
         input: &AdmissionInput<'_>,

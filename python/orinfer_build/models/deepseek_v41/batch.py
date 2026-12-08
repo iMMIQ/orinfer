@@ -7,7 +7,6 @@ same-source indirect wrapper. No checkpoint payload is transformed online.
 
 from importlib import import_module
 
-import argparse
 from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
 from contextlib import nullcontext
@@ -20,49 +19,15 @@ from pathlib import Path
 from orinfer_build.common.files import atomic_json, file_hash
 from orinfer_build.models.deepseek_v41.assembly import (
     canonical,
-    publish_package,
+    compile_task,
     validate_rows,
 )
 from orinfer_build.contracts.row_contract import resolve
-from orinfer_build.contracts.row_parameters import dynamic_parameters
 
 SIZES = dict(i8=1, i32=4, i64=8, f16=2, bf16=2, f32=4, u64=8)
 DTYPES = dict(
     bfloat16="bf16", float16="f16", float32="f32", int8="i8", int32="i32", int64="i64", uint64="u64"
 )
-
-
-def compile_task(item):
-    task, base = item
-    from kernels.shared.rows import row_count
-    from orinfer_build.compiler.ascend.build import compile_kernel
-    from kernels.ascend.private_rows import indirect
-
-    arguments = dict(task["arguments"])
-    m = row_count(task["capacity"], True)
-    for name, factor in task["dynamic"].items():
-        arguments[name] = m * factor
-    function = getattr(import_module(task["module"]), task["name"])(**arguments)
-    parameters = dynamic_parameters(task["arguments"], task["dynamic"], task["capacity"])
-    op = task["module"].split(".")[-1] + "." + task["name"]
-    capacity = task["capacity"]
-    if "columns" in task:
-        function, _, _ = indirect(
-            function, task["columns"], task["owners"], capacity, table_columns=task["table_columns"]
-        )
-        parameters.update(task["metadata"])
-        op = "private_rows." + op.replace(".", "_")
-        capacity = 4096
-    path = compile_kernel(
-        function,
-        op,
-        task["specs"],
-        parameters,
-        Path(base) / "cache",
-        row_capacity=capacity,
-        grid_limit=task.get("grid_limit", 64),
-    )
-    return task["key"], str(path.relative_to(base))
 
 
 def build(
@@ -84,41 +49,27 @@ def build(
     from orinfer_build.contracts.ascend.geometry import physical_shapes
     from kernels.ascend.private_rows import indirect
 
+    if fused_attention:
+        raise ValueError("Fused attention pass is no longer supported; use fused_attention=False")
     base = plan.parent
     model = canonical(json.loads(plan.read_text()))
     if sequence_parallel and rows != model["ranks"][0]["packets"][1]["rows"]:
         raise ValueError("Sequence transforms require the source packet capacity")
-    if sequence_parallel or fused_attention:
+    if sequence_parallel:
+        from orinfer_build.models.deepseek_v41.sequence_parallel import build as build_sequence
+
         current = output.with_name(output.stem + "-reference.json")
         atomic_json(current, model)
-        if sequence_parallel:
-            from orinfer_build.models.deepseek_v41.sequence_parallel import build as build_sequence
-
-            target = output.with_name(output.stem + "-sequence.json")
-            build_sequence(
-                current,
-                target,
-                workers=workers,
-                min_rows=512,
-                reduce_scatter=reduce_scatter,
-                shared_attention=shared_attention,
-            )
-            current = target
-        if fused_attention:
-            from orinfer_build.models.deepseek_v41.fuse_attention import build as build_attention
-
-            target = output.with_name(output.stem + "-attention.json")
-            build_attention(
-                current,
-                target,
-                workers=workers,
-                min_rows=2,
-                tile_m=64,
-                tile_k=128,
-                reuse_kv=True,
-            )
-            current = target
-        model = json.loads(current.read_text())
+        target = output.with_name(output.stem + "-sequence.json")
+        build_sequence(
+            current,
+            target,
+            workers=workers,
+            min_rows=512,
+            reduce_scatter=reduce_scatter,
+            shared_attention=shared_attention,
+        )
+        model = json.loads(target.read_text())
     old_capacity = model["capacity"]
     model["capacity"] = capacity
     model.pop("row_selections", None)
@@ -765,60 +716,3 @@ def gather_head(source, target, owners, rows, tasks):
         buffers=[source, "batch.endpoints", target, "batch.head.errors"],
         owners=True,
     )
-
-
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    source = p.add_mutually_exclusive_group(required=True)
-    source.add_argument("--plan", type=Path)
-    source.add_argument("--rebuild-contract", type=Path)
-    p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--package-output", type=Path)
-    p.add_argument("--owners", type=int, default=128)
-    p.add_argument("--capacity", type=int, default=4096)
-    p.add_argument("--rows", type=int, default=2048)
-    p.add_argument("--compile-workers", type=int, default=4)
-    p.add_argument("--sequence-parallel", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--shared-attention", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--reduce-scatter", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--fused-attention", action=argparse.BooleanOptionalAction, default=True)
-    a = p.parse_args()
-    input_path = a.plan or a.rebuild_contract
-    if (
-        a.output.parent.resolve() != input_path.parent.resolve()
-        or a.output.resolve() == input_path.resolve()
-    ):
-        p.error("Output must share the source asset directory and preserve its input")
-    if (
-        not 2 <= a.owners <= 128
-        or not 128 <= a.capacity <= 16384
-        or a.capacity % 256
-        or not a.owners <= a.rows <= min(a.capacity, 4096)
-    ):
-        p.error("Invalid owner, context or token capacity")
-    if a.rebuild_contract:
-        contract = json.loads(a.rebuild_contract.read_text())
-        model = compile_contract(
-            contract["model"], contract["tasks"], input_path.parent, a.output, a.compile_workers
-        )
-    else:
-        if a.reduce_scatter and not a.sequence_parallel:
-            p.error("ReduceScatter requires the shared sequence transform")
-        model = build(
-            a.plan,
-            a.output,
-            a.owners,
-            a.capacity,
-            a.rows,
-            a.compile_workers,
-            sequence_parallel=a.sequence_parallel,
-            shared_attention=a.shared_attention,
-            reduce_scatter=a.reduce_scatter,
-            fused_attention=a.fused_attention,
-        )
-    if a.package_output:
-        publish_package(model, input_path.parent, a.package_output)
-
-
-if __name__ == "__main__":
-    main()

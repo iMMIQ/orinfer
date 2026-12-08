@@ -1,14 +1,11 @@
-//! Native model implementations built with the engine's common source workspace.
+//! Native runtime model adapters hydrated from self-contained Schema-3 execution packages.
 pub use orinfer_model_sdk::{artifact, execution, model, operators};
 mod adapter;
-mod encoder;
+mod cpu_lookup;
 mod flash_next;
-mod nemotron_embed;
 mod packet;
-mod prefill;
-mod qwen3_5;
-mod qwen4;
-mod qwen_reranker;
+mod ple;
+mod qwen_rows;
 mod registry;
 mod request;
 mod sampling;
@@ -18,27 +15,18 @@ pub use adapter::Adapter;
 use orinfer_model_sdk::catalog::Bindings;
 pub use request::{CreateRequest, CreatedPlan};
 
-/// Compose a registered model using the execution package's typed bindings.
+/// Hydrate a registered runtime model adapter from an already-compiled Schema-3 plan.
 pub fn create(
     mut request: CreateRequest,
     bindings: Bindings,
 ) -> artifact::Result<(Box<dyn Adapter>, CreatedPlan)> {
     request.operands = packet::Operands::from_kernels(&bindings.kernels);
-    request.kernel_contracts = bindings
-        .kernels
-        .iter()
-        .filter(|kernel| request.expert_contracts || bindings.plan_contracts.contains(&kernel.name))
-        .cloned()
-        .collect();
     request.metadata.dynamic_batch_kernels = bindings.dynamic;
     let build_bindings = request.build_bindings;
-    let sampling_bindings = request
-        .kernel_contracts
-        .iter()
-        .map(|k| k.name.clone())
-        .collect();
+    let sampling_bindings = bindings.kernels.iter().map(|k| k.name.clone()).collect();
+    packet::register_indirect(&mut request.metadata);
+    sampling::register(&mut request.metadata, &sampling_bindings)?;
     let (adapter, mut plan) = registry::create(request)?;
-    sampling::register(&mut plan.metadata, &sampling_bindings)?;
     let metadata = &mut plan.metadata;
     let mut used = model::execution_kernels(&metadata.programs, metadata.row_execution.as_ref());
     for bank in &plan.expert_banks {

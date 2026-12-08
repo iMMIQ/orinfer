@@ -7,7 +7,7 @@ from orinfer_build.contracts.vision import validate_vision
 PATCHES = 32768
 
 
-def build(b):
+def build(b, *, prefix="qwen_rows", embed_buffer="Hidden", quantized=True):
     from kernels.cuda.vision import encoder as e
     from kernels.cuda.vision.features import overlay
 
@@ -36,7 +36,7 @@ def build(b):
     w.fixed("Features", "f16", [features, out], "sequence")
     w.fixed("FeatureIndex", "i32", [b.context], "sequence")
 
-    if b.config["quantization_config"].get("vision") == "e8p_q4":
+    if quantized and b.config.get("quantization_config", {}).get("vision") == "e8p_q4":
         width = max(h, f, 4 * h)
         w.fixed("VActivationA8", "i8", [PATCHES * width])
         w.fixed("VActivationScale", "f16", [PATCHES])
@@ -47,7 +47,7 @@ def build(b):
 
     def emit(section, role, key, fn, args, *, divisor=1):
         b.aot.emit(
-            f"qwen_rows/vision/{section}/{role}",
+            f"{prefix}/vision/{section}/{role}",
             f"vision-{key}",
             fn,
             args,
@@ -59,7 +59,7 @@ def build(b):
         section, role, n, k, inp, dest, prefix, activation="none", divisor=1, separate_bias=False
     ):
         source_weight = "model.visual." + prefix + ".weight"
-        if source_weight + ".packed" in w.index["weight_map"]:
+        if quantized and source_weight + ".packed" in w.index["weight_map"]:
             from kernels.cuda.model.rotation_a8 import rotate_activation_a8
 
             capacity = PATCHES // divisor
@@ -171,7 +171,7 @@ def build(b):
         "begin/overlay",
         f"vision-overlay-{b.context}",
         lambda: primitive(overlay, 4096, b.h, b.context, features, dynamic_rows=True),
-        dict(Embedding="Hidden", Features="Features", Index="FeatureIndex", Position="Step"),
+        dict(Embedding=embed_buffer, Features="Features", Index="FeatureIndex", Position="Step"),
     )
     b.vision = dict(
         dtype="f16",

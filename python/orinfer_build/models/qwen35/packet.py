@@ -26,15 +26,12 @@ COLUMNS = (
 ROW_BUFFERS = {"Hidden", "R0", "HeadHidden", "HeadLogits", "Pairs"}
 
 
-def build(b):
-    from kernels.cuda.model import qwen35, control, e8p_q4, packet_io, speculation
+def packet_emitter(b, *, columns, row_buffers, table, key_prefix):
     from kernels.shared.rows import static_rows
-    from kernels.cuda.operators.op23_final_norm import final_norm
-    from kernels.cuda.vision.features import overlay
 
     w = b.weights
     base = LANES * len(b.text["layer_types"]) * len(b.state_columns)
-    w.buffers[TABLE]["shape"] = [base + LANES * len(COLUMNS)]
+    w.buffers[table]["shape"] = [base + LANES * len(columns)]
     kernels = {k["name"]: k for k in b.aot.kernels}
 
     def invoke(factory, *args, **kwargs):
@@ -54,24 +51,40 @@ def build(b):
                 "weight"
                 if w.buffers[name].get("data") is not None
                 else "row"
-                if name in ROW_BUFFERS
+                if name in row_buffers
                 else "private",
                 name,
             )
         wrapped, bindings = wrap_private(
-            function, LANES, modes, COLUMNS, pointers, TABLE, table_offset=base * 8
+            function, LANES, modes, columns, pointers, table, table_offset=base * 8
         )
         b.emit(
             "packet/" + role,
-            f"packet-{role}-{b.h}-{b.v}-{b.context}-{b.standard}",
-            lambda: compile_function(wrapped),
+            f"{key_prefix}{role}-{b.h}-{b.v}-{b.context}",
+            lambda wrapped=wrapped: compile_function(wrapped),
             bindings,
             LANES,
         )
 
     def existing(role, factory, *args, original=None, **kwargs):
-        old = kernels["qwen_rows/" + (original or role)]
+        old = kernels[b.PREFIX + (original or role)]
         emit(role, invoke(factory, *args, **kwargs), b.aot.compiler.pointers(old))
+
+    return invoke, emit, existing
+
+
+def build(b):
+    from kernels.cuda.model import qwen35, control, e8p_q4, packet_io, speculation
+    from kernels.cuda.operators.op23_final_norm import final_norm
+    from kernels.cuda.vision.features import overlay
+
+    invoke, emit, existing = packet_emitter(
+        b,
+        columns=COLUMNS,
+        row_buffers=ROW_BUFFERS,
+        table=TABLE,
+        key_prefix=f"packet-{b.standard}-",
+    )
 
     emit("tokens", invoke(packet_io.token_input), dict(Token="Token", Input="Input"))
     existing(

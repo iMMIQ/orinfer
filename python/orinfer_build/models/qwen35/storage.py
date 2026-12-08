@@ -1,5 +1,6 @@
 """Bounded reads, shard adoption and lossless K-major E8P publication."""
 
+import copy
 import hashlib
 import json
 import math
@@ -284,3 +285,42 @@ class Weights:
             dict(metadata=dict(total_size=total), weight_map=self.mapping),
         )
         return total
+
+
+class ExistingWeights:
+    """Read-only view of an already-published buffer table for incremental packet compilation."""
+
+    def __init__(self, metadata, scopes):
+        self.buffers = {b["name"]: copy.deepcopy(b) for b in metadata["buffers"]}
+        self.scopes = dict(scopes)
+
+    def fixed(self, name, dtype, shape, scope="workspace"):
+        if name not in self.buffers:
+            self.buffers[name] = dict(
+                name=name,
+                dtype=dtype,
+                shape=shape,
+                layout="native_contiguous",
+                alignment=256,
+                access="read_write",
+            )
+            self.scopes[name] = scope
+        elif self.buffers[name]["dtype"] != dtype or self.buffers[name]["shape"] != shape:
+            raise ValueError(f"MTP reconstruction changes the physical buffer {name}")
+        return name
+
+    def immutable(self, name, *, cast=None, shape=None):
+        target = name if cast is None else f"Runtime.{name}.{cast}"
+        if target not in self.buffers:
+            raise ValueError(f"Missing registered immutable tensor {target}")
+        return target
+
+    def combined(self, name, inputs):
+        if name not in self.buffers:
+            raise ValueError(f"Missing registered joined tensor {name}")
+        return name
+
+    def constant(self, name, value):
+        if name not in self.buffers:
+            raise ValueError(f"Missing registered constant {name}")
+        return name

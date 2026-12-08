@@ -12,8 +12,6 @@ mod generation_defaults;
 mod template_options;
 use super::output::ToolFormat;
 pub(super) use template_options::{BUDGET_FIELDS, THINKING_FIELDS};
-#[cfg(test)]
-mod tool_generation_test;
 
 fn nullable_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where
@@ -30,48 +28,6 @@ fn normalize_top_k(value: i64) -> Result<usize> {
         -1 | 0 => Ok(0),
         1..=2_147_483_647 => Ok(value as usize),
         _ => Err("top_k: Expected -1 or 0 (disabled), or 1..=2147483647".into()),
-    }
-}
-
-#[cfg(test)]
-mod mtp_fixture_export {
-    use super::*;
-    #[test]
-    #[ignore = "Offline export of native chat-template code fixtures for the GPU MTP test"]
-    fn export_mtp_chat_fixture() {
-        let source = std::env::var("ORINFER_MTP_FIXTURE_SPEC").unwrap();
-        let raw: Value = serde_json::from_slice(&std::fs::read(source).unwrap()).unwrap();
-        let codec = ChatCodec::load(Path::new(raw["tokenizer"].as_str().unwrap())).unwrap();
-        let descriptor: Value = serde_json::from_slice(
-            &std::fs::read(Path::new(raw["model"].as_str().unwrap()).join("cache/model.json"))
-                .unwrap(),
-        )
-        .unwrap();
-        let vision: Option<orinfer_engine::vision::VisionSpec> =
-            serde_json::from_value(descriptor["metadata"]["vision"].clone()).unwrap();
-        let mut cases = vec![];
-        for case in raw["cases"].as_array().unwrap() {
-            let request: ChatRequest = serde_json::from_value(case["request"].clone()).unwrap();
-            let model = request.model.clone();
-            let prepared = codec
-                .prepare(
-                    request,
-                    &model,
-                    descriptor["metadata"]["max_context"].as_u64().unwrap() as usize,
-                    vision.as_ref(),
-                    &mut crate::server::preparation::Context::unbounded(),
-                )
-                .unwrap();
-            cases.push(json!({"id":case["id"],"input_tokens":prepared.input,
-                "max_new_tokens":prepared.max_tokens,"sampling":prepared.sampling,
-                "images":prepared.images,"audios":prepared.audios,"stop_after":case["stop_after"]}));
-        }
-        let fixture = json!({"model":raw["model"],"output":raw["result"],
-            "cases":cases,"eos":codec.eos,"repetitions":raw["repetitions"],
-            "cuda_graph":raw.get("cuda_graph").cloned().unwrap_or(json!("decode_only"))});
-        let output = Path::new(raw["fixture"].as_str().unwrap());
-        assert!(!output.exists());
-        std::fs::write(output, serde_json::to_vec_pretty(&fixture).unwrap()).unwrap();
     }
 }
 

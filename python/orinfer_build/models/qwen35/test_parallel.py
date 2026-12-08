@@ -13,8 +13,10 @@ class AttentionPointersTests(unittest.TestCase):
     def test_packet_column_order_matches_native_pointer_table(self):
         from orinfer_build.models.qwen35.packet import COLUMNS
 
-        source = (ROOT / "crates/orinfer-models/src/qwen3_5/rows.rs").read_text()
-        declaration = re.search(r"const PACKET_COLUMNS: &\[&str\] = &\[(.*?)\];", source, re.S)
+        source = (ROOT / "crates/orinfer-models/src/qwen_rows.rs").read_text()
+        declaration = re.search(
+            r"const QWEN35_PACKET_COLUMNS: &\[&str\] = &\[(.*?)\];", source, re.S
+        )
         self.assertIsNotNone(declaration)
         self.assertEqual(tuple(re.findall(r'"([^"]+)"', declaration[1])), COLUMNS)
         self.assertEqual(len(COLUMNS), len(set(COLUMNS)))

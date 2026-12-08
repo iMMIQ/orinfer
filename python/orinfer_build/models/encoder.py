@@ -132,6 +132,8 @@ class Projections:
             weight_scope=weight_scope,
             **{spec_key: spec},
         )
+        from orinfer_build.contracts.plan import encoder_plan
+
         package = dict(
             target="sm_87",
             architecture=architecture,
@@ -144,6 +146,7 @@ class Projections:
                 {k: v for k, v in b.items() if k != "data"} for b in self.w.buffers.values()
             ],
             toolchain=self.aot.identity,
+            plan=encoder_plan(architecture, metadata, self.aot.kernels),
         )
         digest = compact_package(self.root / "cache", package, self.root / "cache/packages")
         write_json(
@@ -213,6 +216,113 @@ class Projections:
             count="SequenceCount",
             max_sequences=128,
             alignment=32,
+        )
+
+    def transformer_workspace(self, prefix, rows, h, f, q, kv):
+        for role, width in [
+            ("Hidden", h),
+            ("Norm", h),
+            ("QKV", q + 2 * kv),
+            ("Q", q),
+            ("K", kv),
+            ("Value", kv),
+            ("Attention", q),
+            ("Product", h),
+            ("GateUp", 2 * f),
+            ("FFN", f),
+        ]:
+            self.w.fixed(prefix + role, "f16", [rows, width])
+
+    def transformer_layer(
+        self,
+        base,
+        prefix,
+        p,
+        h,
+        f,
+        q,
+        kv,
+        heads,
+        kv_heads,
+        *,
+        emit_rope,
+        vision=False,
+        causal=False,
+    ):
+        from kernels.cuda.model import embedding as e
+
+        attn = prefix + ("attention." if vision else "self_attn.")
+        mlp = prefix + ("feed_forward." if vision else "mlp.")
+        self.norm(
+            base + "/norm1",
+            p + "Hidden",
+            p + "Norm",
+            prefix + ("attention_norm.weight" if vision else "input_layernorm.weight"),
+            h,
+            vision=vision,
+        )
+        self.activation_input(base + "/rotate_qkv", p + "Norm", h, vision=vision)
+        fused = self.w.combined_projection(
+            attn + "qkv_proj.weight", [attn + role + "_proj.weight" for role in ("q", "k", "v")]
+        )
+        self.projection(base + "/qkv", fused, q + 2 * kv, h, p + "QKV", vision=vision)
+        emit_rope(base, attn)
+        self.attention(
+            base + "/attention",
+            q,
+            heads,
+            kv_heads,
+            dict(
+                Q=p + "Q",
+                K=p + "K",
+                V=p + "Value",
+                Length="VisionLength" if vision else "RowRanges",
+                Y=p + "Attention",
+            ),
+            causal=causal,
+            vision=vision,
+        )
+        self.activation_input(
+            base + "/quantize_o", p + "Attention", q, compressed=False, vision=vision
+        )
+        self.projection(base + "/o", attn + "o_proj.weight", h, q, p + "Product", vision=vision)
+        self.emit(
+            base + "/add1",
+            f"add-{h}-tile1024",
+            lambda: primitive(e.add, self.capacity, h, block_size=1024),
+            dict(X=p + "Product", Residual=p + "Hidden", Y=p + "Hidden"),
+            vision=vision,
+        )
+        self.norm(
+            base + "/norm2",
+            p + "Hidden",
+            p + "Norm",
+            prefix + ("ffn_norm.weight" if vision else "post_attention_layernorm.weight"),
+            h,
+            vision=vision,
+        )
+        self.activation_input(base + "/rotate_gateup", p + "Norm", h, vision=vision)
+        fused = self.w.combined_projection(
+            mlp + "gate_up_proj.weight", [mlp + role + "_proj.weight" for role in ("gate", "up")]
+        )
+        self.projection(base + "/gate_up", fused, 2 * f, h, p + "GateUp", vision=vision)
+        self.emit(
+            base + "/swiglu",
+            f"swiglu-{f}-tile1024",
+            lambda: primitive(e.activation, self.capacity, f, block_size=1024),
+            dict(X=p + "GateUp", Y=p + "FFN"),
+            vision=vision,
+        )
+        self.activation_input(base + "/rotate_down", p + "FFN", f, vision=vision)
+        self.projection(
+            base + "/down", mlp + "down_proj.weight", h, f, p + "Product", vision=vision
+        )
+        self.emit(
+            base + "/add2",
+            f"add-{h}-tile1024",
+            lambda: primitive(e.add, self.capacity, h, block_size=1024),
+            dict(X=p + "Product", Residual=p + "Hidden", Y=p + "Hidden"),
+            vision=vision,
         )
 
     def norm(self, name, source, dest, weight, hidden, *, vision=False, divisor=1):

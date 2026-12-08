@@ -4,15 +4,10 @@ use crate::backend::cuda::{check, sys};
 use crate::backend::{Executor, LoadStats};
 use crate::execution::{ExecutionPhase, LoadOptions};
 use crate::{artifact::Result, backend::floats};
-#[cfg(test)]
-use std::collections::BTreeMap;
 use std::time::Instant;
 mod audio;
 mod benchmark;
 mod generation;
-#[cfg(test)]
-#[path = "../mtp_gpu_tests.rs"]
-mod mtp_gpu_tests;
 mod prefix;
 #[cfg(test)]
 mod reference_generation;

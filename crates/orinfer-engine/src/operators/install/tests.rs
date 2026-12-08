@@ -36,7 +36,7 @@ fn fixture(root: &Path) -> PathBuf {
     .unwrap();
     fs::write(package.join("bindings.json"), &bindings).unwrap();
     let manifest = json!({
-        "schema_version":2, "target":"sm_87",
+        "schema_version":3, "target":"sm_87",
         "architecture":"qwen3_5", "compute_policy":"int8_quality",
         "config_signature":{}, "prefill_profiles":[], "buffer_contracts":[], "toolchain":{},
         "bindings":{"file":"bindings.json", "sha256":sha256(&bindings)},
@@ -195,7 +195,7 @@ fn failed_validation_never_publishes() {
             }
             _ => {
                 package = edit_manifest(&package, |m| match corruption {
-                    "schema" => m["schema_version"] = json!(1),
+                    "schema" => m["schema_version"] = json!(2),
                     "binding_path" => m["bindings"]["file"] = json!("../bindings.json"),
                     "catalog" => m["catalog"]["definitions"][0]["module"] = json!(99),
                     "target" => m["target"] = json!("sm_90"),

@@ -7,24 +7,16 @@ Consumes our quantized Qwen4-35B-A3B E8P-Q4A8-HQ checkpoint:
   - PLE Layer 1: zero-duplication linked safetensors shards + cache/cpu/inputs.json for mmap NEON
 """
 
-import argparse
 import hashlib
 import json
 import math
-from pathlib import Path
-import shutil
-import subprocess
 
 import numpy as np
 
-from orinfer_build.common.files import file_hash, write_json
 from orinfer_build.common.gpu import gpu_lock
-from orinfer_build.common.paths import ROOT, gpu_lock_path, work_path
 from orinfer_build.compiler.compile import primitive
+from orinfer_build.models.qwen35.build import Builder as Qwen35Builder, run_builder_cli
 from orinfer_build.models.qwen4.storage import Weights
-from orinfer_build.packaging.compact import compact_package
-from orinfer_build.packaging.package import config_signature
-from orinfer_build.packaging.publication import atomic_model
 
 CAPACITY = 4096
 LANES = 128
@@ -93,16 +85,18 @@ def configuration(config, context):
     return t
 
 
-class Builder:
+class Builder(Qwen35Builder):
+    PREFIX = "qwen4_rows/"
+    DEFAULT_PROJECTION_KIND = "w8"
+
     def __init__(self, source, root, output, cache, context, lock):
+        from orinfer_build.models.qwen35 import commit, vision
         from orinfer_build.models.qwen35.compiler import Aot
         from orinfer_build.models.qwen4 import (
             causal_parallel,
-            commit,
             mtp,
             packet,
             parallel,
-            vision,
         )
         from orinfer_build.tuning.row_tuning import RowTuner
 
@@ -123,6 +117,7 @@ class Builder:
         self.kv_width = self.kvh * self.dimension
         self.idx_qk_dim = (t["indexer_n_heads"] + t["indexer_kv_heads"]) * t["indexer_head_dim"]
         self.architecture = "qwen4"
+        self.embedding_q4 = False
         self.context = context
         self.lock = lock
         self.gdn_execution = dict(prefill="sequential", decode=dict(kind="dense"))
@@ -155,7 +150,7 @@ class Builder:
         self.workspace()
         self.vision = None
         if self.config.get("vision_config"):
-            vision.build(self)
+            vision.build(self, prefix="qwen4_rows", embed_buffer="Embed", quantized=False)
         self.forward()
         self.head()
         self.mtp = None
@@ -163,7 +158,7 @@ class Builder:
         parallel.build(self)
         packet.build(self)
         causal_parallel.build(self)
-        commit.build(self)
+        commit.build(self, verify=24, key_prefix="qwen4-commit-", has_ple_qsa=True)
         self.packet_spec = {}
         packet.build_indirect(self)
 
@@ -301,216 +296,6 @@ class Builder:
             raise ValueError("E8P-Q4 basis differs from compiled decoder")
         w.constant("orinfer.e8p_q4.basis", table)
         self.book = w.constant("orinfer.e8p_q4.selectors", e8p_selector_table(table))
-
-    def emit(
-        self,
-        name,
-        key,
-        build,
-        bindings,
-        rows=CAPACITY,
-        *,
-        dynamic=True,
-        row_divisor=1,
-        row_multiplier=1,
-        uses_gpu=False,
-        weight_dependent=False,
-    ):
-        return self.aot.emit(
-            "qwen4_rows/" + name,
-            key,
-            build,
-            bindings,
-            rows,
-            dynamic=dynamic,
-            row_divisor=row_divisor,
-            row_multiplier=row_multiplier,
-            uses_gpu=uses_gpu,
-            weight_dependent=weight_dependent,
-        )
-
-    def emit_skip(self, name, rows):
-        from kernels.cuda.model import packet_io
-
-        return self.emit(
-            name,
-            "skip-noop",
-            lambda: primitive(packet_io.token_input),
-            dict(Token="Token", Input="Input"),
-            rows,
-            dynamic=False,
-        )
-
-    @staticmethod
-    def row_choices(selection, capacity, fixed=()):
-        from orinfer_build.contracts.row_selection import choices
-
-        yield from choices(selection, capacity, fixed)
-
-    def embedding(self, name, input, output, rows=CAPACITY):
-        from kernels.cuda.model import qwen35
-
-        weight = "model.language_model.embed_tokens.weight"
-        self.emit(
-            name,
-            f"qwen4-embedding-w8-{rows}",
-            lambda: primitive(qwen35.embedding, rows, self.v, self.h),
-            dict(
-                IDs=input,
-                Weight=self.weights.immutable(weight + ".int8"),
-                Scale=self.weights.immutable(weight + ".scale"),
-                Output=output,
-            ),
-            rows,
-        )
-
-    def projection(
-        self,
-        name,
-        weight,
-        n,
-        k,
-        output,
-        *,
-        stride=None,
-        offset=0,
-        rows=CAPACITY,
-        dynamic=True,
-        head=False,
-        kind="w8",
-        min_row=1,
-    ):
-        w = self.weights
-        if stride == n:
-            stride = None
-        data = w.immutable(weight + ".int8")
-        scale = w.immutable(weight + ".scale")
-        target = (
-            dict(
-                kind="buffer_slice",
-                name=output,
-                offset=offset * 4 if head else offset * 2,
-            )
-            if offset
-            else output
-        )
-        bind = dict(
-            A="HeadA8" if head else "A8",
-            Weight=data,
-            WeightScale=scale,
-            TokenScale="HeadAS" if head else "AS",
-            Output=target,
-        )
-        from orinfer_build.contracts.projection_policy import SPECIALIZATIONS
-
-        shapes = [(rows, dynamic, name)]
-        if dynamic:
-            shapes += [
-                (r, False, f"{name}/rows/{r}-{r}") for r in SPECIALIZATIONS if min_row <= r <= rows
-            ]
-        for live, symbolic, binding in shapes:
-            key = f"{kind}-{live}-{symbolic}-{n}-{k}-{stride}-{head}"
-
-            def build():
-                return self.compile_projection(
-                    weight, kind, n, k, live, symbolic, "float32" if head else "float16", stride
-                )
-
-            self.emit(
-                binding,
-                key,
-                build,
-                bind,
-                live,
-                dynamic=symbolic,
-                uses_gpu=True,
-                weight_dependent=True,
-            )
-        if dynamic and rows > 1:
-            if not hasattr(self, "bounded_projection_choices"):
-                self.bounded_projection_choices = {}
-            geom = (kind, n, k, min(rows, 128), head, stride)
-            if geom not in self.bounded_projection_choices:
-                with gpu_lock(self.lock):
-                    self.bounded_projection_choices[geom] = list(
-                        self.compile_projection(
-                            weight,
-                            kind,
-                            n,
-                            k,
-                            min(rows, 128),
-                            True,
-                            "float32" if head else "float16",
-                            stride,
-                            select_rows=True,
-                        )
-                    )
-            for suffix, config, kernel in self.bounded_projection_choices[geom]:
-                if min_row > 1 and suffix.startswith("/rows/"):
-                    lo, hi = map(int, suffix[6:].split("-"))
-                    if hi < min_row:
-                        continue
-                    lo = max(lo, min_row)
-                    suffix = f"/rows/{lo}-{hi}"
-                key = f"{kind}-bounded-{min(rows, 128)}-{n}-{k}-{stride}-{head}-" + json.dumps(
-                    config, sort_keys=True
-                )
-                self.emit(name + suffix, key, lambda kernel=kernel: kernel, bind, min(rows, 128))
-
-    def compile_projection(
-        self, weight, kind, n, k, rows, dynamic, dtype, stride=None, *, select_rows=False
-    ):
-        import torch
-        from orinfer_build.contracts.projection_policy import SPECIALIZATIONS
-        from orinfer_build.contracts.row_selection import samples
-        from orinfer_build.tuning.projection_tuning import ProjectionTuner
-
-        w = self.weights
-        actual = dict(
-            W=torch.from_numpy(w.array(weight + ".int8").copy()).cuda(),
-            WS=torch.from_numpy(w.array(weight + ".scale").copy()).cuda(),
-        )
-        identity = w.buffers[weight + ".int8"]["data"]["sha256"]
-        tuner = ProjectionTuner(self.output / "tuning", self.aot.cache.root / "tuning")
-        compile_fn = tuner.compile_choices if select_rows else tuner.compile
-        result = compile_fn(
-            kind,
-            rows,
-            n,
-            k,
-            dtype,
-            dynamic=dynamic,
-            weights=actual,
-            weight_identity=hashlib.sha256(identity.encode()).hexdigest(),
-            measure_rows=samples(rows) if dynamic and (rows >= CAPACITY or select_rows) else None,
-            objective="total_latency" if dynamic and rows >= CAPACITY else "relative_geomean",
-            output_stride=stride,
-            packed_k=0,
-            **(dict(fixed=SPECIALIZATIONS) if select_rows else {}),
-        )
-        return result if select_rows else result[0]
-
-    def convolution(self, name, bindings):
-        from kernels.cuda.operators.op08_gdn_conv_prep import gdn_conv_prep
-
-        with gpu_lock(self.lock):
-            selection = self.row_tuner.gdn_convolution()
-        for suffix, config in self.row_choices(selection, CAPACITY):
-            tile = config["tile_tokens"]
-            self.emit(
-                name + suffix,
-                f"gdn-conv-{self.hk}-{self.hv}-tile{tile}",
-                lambda tile=tile: primitive(
-                    gdn_conv_prep,
-                    1,
-                    CAPACITY,
-                    tile_tokens=tile,
-                    dynamic_tokens=True,
-                    key_heads=self.hk,
-                    value_heads=self.hv,
-                ),
-                bindings,
-            )
 
     def forward(self):
         from kernels.cuda.model import control, hyperconnection, ple, qwen4
@@ -930,8 +715,7 @@ class Builder:
         )
 
     def head(self):
-        from kernels.cuda.model import flash_control, qwen4
-        from kernels.cuda.model.greedy import greedy_merge, greedy_partials
+        from kernels.cuda.model import qwen4
         from kernels.cuda.operators.op30_activation_quantization import _compile as a8_compile
         from orinfer_build.models.qwen4 import hc
 
@@ -980,193 +764,24 @@ class Builder:
                 head=True,
                 kind="w8",
             )
-            self.emit(
-                name + "/partials",
-                f"greedy-partials-{rows}-{dynamic}",
-                lambda rows=rows, dynamic=dynamic: primitive(
-                    greedy_partials, self.v, rows, dynamic_rows=dynamic
-                ),
-                dict(
-                    Logits="HeadLogits",
-                    Values="GreedyValues",
-                    Indices="GreedyIndices",
-                    Invalid="GreedyInvalid",
-                ),
-                rows,
-                dynamic=dynamic,
-            )
-            self.emit(
-                name + "/merge",
-                f"greedy-merge-{rows}-{dynamic}",
-                lambda rows=rows, dynamic=dynamic: primitive(
-                    greedy_merge, self.v, rows, dynamic_rows=dynamic
-                ),
-                dict(
-                    Values="GreedyValues",
-                    Indices="GreedyIndices",
-                    Invalid="GreedyInvalid",
-                    Output="Pairs",
-                ),
-                rows,
-                dynamic=dynamic,
-            )
-        self.emit(
-            "select/selection",
-            "selection",
-            lambda: primitive(flash_control.selection),
-            dict(Pair="Pairs", Token="Token", Status="TokenStatus"),
-            1,
-            dynamic=False,
-        )
+            self.emit_greedy_head(name, rows, dynamic)
+        self.emit_selection()
 
-    def publish(self, engine):
-        from orinfer_build.models.sampling import append as append_sampling
-        from orinfer_build.packaging.frontend import prepare_generation_config, prepare_tokenizer
-
-        w = self.weights
-        total = w.finish()
-
-        # Copy config + tokenizer (preferring tokenizer-compat/ for Rust tokenizers compatibility)
-        compat = self.source / "tokenizer-compat"
-        for name in [
-            "LICENSE",
-            "config.json",
-            "tokenizer.json",
-            "tokenizer_config.json",
-            "chat_template.jinja",
-            "merges.txt",
-            "vocab.json",
-            "generation_config.json",
-        ]:
-            src = (compat / name) if (compat / name).is_file() else (self.source / name)
-            if src.is_file():
-                shutil.copyfile(src, self.root / name)
-        if not (self.root / "tokenizer.json").is_file():
-            prepare_tokenizer(self.source, self.root / "tokenizer.json")
-        if not (self.root / "generation_config.json").is_file():
-            prepare_generation_config(self.source, self.root / "generation_config.json")
-
-        metadata = dict(
-            schema_version=2,
-            target="sm_87",
+    def _publish_spec(self):
+        return dict(
             model="Qwen4-35B-A3B-Orinfer-E8P-Q4A8-HQ",
-            chunk_tokens=CAPACITY,
-            max_context=self.context,
-            vocab=self.v,
-            toolchain=self.aot.identity,
-            buffers=list(w.buffers.values()),
-            reset_buffers=self.reset,
-            input="Input",
-            token="Token",
-            status="TokenStatus",
-            logits="Logits",
-            position="Step",
-            weight_bytes=total,
             weight_parameters=35_000_000_000,
             weight_scope="Qwen4-35B-A3B E8P-Q4A8-HQ: 256E/top-8 E8P-Q4A8 experts + W8 dense/embed/lm_head + BF16 HC/vision + mmap NEON Walsh-128 E8P-Q4 PLE + MTP Layer 0",
-            input_assets=self.input_assets,
-            kv_cache=dict(
-                direct_prefill=True,
-                demand_mapping=True,
-                buffers=self.kv,
-                prefix_divisors=self.kv_divisors,
-                prefill_workspace=self.kv_workspace,
-            ),
-            vision=self.vision,
-            mtp=self.mtp,
-            packet_table=self.packet_spec,
-            gdn_execution=self.gdn_execution,
-            batch_layout=dict(
-                layers=self.text["layer_types"],
-                row_strides={},
-                profiles={},
-                hidden=self.h,
-                state_columns=self.state_columns,
-            ),
+            prefill_kind="qwen4_rows",
+            extra_metadata=dict(input_assets=self.input_assets),
+            extra_kv=dict(prefix_divisors=self.kv_divisors, prefill_workspace=self.kv_workspace),
+            include_choice_contracts=True,
+            prefer_compat_tokenizer=True,
         )
-        package = dict(
-            target="sm_87",
-            architecture=self.architecture,
-            compute_policy="int8_quality",
-            config_signature=config_signature(self.config),
-            prefill_profiles=[dict(tokens=CAPACITY, min_tokens=1, kind="qwen4_rows")],
-            kernels=self.aot.kernels,
-            dynamic_batch_kernels=self.aot.dynamic,
-            buffer_contracts=[
-                {k: v for k, v in b.items() if k != "data"} for b in w.buffers.values()
-            ],
-            toolchain=self.aot.identity,
-            plan_kernel_contracts=[
-                k["name"]
-                for k in self.aot.kernels
-                if "/rows/" in k["name"]
-                or "/skip/" in k["name"]
-                or "/choice/" in k["name"]
-                or k["name"].startswith("qwen4_rows/packet/")
-            ],
-        )
-        append_sampling(
-            dict(metadata=metadata, buffer_scopes=w.scopes),
-            package,
-            self.root / "cache",
-            self.output / "sampling",
-        )
-        digest = compact_package(self.root / "cache", package, self.root / "cache/packages")
-        data = dict(
-            schema_version=1,
-            architecture=self.architecture,
-            compute_policy="int8_quality",
-            execution_package=digest,
-            buffer_scopes=w.scopes,
-            frontend_assets={
-                name: file_hash(self.root / name)
-                for name in ["tokenizer.json", "chat_template.jinja", "generation_config.json"]
-                if (self.root / name).is_file()
-            },
-            metadata=metadata,
-        )
-        write_json(self.root / "cache/model.json", data)
-        result = subprocess.run(
-            [str(engine), "plan-model", str(self.root)], capture_output=True, text=True, check=False
-        )
-        if result.returncode:
-            raise ValueError(f"Native plan validation failed: {result.stderr.strip()}")
-        plan = json.loads(result.stdout)["manifest"]
-        if len(plan["kernels"]) != len(package["kernels"]) or not plan.get("sampling"):
-            raise ValueError("Native execution bindings were lost during publication")
-        if (self.root / "cache/shared-rows").exists():
-            shutil.rmtree(self.root / "cache/shared-rows")
-        write_json(
-            self.output / "result.json",
-            dict(
-                execution_package=digest,
-                weight_bytes=total,
-                kernels=len(plan["kernels"]),
-                programs=len(plan["programs"]),
-            ),
-        )
-        return digest
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    for name in ["source", "model-output", "output"]:
-        p.add_argument("--" + name, type=Path, required=True)
-    p.add_argument("--cache", type=Path, default=work_path("cache", "build", "qwen4"))
-    p.add_argument("--context", type=int, default=65536)
-    p.add_argument("--gpu-lock", type=Path, default=gpu_lock_path())
-    p.add_argument("--gpu-lock-held", action="store_true")
-    p.add_argument("--engine", type=Path, default=ROOT / "target/release/orinfer")
-    a = p.parse_args()
-    if a.source.resolve() == a.model_output.resolve():
-        p.error("Model output must differ from quantized checkpoint")
-    a.output.mkdir(parents=True, exist_ok=True)
-    with atomic_model(a.model_output) as staging:
-        b = Builder(
-            a.source, staging, a.output, a.cache, a.context, None if a.gpu_lock_held else a.gpu_lock
-        )
-        digest = b.publish(a.engine.resolve(strict=True))
-    print("COMPLETE", digest, flush=True)
+    run_builder_cli(__doc__, Builder, "qwen4", 65536)
 
 
 if __name__ == "__main__":

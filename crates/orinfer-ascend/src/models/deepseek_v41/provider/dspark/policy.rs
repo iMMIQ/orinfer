@@ -3,9 +3,6 @@ use crate::{artifact::Result, mtp::adaptive};
 use std::collections::BTreeMap;
 #[path = "cost.rs"]
 mod cost;
-#[cfg(test)]
-#[path = "profile_test.rs"]
-mod profile_test;
 pub(in crate::models::deepseek_v41::provider) use cost::{Identity, Work};
 use cost::{Model, Point, Prediction, Stage};
 

@@ -214,34 +214,6 @@ impl SplitStates {
             && self.tail.is_none_or(|s| s == CacheState::Graph)
             && self.head.is_none_or(|s| s == CacheState::Graph)
     }
-    #[cfg(test)]
-    pub(super) fn summary(&self) -> CacheState {
-        let mut min_uses = u8::MAX;
-        let mut min_consecutive = u8::MAX;
-        let mut all_graph = true;
-        for state in std::iter::once(self.trunk)
-            .chain(self.tail)
-            .chain(self.head)
-        {
-            match state {
-                CacheState::Missing => return CacheState::Missing,
-                CacheState::Graph => {}
-                CacheState::Direct { uses, consecutive } => {
-                    all_graph = false;
-                    min_uses = min_uses.min(uses);
-                    min_consecutive = min_consecutive.min(consecutive);
-                }
-            }
-        }
-        if all_graph {
-            CacheState::Graph
-        } else {
-            CacheState::Direct {
-                uses: min_uses,
-                consecutive: min_consecutive,
-            }
-        }
-    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PartAction {
@@ -1298,21 +1270,19 @@ pub(super) fn graph_launches(model: &super::Model) -> BTreeSet<WorkLaunch> {
 /// Graph nodes depend on launch extents, while tables carry owner identities,
 /// exact lengths and roles. Preserve every owner-work launch, including rank
 /// partitions and policy ranges, without specializing on its table contents.
-fn shape_key(
-    contract: &Contract,
-    layout: &Layout,
-    family: (super::PacketRole, bool, usize),
-    launches: &BTreeSet<WorkLaunch>,
-) -> Result<Key> {
-    shape_key_with_scope(contract, layout, family, launches, true)
+struct WorkRowSummary {
+    decoder_rows: Option<usize>,
+    all: Vec<usize>,
+    trunk: Vec<usize>,
+    decoder: Vec<usize>,
 }
-fn split_work_rows(
+
+fn collect_work_rows(
     contract: &Contract,
     layout: &Layout,
-    family: (super::PacketRole, bool, usize),
-    tail_family: (super::PacketRole, bool, usize),
     launches: &BTreeSet<WorkLaunch>,
-) -> Result<(Option<usize>, Vec<usize>, Vec<usize>)> {
+    mut include: impl FnMut(&WorkLaunch) -> bool,
+) -> Result<WorkRowSummary> {
     if layout.outputs.len() > contract.output_capacity() {
         return Err("Output rows exceed the published head capacity".into());
     }
@@ -1330,19 +1300,11 @@ fn split_work_rows(
         .filter(|_| layout.role == super::PacketRole::Target && !layout.decode)
         .map(|r| layout.decoder(r.keep, r.final_prompt_only))
         .transpose()?;
-    let mut partitions = BTreeMap::new();
-    let mut trunk_work = Vec::new();
-    let mut decoder_work = Vec::new();
+    let mut partitions = BTreeMap::<(bool, usize), Vec<Vec<usize>>>::new();
+    let (mut all_work, mut trunk_work, mut decoder_work) = (Vec::new(), Vec::new(), Vec::new());
+    let mut counts = Vec::with_capacity(8);
     for launch in launches {
-        let applicable = launch.family.0 == layout.decode
-            && if layout.role == super::PacketRole::Draft {
-                launch.family.1 == family.2
-            } else if launch.decoder {
-                launch.family.1 == tail_family.2
-            } else {
-                launch.family.1 == family.2
-            };
-        if launch.role != layout.role || !applicable {
+        if launch.role != layout.role || !include(launch) {
             continue;
         }
         if launch.decoder && decoder.as_ref().is_none_or(|d| d.rows.total == 0) {
@@ -1357,22 +1319,31 @@ fn split_work_rows(
             .range
             .map(|(min_rows, max_rows)| WorkRange { min_rows, max_rows });
         let max_rows = selected.rows.total.div_ceil(launch.partition);
-        let mut counts = Vec::with_capacity(launch.partition);
-        for rank in 0..launch.partition {
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                partitions.entry((launch.decoder, launch.partition, rank))
-            {
-                entry.insert(if launch.partition == 1 {
-                    selected
-                        .segments
-                        .iter()
-                        .map(|s| s.tokens)
-                        .collect::<Vec<_>>()
+        let per_rank = partitions
+            .entry((launch.decoder, launch.partition))
+            .or_insert_with(|| {
+                if launch.partition == 1 {
+                    vec![selected.segments.iter().map(|s| s.tokens).collect()]
                 } else {
-                    selected.rows.partition(launch.partition, rank)?.lengths
-                });
+                    (0..launch.partition)
+                        .map(|rank| {
+                            selected
+                                .rows
+                                .partition(launch.partition, rank)
+                                .map(|p| p.lengths)
+                        })
+                        .collect::<Result<Vec<_>>>()
+                        .unwrap_or_default()
+                }
+            });
+        if per_rank.len() != launch.partition {
+            // Re-run to surface exact partition error.
+            for rank in 0..launch.partition {
+                selected.rows.partition(launch.partition, rank)?;
             }
-            let lengths = &partitions[&(launch.decoder, launch.partition, rank)];
+        }
+        counts.clear();
+        for lengths in per_rank.iter() {
             let count = lengths.iter().copied().try_fold(0usize, |sum, tokens| {
                 sum.checked_add(work_blocks(tokens, &launch.grid, range.as_ref())?)
                     .ok_or_else(|| "Owner work extent overflow".to_string())
@@ -1384,10 +1355,11 @@ fn split_work_rows(
         }
         let uniform_worst = (padded == WorkPad::Bucketed && launch.partition > 1)
             .then(|| counts.iter().copied().max().unwrap_or(0));
-        for count in counts {
+        for &count in &counts {
             let eff = uniform_worst.unwrap_or(count);
             let rows =
                 work_capacity_bounded(eff, padded, max_rows, &launch.grid, range.as_ref())? / 2;
+            all_work.push(rows);
             if launch.decoder {
                 decoder_work.push(rows);
             } else {
@@ -1395,11 +1367,41 @@ fn split_work_rows(
             }
         }
     }
-    Ok((
-        decoder.as_ref().map(|d| d.rows.total),
-        trunk_work,
-        decoder_work,
-    ))
+    Ok(WorkRowSummary {
+        decoder_rows: decoder.as_ref().map(|d| d.rows.total),
+        all: all_work,
+        trunk: trunk_work,
+        decoder: decoder_work,
+    })
+}
+
+fn shape_key(
+    contract: &Contract,
+    layout: &Layout,
+    family: (super::PacketRole, bool, usize),
+    launches: &BTreeSet<WorkLaunch>,
+) -> Result<Key> {
+    shape_key_with_scope(contract, layout, family, launches, true)
+}
+
+fn split_work_rows(
+    contract: &Contract,
+    layout: &Layout,
+    family: (super::PacketRole, bool, usize),
+    tail_family: (super::PacketRole, bool, usize),
+    launches: &BTreeSet<WorkLaunch>,
+) -> Result<(Option<usize>, Vec<usize>, Vec<usize>)> {
+    let summary = collect_work_rows(contract, layout, launches, |launch| {
+        launch.family.0 == layout.decode
+            && if layout.role == super::PacketRole::Draft {
+                launch.family.1 == family.2
+            } else if launch.decoder {
+                launch.family.1 == tail_family.2
+            } else {
+                launch.family.1 == family.2
+            }
+    })?;
+    Ok((summary.decoder_rows, summary.trunk, summary.decoder))
 }
 
 fn shape_key_with_scope(
@@ -1409,101 +1411,21 @@ fn shape_key_with_scope(
     launches: &BTreeSet<WorkLaunch>,
     exact_family: bool,
 ) -> Result<Key> {
-    if layout.outputs.len() > contract.output_capacity() {
-        return Err("Output rows exceed the published head capacity".into());
-    }
-    let work_layout;
-    let layout = if layout.work_shape.is_some() {
-        work_layout = layout.work_layout()?;
-        &work_layout
-    } else {
-        layout
-    };
-    let padded = work_pad(layout);
-    let decoder = contract
-        .decoder_replay
-        .as_ref()
-        .filter(|_| layout.role == super::PacketRole::Target && !layout.decode)
-        .map(|r| layout.decoder(r.keep, r.final_prompt_only))
-        .transpose()?;
-    type PartitionEntry = ((bool, usize), Vec<Vec<usize>>);
-    let mut partitions_1: [Option<Vec<usize>>; 2] = [None, None];
-    let mut partitions_n: Vec<PartitionEntry> = Vec::with_capacity(4);
-    let mut counts = Vec::with_capacity(8);
-    let mut work_rows = Vec::with_capacity(launches.len() * 2);
-    for launch in launches {
-        let applicable = launch.family.0 == layout.decode
-            && if layout.role == super::PacketRole::Draft {
-                launch.family.1 == family.2
-            } else {
-                (launch.family.1..=launch.family.2).contains(&layout.rows.total)
-            };
-        if launch.role != layout.role || exact_family && !applicable {
-            continue;
-        }
-        if launch.decoder && decoder.as_ref().is_none_or(|d| d.rows.total == 0) {
-            continue;
-        }
-        let selected = if launch.decoder {
-            decoder.as_ref().ok_or("Missing decoder work layout")?
-        } else {
-            layout
-        };
-        let range = launch
-            .range
-            .map(|(min_rows, max_rows)| WorkRange { min_rows, max_rows });
-        let max_rows = selected.rows.total.div_ceil(launch.partition);
-        counts.clear();
-        if launch.partition == 1 {
-            let slot = usize::from(launch.decoder);
-            let lengths = partitions_1[slot]
-                .get_or_insert_with(|| selected.segments.iter().map(|s| s.tokens).collect());
-            let count = lengths.iter().copied().try_fold(0usize, |sum, tokens| {
-                sum.checked_add(work_blocks(tokens, &launch.grid, range.as_ref())?)
-                    .ok_or_else(|| "Owner work extent overflow".to_string())
-            })?;
-            if count > 8192 {
-                return Err("Owner work table exceeds its capacity".into());
-            }
-            counts.push(count);
-        } else {
-            let key = (launch.decoder, launch.partition);
-            let pos = if let Some(idx) = partitions_n.iter().position(|(k, _)| *k == key) {
-                idx
-            } else {
-                let mut per_rank = Vec::with_capacity(launch.partition);
-                for rank in 0..launch.partition {
-                    per_rank.push(selected.rows.partition(launch.partition, rank)?.lengths);
-                }
-                partitions_n.push((key, per_rank));
-                partitions_n.len() - 1
-            };
-            for lengths in &partitions_n[pos].1 {
-                let count = lengths.iter().copied().try_fold(0usize, |sum, tokens| {
-                    sum.checked_add(work_blocks(tokens, &launch.grid, range.as_ref())?)
-                        .ok_or_else(|| "Owner work extent overflow".to_string())
-                })?;
-                if count > 8192 {
-                    return Err("Owner work table exceeds its capacity".into());
-                }
-                counts.push(count);
-            }
-        }
-        let uniform_worst = (padded == WorkPad::Bucketed && launch.partition > 1)
-            .then(|| counts.iter().copied().max().unwrap_or(0));
-        for &count in &counts {
-            let eff = uniform_worst.unwrap_or(count);
-            work_rows.push(
-                work_capacity_bounded(eff, padded, max_rows, &launch.grid, range.as_ref())? / 2,
-            );
-        }
-    }
+    let summary = collect_work_rows(contract, layout, launches, |launch| {
+        !exact_family
+            || (launch.family.0 == layout.decode
+                && if layout.role == super::PacketRole::Draft {
+                    launch.family.1 == family.2
+                } else {
+                    (launch.family.1..=launch.family.2).contains(&layout.rows.total)
+                })
+    })?;
     Ok(Key {
         family,
         rows: layout.rows.total,
-        decoder_rows: decoder.as_ref().map(|d| d.rows.total),
+        decoder_rows: summary.decoder_rows,
         outputs: layout.outputs.len(),
-        work_rows,
+        work_rows: summary.all,
     })
 }
 pub(super) fn resident_work_rows(
@@ -1749,14 +1671,6 @@ impl Worker {
         });
         Ok(SplitStates::monolithic(state))
     }
-    #[cfg(test)]
-    pub(super) fn batch_cached(&self, layout: &Layout) -> Result<CacheState> {
-        Ok(self.batch_split_cached(layout)?.summary())
-    }
-    #[cfg(test)]
-    pub(super) fn invalidate_batch(&mut self, layout: &Layout) -> Result<()> {
-        self.invalidate_parts(layout, true, true, true)
-    }
     pub(super) fn invalidate_parts(
         &mut self,
         layout: &Layout,
@@ -1812,26 +1726,6 @@ impl Worker {
             &protected,
         )
     }
-    #[cfg(test)]
-    pub(super) fn prepare_batch(&mut self, layout: &Layout, capture: bool) -> Result<()> {
-        let states = self.batch_split_cached(layout)?;
-        let action = |state: CacheState| PartAction {
-            invalidate: false,
-            prepare: match state {
-                CacheState::Missing => Some(capture),
-                CacheState::Direct { .. } if capture => Some(true),
-                _ => None,
-            },
-        };
-        self.prepare_parts(
-            layout,
-            SplitPlan {
-                trunk: action(states.trunk),
-                tail: states.tail.map(action),
-                head: states.head.map(action),
-            },
-        )
-    }
     pub(super) fn prepare_parts(&mut self, layout: &Layout, plan: SplitPlan) -> Result<()> {
         let split = self.batch_runtime()?.split_keys(layout)?;
         if let Some(split) = split {
@@ -1868,16 +1762,10 @@ impl Worker {
             )?;
             let reserve_s = started.elapsed().as_secs_f64();
             let packet_started = std::time::Instant::now();
-            let packet = self
-                .packet_templates
-                .iter()
-                .find(|p| {
-                    p.role == layout.role
-                        && p.batch_decode == layout.decode
-                        && p.min_rows == key.family.2
-                })
-                .cloned()
-                .ok_or("Missing batch family")?;
+            let packet = self.find_packet_template(
+                (layout.role, layout.decode, key.family.2),
+                "Missing batch family",
+            )?;
             let packet_s = packet_started.elapsed().as_secs_f64();
             let guard_started = std::time::Instant::now();
             let mut tables_s = 0.;
@@ -2017,31 +1905,15 @@ impl Worker {
                     min_idle_owners: 0,
                 },
             )?;
-            let packet = self
-                .packet_templates
-                .iter()
-                .find(|p| {
-                    p.role == layout.role
-                        && p.batch_decode == layout.decode
-                        && p.min_rows == split.family.2
-                })
-                .cloned()
-                .ok_or("Missing batch family")?;
+            let packet = self.find_packet_template(
+                (layout.role, layout.decode, split.family.2),
+                "Missing batch family",
+            )?;
             let tail_packet = split
                 .tail
                 .as_ref()
                 .filter(|k| k.family != split.family)
-                .map(|k| {
-                    self.packet_templates
-                        .iter()
-                        .find(|p| {
-                            p.role == k.family.0
-                                && p.batch_decode == k.family.1
-                                && p.min_rows == k.family.2
-                        })
-                        .cloned()
-                        .ok_or_else(|| "Missing tail batch family".to_string())
-                })
+                .map(|k| self.find_packet_template(k.family, "Missing tail batch family"))
                 .transpose()?;
             if layout.rows.total > packet.rows {
                 return Err("Batch exceeds its family row capacity".into());
@@ -2064,94 +1936,69 @@ impl Worker {
             let base = self.package.clone();
             if let Some(capture) = need_trunk {
                 let prev = self.batch_runtime()?.trunk_cache.get(&split.trunk).cloned();
-                let steps = if let Some(prev) = prev {
-                    self.capture_steps(&prev.steps)?
-                } else {
-                    self.compile_bound(
-                        &packet.body[..split_idx],
-                        &base,
-                        self.snapshots,
-                        (packet.rows, layout.rows.total),
-                        Some(layout),
-                        capture,
-                    )?
-                };
-                self.batch_runtime_mut()?.trunk_cache.insert(
-                    split.trunk.clone(),
-                    Rc::new(SubProgram {
-                        steps,
-                        captured: capture,
-                        direct_uses: std::cell::Cell::new(0),
-                    }),
-                );
+                let program = self.build_subprogram(
+                    prev.as_deref(),
+                    &packet.body[..split_idx],
+                    &base,
+                    self.snapshots,
+                    (packet.rows, layout.rows.total),
+                    layout,
+                    capture,
+                )?;
+                self.batch_runtime_mut()?
+                    .trunk_cache
+                    .insert(split.trunk.clone(), program);
             }
             if let (Some(tail_key), Some(capture)) = (&split.tail, need_tail) {
                 let prev = self.batch_runtime()?.tail_cache.get(tail_key).cloned();
-                let steps = if let Some(prev) = prev {
-                    self.capture_steps(&prev.steps)?
+                let spliced;
+                let instructions: &[Instruction] = if prev.is_some() {
+                    &[]
                 } else if let Some(tp) = &tail_packet {
                     let tail_boundary = self.batch_runtime()?.tables[&tail_key.family]
                         .decoder_boundary
                         .ok_or("Missing tail decoder boundary index")?;
                     let prepare_len = trunk_boundary - split_idx;
-                    let mut spliced =
-                        Vec::with_capacity(prepare_len + (tp.body.len() - tail_boundary));
-                    spliced.extend_from_slice(&packet.body[split_idx..trunk_boundary]);
+                    let mut buf = Vec::with_capacity(prepare_len + (tp.body.len() - tail_boundary));
+                    buf.extend_from_slice(&packet.body[split_idx..trunk_boundary]);
                     let mut dr = tp.body[tail_boundary].clone();
                     if let Instruction::DecoderRows { prepare, .. } = &mut dr {
                         *prepare = prepare_len;
                     }
-                    spliced.push(dr);
-                    spliced.extend_from_slice(&tp.body[tail_boundary + 1..]);
-                    self.compile_bound(
-                        &spliced,
-                        &base,
-                        self.snapshots,
-                        (packet.rows, layout.rows.total),
-                        Some(layout),
-                        capture,
-                    )?
+                    buf.push(dr);
+                    buf.extend_from_slice(&tp.body[tail_boundary + 1..]);
+                    spliced = buf;
+                    &spliced
                 } else {
-                    self.compile_bound(
-                        &packet.body[split_idx..],
-                        &base,
-                        self.snapshots,
-                        (packet.rows, layout.rows.total),
-                        Some(layout),
-                        capture,
-                    )?
+                    &packet.body[split_idx..]
                 };
-                self.batch_runtime_mut()?.tail_cache.insert(
-                    tail_key.clone(),
-                    Rc::new(SubProgram {
-                        steps,
-                        captured: capture,
-                        direct_uses: std::cell::Cell::new(0),
-                    }),
-                );
+                let program = self.build_subprogram(
+                    prev.as_deref(),
+                    instructions,
+                    &base,
+                    self.snapshots,
+                    (packet.rows, layout.rows.total),
+                    layout,
+                    capture,
+                )?;
+                self.batch_runtime_mut()?
+                    .tail_cache
+                    .insert(tail_key.clone(), program);
             }
             if let (Some(head_key), Some(capture)) = (&split.head, need_head) {
                 let prev = self.batch_runtime()?.head_cache.get(head_key).cloned();
-                let steps = if let Some(prev) = prev {
-                    self.capture_steps(&prev.steps)?
-                } else {
-                    self.compile_bound(
-                        &packet.head,
-                        &base,
-                        false,
-                        (packet.rows, layout.rows.total),
-                        Some(layout),
-                        capture,
-                    )?
-                };
-                self.batch_runtime_mut()?.head_cache.insert(
-                    head_key.clone(),
-                    Rc::new(SubProgram {
-                        steps,
-                        captured: capture,
-                        direct_uses: std::cell::Cell::new(0),
-                    }),
-                );
+                let program = self.build_subprogram(
+                    prev.as_deref(),
+                    &packet.head,
+                    &base,
+                    false,
+                    (packet.rows, layout.rows.total),
+                    layout,
+                    capture,
+                )?;
+                self.batch_runtime_mut()?
+                    .head_cache
+                    .insert(head_key.clone(), program);
             }
             if self.rank == 0 && super::diag().batch_profile {
                 super::log_async(format!(
@@ -2188,6 +2035,39 @@ impl Worker {
         });
         self.w4.retain(|_, w| w.strong_count() > 0);
         Ok(())
+    }
+    fn find_packet_template(
+        &self,
+        family: (super::PacketRole, bool, usize),
+        error: &str,
+    ) -> Result<Rc<super::Packet>> {
+        self.packet_templates
+            .iter()
+            .find(|p| p.role == family.0 && p.batch_decode == family.1 && p.min_rows == family.2)
+            .cloned()
+            .ok_or_else(|| error.into())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn build_subprogram(
+        &mut self,
+        prev: Option<&SubProgram>,
+        instructions: &[Instruction],
+        base: &std::path::Path,
+        snapshots: bool,
+        extent: (usize, usize),
+        layout: &Layout,
+        capture: bool,
+    ) -> Result<Rc<SubProgram>> {
+        let steps = if let Some(prev) = prev {
+            self.capture_steps(&prev.steps)?
+        } else {
+            self.compile_bound(instructions, base, snapshots, extent, Some(layout), capture)?
+        };
+        Ok(Rc::new(SubProgram {
+            steps,
+            captured: capture,
+            direct_uses: std::cell::Cell::new(0),
+        }))
     }
     fn update_batch_tables(
         &mut self,

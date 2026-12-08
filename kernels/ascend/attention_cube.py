@@ -109,32 +109,6 @@ def softmax_row(
     T.copy(p, probabilities[row, head, :])
 
 
-@T.macro
-def softmax_head_tile(
-    scores,
-    sink,
-    probabilities,
-    row,
-    head,
-    x,
-    mask,
-    maximum,
-    denominator,
-    sink_value,
-    p,
-    expanded,
-    selected,
-    dimension,
-    head_tile,
-):
-    T.copy(scores[row, head : head + head_tile, :], x)
-    T.copy(sink[head : head + head_tile], sink_value[:, 0])
-    softmax_values(
-        x, mask, maximum, denominator, sink_value, p, selected, dimension, head_tile, expanded
-    )
-    T.copy(p, probabilities[row, head : head + head_tile, :])
-
-
 def softmax(rows, heads, selected, dimension=512):
     if not 0 < heads <= 64 or selected % 64:
         raise ValueError("Cube softmax requires H<=64 and S%64=0")

@@ -11,40 +11,6 @@ use std::collections::{BTreeMap, BTreeSet};
 const RESIDUAL: &str = "FlashMixedResidual";
 const HEAD_RESIDUAL: &str = "FlashMixedHeadResidual";
 
-pub(super) fn register(m: &mut Manifest) -> Result<()> {
-    let layout = m.batch_layout.as_ref().ok_or("Missing Flash layout")?;
-    if layout.profiles.is_empty() {
-        if !m.prefill_batch_profiles.is_empty() {
-            return Err("Incomplete Flash mixed batch layout".into());
-        }
-        return Ok(());
-    }
-    let shapes_valid = matches!(layout.segment_tokens, 512 | 1024)
-        && layout.profiles.keys().copied().collect::<Vec<_>>() == [layout.segment_tokens]
-        && m.prefill_batch_profiles
-            .iter()
-            .map(|p| p.tokens)
-            .collect::<Vec<_>>()
-            == [1024];
-    if !shapes_valid
-        || layout.profiles.values().any(|v| v != "flash_recurrent")
-        || m.prefill_batch_profiles
-            .iter()
-            .any(|p| !matches!(p.kind.as_str(), "flash_mixed" | "flash_mixed_grouped"))
-        || m.prefill_batch_profiles
-            .windows(2)
-            .any(|p| p[0].kind != p[1].kind)
-        || m.buffers
-            .iter()
-            .find(|b| b.name == RESIDUAL)
-            .is_none_or(|b| b.data.is_some() || b.bytes().ok() != Some(1024 * 20480))
-    {
-        return Err("Invalid Flash mixed causal/row layout".into());
-    }
-    super::causal_rows::register(m);
-    Ok(())
-}
-
 pub(super) fn validate_segments(
     m: &Manifest,
     segments: &[BatchSegment],
@@ -230,8 +196,8 @@ fn plan_kind(
             m.mtp
                 .as_ref()
                 .and_then(|spec| spec.verification_plans.iter().find(|p| p.accepts(s.tokens)))
-                .map_or(super::plan::arena_width(s.tokens), |p| {
-                    super::plan::arena_width(p.tokens)
+                .map_or(super::arena_width(s.tokens), |p| {
+                    super::arena_width(p.tokens)
                 })
         } else if m
             .batch_layout
@@ -242,7 +208,7 @@ fn plan_kind(
         {
             4096
         } else {
-            super::plan::arena_width(s.tokens)
+            super::arena_width(s.tokens)
         };
         let program = if verified(s) {
             m.mtp
@@ -324,14 +290,14 @@ fn plan_kind(
     }
 
     let append_body = |out: &mut Vec<Invocation>, program: &str| -> Result<()> {
-        super::rows::append(m, out, program, rows.total, None, &empty)
+        crate::packet::append(m, out, program, rows.total, None, &empty)
     };
     append_body(&mut out, &format!("{prefix}/begin"))?;
     for layer in 0..48 {
         if layer == 1 {
             append_body(&mut out, &format!("{prefix}/layer1/ple"))?;
             for (s, (_, _, views)) in segments.iter().zip(&starts) {
-                super::rows::append(
+                crate::packet::append(
                     m,
                     &mut out,
                     &format!(
@@ -443,7 +409,7 @@ fn plan_kind(
         }
         out.push(invocation);
         if m.mtp.is_some() {
-            super::rows::append(
+            crate::packet::append(
                 m,
                 &mut out,
                 &format!(
@@ -486,7 +452,7 @@ fn plan_kind(
             offset: 0,
         },
     )]);
-    super::rows::append(m, &mut out, "flash_decode/head", head_used, None, &views)?;
+    crate::packet::append(m, &mut out, "flash_decode/head", head_used, None, &views)?;
 
     let logits = "FlashDecode_Logits".to_owned();
     let selected = "FlashDecode_Selected".to_owned();

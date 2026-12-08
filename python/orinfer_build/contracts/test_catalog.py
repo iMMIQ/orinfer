@@ -198,7 +198,7 @@ class CatalogTests(unittest.TestCase):
             package = seal(self.package(), after)
             self.assertEqual(original.read_bytes(), b"immutable original")
             self.assertFalse(os.path.samefile(original, replacement))
-            self.assertEqual(package["schema_version"], 2)
+            self.assertEqual(package["schema_version"], 3)
             self.assertEqual(
                 package["bindings"], dict(file="bindings.json", sha256=file_hash(replacement))
             )

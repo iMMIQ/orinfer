@@ -1,6 +1,11 @@
 //! Bounded CPU E8P embedding/PLE lookup. History comes from the request owner;
 //! immutable decoded rows are shared, never mutable n-gram state.
-use crate::artifact::Result;
+use crate::{
+    artifact::Result,
+    cpu_lookup::{
+        WorkerPool, build_e8p_grid, extend_u16_le, history_tail, lock_unpoisoned, sha256_reader,
+    },
+};
 use half::f16;
 use memmap2::MmapOptions;
 use safetensors::{Dtype, SafeTensors};
@@ -10,13 +15,9 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     fs::File,
-    io::Read,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
     thread::JoinHandle,
 };
 
@@ -220,240 +221,55 @@ struct LookupData {
     ple: Vec<Source>,
 }
 
-struct ActiveJob {
-    keys: Vec<DecodeTask>,
-    chunk: usize,
-    next: AtomicUsize,
-    done_mu: Mutex<JobCollector>,
-    done_cv: Condvar,
-}
-
-struct JobCollector {
-    decoded: Vec<Option<Vec<u16>>>,
-    error: Option<String>,
-    workers_done: usize,
-}
-
-#[derive(Default)]
-struct PoolState {
-    job_id: u64,
-    job: Option<Arc<ActiveJob>>,
-    shutdown: bool,
-}
-
-fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn wait_unpoisoned<'a, T>(
-    cv: &Condvar,
-    guard: std::sync::MutexGuard<'a, T>,
-) -> std::sync::MutexGuard<'a, T> {
-    cv.wait(guard).unwrap_or_else(|e| e.into_inner())
-}
-
-/// Persistent worker pool for decoding large cold prefill batches without
-/// spawning fresh OS threads on every packet.
 struct RowPool {
     data: Arc<LookupData>,
-    run_lock: Mutex<()>,
-    state: Arc<(Mutex<PoolState>, Condvar)>,
-    handles: Mutex<Vec<JoinHandle<()>>>,
+    workers: WorkerPool,
 }
 
 impl RowPool {
     fn new(data: Arc<LookupData>) -> Self {
         Self {
             data,
-            run_lock: Mutex::new(()),
-            state: Arc::new((Mutex::new(PoolState::default()), Condvar::new())),
-            handles: Mutex::new(Vec::new()),
+            workers: WorkerPool::new("flash-row", 1, 11),
         }
     }
 
-    fn decode_sequential(&self, keys: &[DecodeTask]) -> Result<Vec<Vec<u16>>> {
-        let mut decoded = Vec::with_capacity(keys.len());
-        for &(is_ple, shard, row) in keys {
-            decoded.push(if is_ple {
-                decode_row(&self.data.ple, &self.data.tables, shard, row)?
-            } else {
-                decode_row(&self.data.embedding, &self.data.tables, shard, row)?
-            });
-        }
-        Ok(decoded)
-    }
-
-    fn ensure_workers(&self) -> usize {
-        let mut handles = lock_unpoisoned(&self.handles);
-        if handles.is_empty() {
-            let count = std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .saturating_sub(1)
-                .min(11);
-            for index in 0..count {
-                let data = Arc::clone(&self.data);
-                let state = Arc::clone(&self.state);
-                if let Ok(handle) = std::thread::Builder::new()
-                    .name(format!("flash-row-{index}"))
-                    .spawn(move || {
-                        let mut seen = 0u64;
-                        loop {
-                            let job = {
-                                let (lock, cv) = &*state;
-                                let mut guard = lock_unpoisoned(lock);
-                                while !guard.shutdown && guard.job_id == seen {
-                                    guard = wait_unpoisoned(cv, guard);
-                                }
-                                if guard.shutdown {
-                                    return;
-                                }
-                                seen = guard.job_id;
-                                guard.job.clone()
-                            };
-                            let Some(job) = job else {
-                                continue;
-                            };
-                            let outcome =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    Self::drain_job(&data, &job)
-                                }));
-                            let mut collector = lock_unpoisoned(&job.done_mu);
-                            match outcome {
-                                Ok((local, error)) => {
-                                    if collector.error.is_none() {
-                                        if let Some(err) = error {
-                                            collector.error = Some(err);
-                                        } else {
-                                            for (idx, row) in local {
-                                                collector.decoded[idx] = Some(row);
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(_) => {
-                                    job.next.store(job.keys.len(), Ordering::Relaxed);
-                                    if collector.error.is_none() {
-                                        collector.error = Some("Row decode worker panicked".into());
-                                    }
-                                }
-                            }
-                            collector.workers_done += 1;
-                            job.done_cv.notify_one();
-                        }
-                    })
-                {
-                    handles.push(handle);
-                }
-            }
-        }
-        handles.len()
-    }
-
-    fn drain_job(data: &LookupData, job: &ActiveJob) -> (Vec<(usize, Vec<u16>)>, Option<String>) {
-        let mut local = Vec::new();
-        let total = job.keys.len();
-        loop {
-            let start = job.next.fetch_add(job.chunk, Ordering::Relaxed);
-            if start >= total {
-                break;
-            }
-            let end = (start + job.chunk).min(total);
-            for idx in start..end {
-                let (is_ple, shard, row) = job.keys[idx];
-                let res = if is_ple {
-                    decode_row(&data.ple, &data.tables, shard, row)
-                } else {
-                    decode_row(&data.embedding, &data.tables, shard, row)
-                };
-                match res {
-                    Ok(values) => local.push((idx, values)),
-                    Err(err) => {
-                        job.next.store(total, Ordering::Relaxed);
-                        return (local, Some(err));
-                    }
-                }
-            }
-        }
-        (local, None)
+    fn decode_one(&self, (is_ple, shard, row): DecodeTask) -> Result<Vec<u16>> {
+        let sources = if is_ple {
+            &self.data.ple
+        } else {
+            &self.data.embedding
+        };
+        decode_row(sources, &self.data.tables, shard, row)
     }
 
     fn decode(&self, keys: Vec<DecodeTask>) -> Result<Vec<Vec<u16>>> {
         let total = keys.len();
         if total < PARALLEL_DECODE_THRESHOLD {
-            return self.decode_sequential(&keys);
+            return keys.into_iter().map(|t| self.decode_one(t)).collect();
         }
-        let _run = lock_unpoisoned(&self.run_lock);
-        let workers = self.ensure_workers();
-        if workers == 0 {
-            return self.decode_sequential(&keys);
-        }
-        let chunk = (total / ((workers + 1) * 4)).clamp(1, 16);
-        let job = Arc::new(ActiveJob {
-            keys,
-            chunk,
-            next: AtomicUsize::new(0),
-            done_mu: Mutex::new(JobCollector {
-                decoded: vec![None; total],
-                error: None,
-                workers_done: 0,
-            }),
-            done_cv: Condvar::new(),
-        });
-        struct ClearJob<'a>(&'a Mutex<PoolState>);
-        impl Drop for ClearJob<'_> {
-            fn drop(&mut self) {
-                lock_unpoisoned(self.0).job = None;
-            }
-        }
-        {
-            let (lock, cv) = &*self.state;
-            let mut guard = lock_unpoisoned(lock);
-            guard.job = Some(Arc::clone(&job));
-            guard.job_id += 1;
-            cv.notify_all();
-        }
-        let _clear = ClearJob(&self.state.0);
-        let caller_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            Self::drain_job(&self.data, &job)
-        }));
-        let (local, local_err) = match caller_outcome {
-            Ok(res) => res,
-            Err(_) => {
-                job.next.store(total, Ordering::Relaxed);
-                (Vec::new(), Some("Row decode worker panicked".into()))
-            }
-        };
-        let mut collector = lock_unpoisoned(&job.done_mu);
-        while collector.workers_done < workers {
-            collector = wait_unpoisoned(&job.done_cv, collector);
-        }
-        if let Some(err) = local_err.or_else(|| collector.error.take()) {
-            return Err(err);
-        }
-        for (idx, row) in local {
-            collector.decoded[idx] = Some(row);
-        }
-        Ok(collector
-            .decoded
-            .drain(..)
+        let mut decoded: Vec<Option<Vec<u16>>> = vec![None; total];
+        let out_base = decoded.as_mut_ptr() as usize;
+        self.workers.run_ranges(
+            total,
+            |workers| (total / ((workers + 1) * 4)).clamp(1, 16),
+            |range| {
+                let base = out_base as *mut Option<Vec<u16>>;
+                for idx in range {
+                    let row = self.decode_one(keys[idx])?;
+                    // SAFETY: `WorkerPool::run_ranges` assigns disjoint index ranges and
+                    // joins all workers before `decoded` is read.
+                    unsafe {
+                        *base.add(idx) = Some(row);
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(decoded
+            .into_iter()
             .map(|row| row.expect("every missing row was decoded"))
             .collect())
-    }
-}
-
-impl Drop for RowPool {
-    fn drop(&mut self) {
-        let _run = lock_unpoisoned(&self.run_lock);
-        {
-            let (lock, cv) = &*self.state;
-            let mut guard = lock_unpoisoned(lock);
-            guard.shutdown = true;
-            guard.job = None;
-            cv.notify_all();
-        }
-        for handle in lock_unpoisoned(&self.handles).drain(..) {
-            let _ = handle.join();
-        }
     }
 }
 
@@ -475,10 +291,6 @@ struct Pending {
     history: Vec<u32>,
     capacity: usize,
     task: JoinHandle<Result<Uploads>>,
-}
-
-fn history_tail(history: &[u32]) -> &[u32] {
-    &history[history.len().saturating_sub(2)..]
 }
 
 impl Inputs {
@@ -590,18 +402,6 @@ fn path(root: &Path, name: &str) -> Result<PathBuf> {
     }
     Ok(file)
 }
-fn digest(file: &mut File) -> Result<String> {
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0u8; 1024 * 1024];
-    loop {
-        let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-    }
-    Ok(hex::encode(hash.finalize()))
-}
 
 fn validate_rows(file: &mut File, part: &Part, width: usize, verify_weights: bool) -> Result<()> {
     if !crate::artifact::is_sha256_hex(&part.sha256.to_ascii_lowercase()) {
@@ -633,7 +433,7 @@ fn validate_rows(file: &mut File, part: &Part, width: usize, verify_weights: boo
         return Err("CPU row safetensors dtype, shape or offset mismatch".into());
     }
     drop(mapping);
-    if verify_weights && digest(file)? != part.sha256 {
+    if verify_weights && sha256_reader(file)? != part.sha256 {
         return Err("CPU row shard hash mismatch".into());
     }
     Ok(())
@@ -679,18 +479,7 @@ impl Lookup {
             {
                 return Err("Invalid E8P book or rotation".into());
             }
-            let bit = [0, 4, 1, 5, 2, 6, 3, 7];
-            let values = (0..65536u32)
-                .map(|code| {
-                    let parity = (code & 255).count_ones() & 1;
-                    let signs = (code & 255) ^ parity;
-                    std::array::from_fn(|j| {
-                        let base = book.table[((code >> 8) * 8) as usize + j] as i16;
-                        (base * if (signs >> bit[j]) & 1 == 0 { 1 } else { -1 }
-                            + if parity == 0 { 1 } else { -1 }) as i8
-                    })
-                })
-                .collect();
+            let values = build_e8p_grid(&book.table)?;
             tables.push(Table {
                 values,
                 signs: book.signs.clone(),
@@ -830,38 +619,46 @@ impl Lookup {
                 .collect();
             let decoded = self.pool.decode(tasks)?;
             let mut iter = decoded.into_iter();
-            if !emb_need.is_empty() {
-                let mut freshly = HashMap::with_capacity(emb_need.len());
+            let fill = |cache: &Mutex<Cache>,
+                        need: &[RowKey],
+                        keys: &[RowKey],
+                        resolved: &mut [Option<Row>],
+                        iter: &mut std::vec::IntoIter<Vec<u16>>,
+                        budget: usize| {
+                if need.is_empty() {
+                    return;
+                }
+                let mut freshly = HashMap::with_capacity(need.len());
                 {
-                    let mut cache = lock_unpoisoned(&self.embedding_cache);
-                    for &key in &emb_need {
-                        let row = Arc::new(iter.next().expect("decoded embedding row"));
-                        cache.put(key, Arc::clone(&row), EMBEDDING_CACHE_BUDGET);
+                    let mut cache = lock_unpoisoned(cache);
+                    for &key in need {
+                        let row = Arc::new(iter.next().expect("decoded row"));
+                        cache.put(key, Arc::clone(&row), budget);
                         freshly.insert(key, row);
                     }
                 }
-                for (slot, &key) in emb_resolved.iter_mut().zip(&emb_keys) {
+                for (slot, &key) in resolved.iter_mut().zip(keys) {
                     if slot.is_none() {
                         *slot = Some(Arc::clone(&freshly[&key]));
                     }
                 }
-            }
-            if !ple_need.is_empty() {
-                let mut freshly = HashMap::with_capacity(ple_need.len());
-                {
-                    let mut cache = lock_unpoisoned(&self.ple_cache);
-                    for &key in &ple_need {
-                        let row = Arc::new(iter.next().expect("decoded PLE row"));
-                        cache.put(key, Arc::clone(&row), PLE_CACHE_BUDGET);
-                        freshly.insert(key, row);
-                    }
-                }
-                for (slot, &key) in ple_resolved.iter_mut().zip(&ple_keys) {
-                    if slot.is_none() {
-                        *slot = Some(Arc::clone(&freshly[&key]));
-                    }
-                }
-            }
+            };
+            fill(
+                &self.embedding_cache,
+                &emb_need,
+                &emb_keys,
+                &mut emb_resolved,
+                &mut iter,
+                EMBEDDING_CACHE_BUDGET,
+            );
+            fill(
+                &self.ple_cache,
+                &ple_need,
+                &ple_keys,
+                &mut ple_resolved,
+                &mut iter,
+                PLE_CACHE_BUDGET,
+            );
         }
         Ok((
             emb_resolved
@@ -874,22 +671,20 @@ impl Lookup {
                 .collect(),
         ))
     }
-    pub(super) fn prepare_for(
+    fn collect_rows(
         &self,
-        program: &str,
         tokens: &[u32],
         history: &[u32],
         capacity: usize,
-    ) -> Result<Vec<(String, Vec<u8>)>> {
-        let draft = program.starts_with("mtp_warm") || program == "mtp_draft";
-        if !draft && program != "target" {
-            return Err("Unknown Flash input program".into());
-        }
+        exact_draft: bool,
+        embedding_rows: &mut Vec<usize>,
+        mut ple_rows: Option<&mut Vec<usize>>,
+    ) -> Result<()> {
         let assets = &self.data.assets;
         if tokens.is_empty()
             || tokens.len() > capacity
             || !(1..=4096).contains(&capacity)
-            || (draft && program != "mtp_warm" && capacity != tokens.len())
+            || (exact_draft && capacity != tokens.len())
             || tokens
                 .iter()
                 .chain(history)
@@ -905,14 +700,11 @@ impl Lookup {
             .copied()
             .collect();
         previous.reverse();
-        let mut embedding_rows: Vec<usize> = Vec::with_capacity(tokens.len());
-        let mut ple_rows: Vec<usize> =
-            Vec::with_capacity(if draft { 0 } else { tokens.len() * 16 });
         for &token in tokens {
             embedding_rows.push(token as usize);
-            if draft {
+            let Some(ple_rows) = ple_rows.as_deref_mut() else {
                 continue;
-            }
+            };
             let mut mixed = token as u64 * assets.multipliers[0];
             for shift in 1..=2 {
                 let prior = previous
@@ -934,27 +726,39 @@ impl Lookup {
                 }
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn prepare_for(
+        &self,
+        program: &str,
+        tokens: &[u32],
+        history: &[u32],
+        capacity: usize,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
+        let draft = program.starts_with("mtp_warm") || program == "mtp_draft";
+        if !draft && program != "target" {
+            return Err("Unknown Flash input program".into());
+        }
+        let mut embedding_rows = Vec::with_capacity(tokens.len());
+        let mut ple_rows = Vec::with_capacity(if draft { 0 } else { tokens.len() * 16 });
+        self.collect_rows(
+            tokens,
+            history,
+            capacity,
+            draft && program != "mtp_warm",
+            &mut embedding_rows,
+            (!draft).then_some(&mut ple_rows),
+        )?;
         let (emb_values, ple_values) = self.fetch_rows(&embedding_rows, &ple_rows)?;
-        let mut embedding = Vec::with_capacity(tokens.len() * 5120);
-        for row in &emb_values {
-            extend_u16_le(&mut embedding, row);
-        }
-        let mut ple = Vec::with_capacity(if draft { 0 } else { tokens.len() * 5120 });
-        for row in &ple_values {
-            extend_u16_le(&mut ple, row);
-        }
+        let embedding = pack_rows(&emb_values, tokens.len() * 5120);
         if draft {
-            let mut prepared = vec![(
-                format!(
-                    "DraftM{}_Embedding",
-                    if program == "mtp_warm" {
-                        capacity
-                    } else {
-                        tokens.len()
-                    }
-                ),
-                embedding,
-            )];
+            let width = if program == "mtp_warm" {
+                capacity
+            } else {
+                tokens.len()
+            };
+            let mut prepared = vec![(format!("DraftM{width}_Embedding"), embedding)];
             if program == "mtp_warm" {
                 prepared.push((
                     "MtpLength".into(),
@@ -963,107 +767,62 @@ impl Lookup {
             }
             return Ok(prepared);
         }
+        let width = super::arena_width(capacity);
         Ok(vec![
+            (format!("M{width}_Embedding"), embedding),
             (
-                format!("M{}_Embedding", super::plan::arena_width(capacity)),
-                embedding,
+                format!("M{width}_Ple"),
+                pack_rows(&ple_values, tokens.len() * 5120),
             ),
-            (format!("M{}_Ple", super::plan::arena_width(capacity)), ple),
         ])
     }
+
     pub(super) fn prepare_batch_target(
         &self,
         items: &[(&[u32], &[u32], usize)],
     ) -> Result<Vec<Uploads>> {
-        let assets = &self.data.assets;
         let total_tokens: usize = items.iter().map(|(t, _, _)| t.len()).sum();
-        let mut embedding_rows: Vec<usize> = Vec::with_capacity(total_tokens);
-        let mut ple_rows: Vec<usize> = Vec::with_capacity(total_tokens * 16);
+        let mut embedding_rows = Vec::with_capacity(total_tokens);
+        let mut ple_rows = Vec::with_capacity(total_tokens * 16);
         for &(tokens, history, capacity) in items {
-            if tokens.is_empty()
-                || tokens.len() > capacity
-                || !(1..=4096).contains(&capacity)
-                || tokens
-                    .iter()
-                    .chain(history)
-                    .any(|&t| t as usize >= assets.vocab)
-            {
-                return Err("Unsupported Flash input shape/token".into());
-            }
-            let mut previous: Vec<u32> = history
-                .iter()
-                .rev()
-                .take_while(|&&t| t != assets.eos)
-                .take(2)
-                .copied()
-                .collect();
-            previous.reverse();
-            for &token in tokens {
-                embedding_rows.push(token as usize);
-                let mut mixed = token as u64 * assets.multipliers[0];
-                for shift in 1..=2 {
-                    let prior = previous
-                        .len()
-                        .checked_sub(shift)
-                        .map(|i| previous[i])
-                        .unwrap_or(assets.eos);
-                    mixed ^= prior as u64 * assets.multipliers[shift];
-                    for head in (shift - 1) * 8..shift * 8 {
-                        ple_rows.push((mixed % assets.sizes[head] + assets.offsets[head]) as usize);
-                    }
-                }
-                if token == assets.eos {
-                    previous.clear();
-                } else {
-                    previous.push(token);
-                    if previous.len() > 2 {
-                        previous.remove(0);
-                    }
-                }
-            }
+            self.collect_rows(
+                tokens,
+                history,
+                capacity,
+                false,
+                &mut embedding_rows,
+                Some(&mut ple_rows),
+            )?;
         }
         let (emb_values, ple_values) = self.fetch_rows(&embedding_rows, &ple_rows)?;
         let mut out = Vec::with_capacity(items.len());
-        let mut emb_cursor = 0usize;
-        let mut ple_cursor = 0usize;
+        let (mut emb_cursor, mut ple_cursor) = (0usize, 0usize);
         for &(tokens, _, capacity) in items {
             let n = tokens.len();
-            let mut embedding = Vec::with_capacity(n * 5120);
-            for row in &emb_values[emb_cursor..emb_cursor + n] {
-                extend_u16_le(&mut embedding, row);
-            }
-            let mut ple = Vec::with_capacity(n * 5120);
-            for row in &ple_values[ple_cursor..ple_cursor + n * 16] {
-                extend_u16_le(&mut ple, row);
-            }
+            let width = super::arena_width(capacity);
+            out.push(vec![
+                (
+                    format!("M{width}_Embedding"),
+                    pack_rows(&emb_values[emb_cursor..emb_cursor + n], n * 5120),
+                ),
+                (
+                    format!("M{width}_Ple"),
+                    pack_rows(&ple_values[ple_cursor..ple_cursor + n * 16], n * 5120),
+                ),
+            ]);
             emb_cursor += n;
             ple_cursor += n * 16;
-            let width = super::plan::arena_width(capacity);
-            out.push(vec![
-                (format!("M{width}_Embedding"), embedding),
-                (format!("M{width}_Ple"), ple),
-            ]);
         }
         Ok(out)
     }
 }
 
-#[inline]
-fn extend_u16_le(dst: &mut Vec<u8>, src: &[u16]) {
-    #[cfg(target_endian = "little")]
-    {
-        // SAFETY: u16 has no padding bytes and target byte order is little-endian.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), std::mem::size_of_val(src))
-        };
-        dst.extend_from_slice(bytes);
+fn pack_rows(rows: &[Row], cap: usize) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(cap);
+    for row in rows {
+        extend_u16_le(&mut buf, row);
     }
-    #[cfg(not(target_endian = "little"))]
-    {
-        for &value in src {
-            dst.extend_from_slice(&value.to_le_bytes());
-        }
-    }
+    buf
 }
 /// Decoded-row LRU budgets in bytes. Repetitive prompts stay cached across
 /// requests; cold rows are read and decoded in parallel instead.
@@ -1217,6 +976,35 @@ fn int8_row_to_f16_neon(packet: &[u8], scale: f32) -> Vec<u16> {
     out
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn wht_half1_2_neon(
+    a0: std::arch::aarch64::float32x4_t,
+    a1: std::arch::aarch64::float32x4_t,
+) -> (
+    std::arch::aarch64::float32x4_t,
+    std::arch::aarch64::float32x4_t,
+) {
+    use std::arch::aarch64::*;
+    // SAFETY: Baseline ARMv8.0-A NEON intrinsics operating purely on register values.
+    unsafe {
+        let ev0 = vuzp1q_f32(a0, a1);
+        let od0 = vuzp2q_f32(a0, a1);
+        let s0 = vaddq_f32(ev0, od0);
+        let d0 = vsubq_f32(ev0, od0);
+        let b0 = vzip1q_f32(s0, d0);
+        let b1 = vzip2q_f32(s0, d0);
+        let lo_pair = vcombine_f32(vget_low_f32(b0), vget_low_f32(b1));
+        let hi_pair = vcombine_f32(vget_high_f32(b0), vget_high_f32(b1));
+        let s1 = vaddq_f32(lo_pair, hi_pair);
+        let d1 = vsubq_f32(lo_pair, hi_pair);
+        (
+            vcombine_f32(vget_low_f32(s1), vget_low_f32(d1)),
+            vcombine_f32(vget_high_f32(s1), vget_high_f32(d1)),
+        )
+    }
+}
+
 fn decode(packet: &[u8], table: &Table) -> Result<Vec<u16>> {
     match table.signs.len() {
         160 => decode_fixed::<160, 8>(packet, table),
@@ -1281,22 +1069,7 @@ fn decode_fixed<const WIDTH: usize, const COLS: usize>(
                             a1 = vaddq_f32(a1, vnegq_f32(rows_hi[j]));
                         }
                     }
-                    // 8-point WHT (half = 1, 2, 4) in exact IEEE-754 order.
-                    // half = 1: pairs (0,1), (2,3) in a0 and (4,5), (6,7) in a1
-                    let ev0 = vuzp1q_f32(a0, a1); // [0, 2, 4, 6]
-                    let od0 = vuzp2q_f32(a0, a1); // [1, 3, 5, 7]
-                    let s0 = vaddq_f32(ev0, od0); // [0+1, 2+3, 4+5, 6+7]
-                    let d0 = vsubq_f32(ev0, od0); // [0-1, 2-3, 4-5, 6-7]
-                    let b0 = vzip1q_f32(s0, d0); // [0+1, 0-1, 2+3, 2-3]
-                    let b1 = vzip2q_f32(s0, d0); // [4+5, 4-5, 6+7, 6-7]
-                    // half = 2: pairs (0,2),(1,3) in b0 and (4,6),(5,7) in b1
-                    let lo_pair = vcombine_f32(vget_low_f32(b0), vget_low_f32(b1)); // [0,1, 4,5]
-                    let hi_pair = vcombine_f32(vget_high_f32(b0), vget_high_f32(b1)); // [2,3, 6,7]
-                    let s1 = vaddq_f32(lo_pair, hi_pair); // [0+2, 1+3, 4+6, 5+7]
-                    let d1 = vsubq_f32(lo_pair, hi_pair); // [0-2, 1-3, 4-6, 5-7]
-                    let c0 = vcombine_f32(vget_low_f32(s1), vget_low_f32(d1)); // [0..3]
-                    let c1 = vcombine_f32(vget_high_f32(s1), vget_high_f32(d1)); // [4..7]
-                    // half = 4: (c0, c1)
+                    let (c0, c1) = wht_half1_2_neon(a0, a1);
                     let out0 = vaddq_f32(c0, c1);
                     let out1 = vsubq_f32(c0, c1);
 
@@ -1332,20 +1105,10 @@ fn decode_fixed<const WIDTH: usize, const COLS: usize>(
                 // WHT half = 1, 2
                 let mut b = 0usize;
                 while b < COLS {
-                    let v0 = vld1q_f32(acc.as_ptr().add(b));
-                    let v1 = vld1q_f32(acc.as_ptr().add(b + 4));
-                    let ev0 = vuzp1q_f32(v0, v1);
-                    let od0 = vuzp2q_f32(v0, v1);
-                    let s0 = vaddq_f32(ev0, od0);
-                    let d0 = vsubq_f32(ev0, od0);
-                    let b0 = vzip1q_f32(s0, d0);
-                    let b1 = vzip2q_f32(s0, d0);
-                    let lo_pair = vcombine_f32(vget_low_f32(b0), vget_low_f32(b1));
-                    let hi_pair = vcombine_f32(vget_high_f32(b0), vget_high_f32(b1));
-                    let s1 = vaddq_f32(lo_pair, hi_pair);
-                    let d1 = vsubq_f32(lo_pair, hi_pair);
-                    let c0 = vcombine_f32(vget_low_f32(s1), vget_low_f32(d1));
-                    let c1 = vcombine_f32(vget_high_f32(s1), vget_high_f32(d1));
+                    let (c0, c1) = wht_half1_2_neon(
+                        vld1q_f32(acc.as_ptr().add(b)),
+                        vld1q_f32(acc.as_ptr().add(b + 4)),
+                    );
                     vst1q_f32(acc.as_mut_ptr().add(b), c0);
                     vst1q_f32(acc.as_mut_ptr().add(b + 4), c1);
                     b += 8;

@@ -303,6 +303,35 @@ pub fn verify(
     verify_validated(proposals, logits, history, options, decoder, step, vocab)
 }
 
+fn verify_step(
+    p: &Distribution,
+    proposal: Option<&crate::mtp::Proposal>,
+    seed: u64,
+    step: usize,
+) -> Result<(u32, bool)> {
+    if let Some(q) = proposal {
+        let qx = q.distribution.probability(q.token);
+        if qx <= 0.0 {
+            return Err("Proposal outside constrained draft distribution".into());
+        }
+        if counter_uniform(seed, 0x4d54_5002, step as u64) < (p.probability(q.token) / qx).min(1.0)
+        {
+            Ok((q.token, false))
+        } else {
+            Ok((
+                p.residual(&q.distribution)?.draw(counter_uniform(
+                    seed,
+                    0x4d54_5003,
+                    step as u64,
+                ))?,
+                true,
+            ))
+        }
+    } else {
+        Ok((p.draw(counter_uniform(seed, 0, step as u64))?, false))
+    }
+}
+
 pub fn verify_distributions(
     proposals: &[crate::mtp::Proposal],
     targets: &[Distribution],
@@ -315,31 +344,7 @@ pub fn verify_distributions(
     }
     let mut committed = Vec::with_capacity(proposals.len() + 1);
     for (i, p) in targets.iter().take(proposals.len() + 1).enumerate() {
-        let (token, rejected) = if let Some(q) = proposals.get(i) {
-            let qx = q.distribution.probability(q.token);
-            if qx <= 0.0 {
-                return Err("Proposal outside constrained draft distribution".into());
-            }
-            if counter_uniform(options.seed, 0x4d54_5002, (step + i) as u64)
-                < (p.probability(q.token) / qx).min(1.0)
-            {
-                (q.token, false)
-            } else {
-                (
-                    p.residual(&q.distribution)?.draw(counter_uniform(
-                        options.seed,
-                        0x4d54_5003,
-                        (step + i) as u64,
-                    ))?,
-                    true,
-                )
-            }
-        } else {
-            (
-                p.draw(counter_uniform(options.seed, 0, (step + i) as u64))?,
-                false,
-            )
-        };
+        let (token, rejected) = verify_step(p, proposals.get(i), options.seed, step + i)?;
         decoder.consume(token)?;
         committed.push(token);
         if rejected || decoder.finished() {
@@ -365,33 +370,8 @@ pub fn verify_validated(
     let mut committed = vec![];
     for i in 0..=proposals.len() {
         let law = decoder.law_validated(&logits[i * vocab..(i + 1) * vocab], &history, options)?;
-        let (token, rejected) = if let Some(q) = proposals.get(i) {
-            let qx = q.distribution.probability(q.token);
-            if qx <= 0.0 {
-                return Err("Proposal outside constrained draft distribution".into());
-            }
-            let p = &law.distribution;
-            if counter_uniform(options.seed, 0x4d54_5002, (step + i) as u64)
-                < (p.probability(q.token) / qx).min(1.0)
-            {
-                (q.token, false)
-            } else {
-                (
-                    p.residual(&q.distribution)?.draw(counter_uniform(
-                        options.seed,
-                        0x4d54_5003,
-                        (step + i) as u64,
-                    ))?,
-                    true,
-                )
-            }
-        } else {
-            (
-                law.distribution
-                    .draw(counter_uniform(options.seed, 0, (step + i) as u64))?,
-                false,
-            )
-        };
+        let (token, rejected) =
+            verify_step(&law.distribution, proposals.get(i), options.seed, step + i)?;
         decoder.commit(token, law)?;
         committed.push(token);
         history.push(token);

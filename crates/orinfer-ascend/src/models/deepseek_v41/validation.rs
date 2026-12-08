@@ -194,19 +194,7 @@ pub fn validate(path: &Path) -> Result<ValidationReport> {
         .ok_or("A2 model has no cache directory")?;
     let root = cache.parent().ok_or("A2 model has no root directory")?;
     let model: provider::Descriptor = crate::model::read(&descriptor)?;
-    if model.schema_version != 1
-        || model.architecture != "deepseek_v41"
-        || model.compute_policy != "w4a8"
-        || model.metadata.target != "ascend910b"
-        || model.metadata.vocab != 129280
-        || model
-            .metadata
-            .chat_format
-            .as_deref()
-            .is_some_and(|f| f != "deepseek_v41")
-    {
-        return Err("Unsupported native A2 model descriptor".into());
-    }
+    model.validate()?;
     crate::loader::validate_frontend_assets(root, &model.frontend_assets)?;
     let base = crate::operators::resolve(cache, &model.execution_package)?;
     let package: provider::Package = serde_json::from_slice(&read_identity(

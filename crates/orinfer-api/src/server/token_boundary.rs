@@ -4,10 +4,73 @@ use std::collections::{BTreeMap, HashSet};
 use tokenizers::{AddedVocabulary, Tokenizer};
 mod cache;
 pub(super) use cache::Statistics as CacheStatistics;
-#[cfg(test)]
-mod profile;
 
 type Result<T> = std::result::Result<T, String>;
+
+fn encode_cached_regions(
+    cache: &cache::Cache,
+    tokenizer: &Tokenizer,
+    regions: &[&str],
+    controls: &[u32],
+    skip_empty_lookup: bool,
+) -> Result<Vec<u32>> {
+    let mut encoded: Vec<Option<std::sync::Arc<[u32]>>> = regions
+        .iter()
+        .map(|text| {
+            if skip_empty_lookup && text.is_empty() {
+                Some(std::sync::Arc::from([] as [u32; 0]))
+            } else {
+                cache.get(text)
+            }
+        })
+        .collect();
+    let missing: Vec<usize> = encoded
+        .iter()
+        .enumerate()
+        .filter_map(|(i, tokens)| tokens.is_none().then_some(i))
+        .collect();
+    if !missing.is_empty() {
+        let multiple_long = missing
+            .iter()
+            .filter(|&&i| regions[i].len() >= cache::MIN_BYTES)
+            .take(2)
+            .count()
+            > 1;
+        let values = if multiple_long {
+            tokenizer.encode_batch_fast(
+                missing.iter().map(|&i| regions[i]).collect::<Vec<_>>(),
+                false,
+            )
+        } else {
+            missing
+                .iter()
+                .map(|&i| tokenizer.encode_fast(regions[i], false))
+                .collect::<std::result::Result<Vec<_>, _>>()
+        }
+        .map_err(|e| e.to_string())?;
+        for (index, value) in missing.into_iter().zip(values) {
+            let tokens: std::sync::Arc<[u32]> = value.get_ids().into();
+            cache.insert(regions[index], std::sync::Arc::clone(&tokens));
+            encoded[index] = Some(tokens);
+        }
+    }
+    let total = encoded
+        .iter()
+        .map(|r| r.as_ref().unwrap().len())
+        .sum::<usize>()
+        + controls.len();
+    let mut ids = Vec::with_capacity(total);
+    for (index, region) in encoded.iter().enumerate() {
+        ids.extend_from_slice(region.as_ref().unwrap());
+        if let Some(&id) = controls.get(index) {
+            ids.push(id);
+        }
+    }
+    if controls.len() > encoded.len() {
+        ids.extend_from_slice(&controls[encoded.len()..]);
+    }
+    Ok(ids)
+}
 
 pub(super) struct Boundary {
     plain: Tokenizer,
@@ -127,60 +190,8 @@ impl Boundary {
         regions.push(plain);
         // Like Recipe's PromptTokenizer, plain regions are one tokenizer batch
         // without added vocabulary. Controls bypass text tokenization entirely.
-        let mut encoded = regions
-            .iter()
-            .map(|text| self.cache.get(text))
-            .collect::<Vec<_>>();
-        let missing = encoded
-            .iter()
-            .enumerate()
-            .filter_map(|(i, tokens)| tokens.is_none().then_some(i))
-            .collect::<Vec<_>>();
-        if !missing.is_empty() {
-            // A single long regex/BPE job stays on its bounded preparation
-            // worker. The engine also uses global Rayon for host-row gathers;
-            // reserve batch parallelism for multiple substantial cold regions.
-            let multiple_long_regions = missing
-                .iter()
-                .filter(|&&i| regions[i].len() >= cache::MIN_BYTES)
-                .take(2)
-                .count()
-                > 1;
-            let values = if multiple_long_regions {
-                self.plain.encode_batch_fast(
-                    missing
-                        .iter()
-                        .map(|&i| regions[i].as_str())
-                        .collect::<Vec<_>>(),
-                    false,
-                )
-            } else {
-                missing
-                    .iter()
-                    .map(|&i| self.plain.encode_fast(regions[i].as_str(), false))
-                    .collect::<std::result::Result<Vec<_>, _>>()
-            }
-            .map_err(|e| e.to_string())?;
-            for (index, value) in missing.into_iter().zip(values) {
-                let tokens: std::sync::Arc<[u32]> = value.get_ids().into();
-                self.cache
-                    .insert(&regions[index], std::sync::Arc::clone(&tokens));
-                encoded[index] = Some(tokens);
-            }
-        }
-        let total = encoded
-            .iter()
-            .map(|r| r.as_ref().unwrap().len())
-            .sum::<usize>()
-            + controls.len();
-        let mut ids = Vec::with_capacity(total);
-        for (index, region) in encoded.iter().enumerate() {
-            ids.extend_from_slice(region.as_ref().unwrap());
-            if let Some(&id) = controls.get(index) {
-                ids.push(id);
-            }
-        }
-        Ok(ids)
+        let refs: Vec<&str> = regions.iter().map(String::as_str).collect();
+        encode_cached_regions(&self.cache, &self.plain, &refs, &controls, false)
     }
 }
 
@@ -249,66 +260,7 @@ impl RegionTokenizer {
             controls.push(id);
             rest = &rest[at + len..];
         }
-        let mut encoded = regions
-            .iter()
-            .map(|text| {
-                if text.is_empty() {
-                    Some(std::sync::Arc::from([] as [u32; 0]))
-                } else {
-                    self.cache.get(text)
-                }
-            })
-            .collect::<Vec<_>>();
-        let missing: Vec<usize> = encoded
-            .iter()
-            .enumerate()
-            .filter_map(|(i, tokens)| tokens.is_none().then_some(i))
-            .collect();
-        if !missing.is_empty() {
-            let multiple_long = missing
-                .iter()
-                .filter(|&&i| regions[i].len() >= cache::MIN_BYTES)
-                .take(2)
-                .count()
-                > 1;
-            let values = if multiple_long {
-                tokenizer.encode_batch_fast(
-                    missing.iter().map(|&i| regions[i]).collect::<Vec<_>>(),
-                    false,
-                )
-            } else {
-                missing
-                    .iter()
-                    .map(|&i| tokenizer.encode_fast(regions[i], false))
-                    .collect::<std::result::Result<Vec<_>, _>>()
-            }
-            .map_err(|e| e.to_string())?;
-            for (index, value) in missing.into_iter().zip(values) {
-                let tokens: std::sync::Arc<[u32]> = value.get_ids().into();
-                self.cache
-                    .insert(regions[index], std::sync::Arc::clone(&tokens));
-                encoded[index] = Some(tokens);
-            }
-        }
-        let total = encoded
-            .iter()
-            .map(|r| r.as_ref().unwrap().len())
-            .sum::<usize>()
-            + controls.len();
-        let mut ids = Vec::with_capacity(total);
-        for (index, region) in encoded.iter().enumerate() {
-            ids.extend_from_slice(region.as_ref().unwrap());
-            if let Some(&id) = controls.get(index) {
-                ids.push(id);
-            }
-        }
-        // Handle trailing delimiters when rendered ended on a delimiter with no trailing text.
-        if controls.len() > encoded.len() {
-            for &id in &controls[encoded.len()..] {
-                ids.push(id);
-            }
-        }
-        Ok(ids)
+        encode_cached_regions(&self.cache, tokenizer, &regions, &controls, true)
     }
 }
 

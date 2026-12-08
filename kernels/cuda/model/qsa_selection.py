@@ -16,6 +16,45 @@ def _direct_limit(blocks: int, query_major: bool):
         raise ValueError("Direct sparse QSA selection requires query-major scores")
 
 
+def _radix_hist(length, *, nonneg_only=False, key_idx=1):
+    @T.macro
+    def accumulate(Values, Hist, Control, count, digit):
+        for i in T.Parallel(length):
+            bucket = T.alloc_var(T.int32, 256)
+            if (Values[i] >= 0) if nonneg_only else (i < count):
+                key = Values[i]
+                if digit == 0 or key >> (32 - digit * 8) == Control[key_idx] >> (32 - digit * 8):
+                    bucket = (key >> (24 - digit * 8)) & 255
+            peers = T.call_pure_extern("uint32", "__match_any_sync", T.uint32(4294967295), bucket)
+            if (
+                bucket < 256
+                and T.get_thread_binding() % 32 == T.call_pure_extern("int32", "__ffs", peers) - 1
+            ):
+                T.atomic_add(Hist[bucket], T.call_pure_extern("int32", "__popc", peers))
+
+    return accumulate
+
+
+def _radix_choose(*, key_idx=1, rem_idx=2, tmp_idx=6):
+    @T.macro
+    def choose(Hist, Control, cumulative, digit):
+        T.sync_threads()
+        for i in T.Parallel(256):
+            cumulative[i] = Hist[255 - i]
+        T.cumsum(cumulative, dim=0)
+        for i in T.Parallel(256):
+            before = cumulative[i] - Hist[255 - i]
+            if before < Control[rem_idx] and cumulative[i] >= Control[rem_idx]:
+                Control[key_idx] = Control[key_idx] | ((255 - i) << (24 - digit * 8))
+                Control[tmp_idx] = Control[rem_idx] - before
+        T.sync_threads()
+        if T.get_thread_binding() == 0:
+            Control[rem_idx] = Control[tmp_idx]
+        T.sync_threads()
+
+    return choose
+
+
 @orin_jit
 def select(
     m: int,
@@ -39,46 +78,8 @@ def select(
     m = row_count(m, dynamic_rows)
     score_shape = (m * blocks,) if query_major else (blocks, m)
 
-    def histogram(length):
-
-        @T.macro
-        def accumulate(Values, Hist, Control, count, digit):
-            for i in T.Parallel(length):
-                bucket = T.alloc_var(T.int32, 256)
-                if i < count:
-                    key = Values[i]
-                    if digit == 0 or key >> (32 - digit * 8) == Control[1] >> (32 - digit * 8):
-                        bucket = (key >> (24 - digit * 8)) & 255
-                peers = T.call_pure_extern(
-                    "uint32", "__match_any_sync", T.uint32(4294967295), bucket
-                )
-                if (
-                    bucket < 256
-                    and T.get_thread_binding() % 32
-                    == T.call_pure_extern("int32", "__ffs", peers) - 1
-                ):
-                    T.atomic_add(Hist[bucket], T.call_pure_extern("int32", "__popc", peers))
-
-        return accumulate
-
-    tile_histogram = histogram(tile)
-
-    @T.macro
-    def choose(Hist, Control, digit):
-        cumulative = T.alloc_fragment((256,), T.int32)
-        T.sync_threads()
-        for i in T.Parallel(256):
-            cumulative[i] = Hist[255 - i]
-        T.cumsum(cumulative, dim=0)
-        for i in T.Parallel(256):
-            before = cumulative[i] - Hist[255 - i]
-            if before < Control[2] and cumulative[i] >= Control[2]:
-                Control[1] = Control[1] | ((255 - i) << (24 - digit * 8))
-                Control[6] = Control[2] - before
-        T.sync_threads()
-        if T.get_thread_binding() == 0:
-            Control[2] = Control[6]
-        T.sync_threads()
+    tile_histogram = _radix_hist(tile)
+    choose = _radix_choose()
 
     @T.prim_func
     def main(
@@ -90,6 +91,7 @@ def select(
             hist = T.alloc_shared((256,), T.int32)
             control = T.alloc_shared((7,), T.int32)
             equal_ids = T.alloc_shared((512,), T.int32)
+            cumulative = T.alloc_fragment((256,), T.int32)
             values = T.alloc_fragment((tile,), T.int32)
             flags = T.alloc_fragment((tile,), T.int32)
             ranks = T.alloc_fragment((tile,), T.int32)
@@ -142,7 +144,7 @@ def select(
                                 tile_histogram(
                                     values, hist, control, T.min(tile, full - block * tile), digit
                                 )
-                            choose(hist, control, digit)
+                            choose(hist, control, cumulative, digit)
                         if T.get_thread_binding() == 0:
                             control[3] = control[1]
                         T.sync_threads()
@@ -231,6 +233,9 @@ def select_streaming(
     score_shape = (m * blocks,) if query_major else (blocks, m)
     pool_cap = 1024
 
+    pool_hist = _radix_hist(pool_cap)
+    choose = _radix_choose()
+
     @T.macro
     def smem_compact(cand_val, cand_id, tmp_val, tmp_id, hist, control):
         cumulative = T.alloc_fragment((256,), T.int32)
@@ -245,34 +250,8 @@ def select_streaming(
         for digit in T.unroll(4):
             T.clear(hist)
             T.sync_threads()
-            for i in T.Parallel(pool_cap):
-                bucket = T.alloc_var(T.int32, 256)
-                if i < control[0]:
-                    key = cand_val[i]
-                    if digit == 0 or key >> (32 - digit * 8) == control[1] >> (32 - digit * 8):
-                        bucket = (key >> (24 - digit * 8)) & 255
-                peers = T.call_pure_extern(
-                    "uint32", "__match_any_sync", T.uint32(4294967295), bucket
-                )
-                if (
-                    bucket < 256
-                    and T.get_thread_binding() % 32
-                    == T.call_pure_extern("int32", "__ffs", peers) - 1
-                ):
-                    T.atomic_add(hist[bucket], T.call_pure_extern("int32", "__popc", peers))
-            T.sync_threads()
-            for i in T.Parallel(256):
-                cumulative[i] = hist[255 - i]
-            T.cumsum(cumulative, dim=0)
-            for i in T.Parallel(256):
-                before = cumulative[i] - hist[255 - i]
-                if before < control[2] and cumulative[i] >= control[2]:
-                    control[1] = control[1] | ((255 - i) << (24 - digit * 8))
-                    control[6] = control[2] - before
-            T.sync_threads()
-            if T.get_thread_binding() == 0:
-                control[2] = control[6]
-            T.sync_threads()
+            pool_hist(cand_val, hist, control, control[0], digit)
+            choose(hist, control, cumulative, digit)
         # control[1] = exact 512th cutoff, control[2] = exact number of == ties to keep.
         for i in T.Parallel(pool_cap):
             eq_flags[i] = T.cast(i < control[0] and cand_val[i] == control[1], T.int32)
@@ -450,39 +429,16 @@ __device__ __forceinline__ void qsa_sort_keys(int* keys) {
     )
 
     def cutoff(length):
+        hist_step = _radix_hist(length, nonneg_only=True, key_idx=0)
+        choose_step = _radix_choose(key_idx=0, rem_idx=1, tmp_idx=2)
+
         @T.macro
         def search(values, hist, control, cumulative):
             for digit in T.unroll(4):
                 T.clear(hist)
                 T.sync_threads()
-                for i in T.Parallel(length):
-                    bucket = T.alloc_var(T.int32, 256)
-                    key = values[i]
-                    if key >= 0:
-                        if digit == 0 or key >> 32 - digit * 8 == control[0] >> 32 - digit * 8:
-                            bucket = key >> 24 - digit * 8 & 255
-                    peers = T.call_pure_extern(
-                        "uint32", "__match_any_sync", T.uint32(4294967295), bucket
-                    )
-                    if (
-                        bucket < 256
-                        and T.get_thread_binding() % 32
-                        == T.call_pure_extern("int32", "__ffs", peers) - 1
-                    ):
-                        T.atomic_add(hist[bucket], T.call_pure_extern("int32", "__popc", peers))
-                T.sync_threads()
-                for i in T.Parallel(256):
-                    cumulative[i] = hist[255 - i]
-                T.cumsum(cumulative, dim=0)
-                for i in T.Parallel(256):
-                    before = cumulative[i] - hist[255 - i]
-                    if before < control[1] and cumulative[i] >= control[1]:
-                        control[0] = control[0] | 255 - i << 24 - digit * 8
-                        control[2] = control[1] - before
-                T.sync_threads()
-                if T.get_thread_binding() == 0:
-                    control[1] = control[2]
-                T.sync_threads()
+                hist_step(values, hist, control, length, digit)
+                choose_step(hist, control, cumulative, digit)
 
         return search
 

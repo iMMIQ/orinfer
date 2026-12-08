@@ -7,6 +7,37 @@ use crate::{
 use orinfer_model_sdk::{architecture::BatchSegment, packet::BatchOperation};
 use std::collections::BTreeMap;
 
+fn causal_begin(m: &Manifest, tokens: usize, gather: bool) -> Vec<Operation> {
+    let mut ops = Vec::new();
+    if !gather && tokens != 512 {
+        ops.push(Operation::Copy {
+            source: format!("DraftM{tokens}_Embedding"),
+            destination: "DraftM512_Embedding".into(),
+            bytes: tokens * 5120,
+        });
+    }
+    if gather {
+        ops.push(Operation::Kernel {
+            name: "causal_rows/warm/gather".into(),
+        });
+    } else {
+        ops.push(Operation::Copy {
+            source: "DraftM1_Condition".into(),
+            destination: "DraftM512_Condition".into(),
+            bytes: 20480,
+        });
+    }
+    ops.push(Operation::Kernel {
+        name: "causal_rows/warm/length".into(),
+    });
+    if m.vision.is_some() {
+        ops.push(Operation::Kernel {
+            name: "causal_rows/warm/overlay".into(),
+        });
+    }
+    ops
+}
+
 pub(super) fn plan(
     m: &Manifest,
     segments: &[BatchSegment],
@@ -90,7 +121,7 @@ pub(super) fn plan(
     }
     for (lane, segment) in segments.iter().enumerate() {
         if body {
-            for operation in super::draft_rows::causal_begin(m, segment.tokens, is_warm) {
+            for operation in causal_begin(m, segment.tokens, is_warm) {
                 let launch = if let Operation::Kernel { name } = &operation {
                     Some(
                         m.dynamic_batch_kernels
@@ -139,7 +170,7 @@ pub(super) fn plan(
     }
     if body {
         for stage in ["begin", "pre"] {
-            super::rows::append(
+            crate::packet::append(
                 m,
                 &mut out,
                 &format!("{prefix}/{stage}"),
@@ -160,7 +191,7 @@ pub(super) fn plan(
                 })
                 .map(|b| Ok((b.name.clone(), row(&b.name, offsets[lane])?)))
                 .collect::<Result<_>>()?;
-            super::rows::append(
+            crate::packet::append(
                 m,
                 &mut out,
                 "causal_rows/draft",
@@ -183,7 +214,7 @@ pub(super) fn plan(
                 },
             });
         }
-        super::rows::append(
+        crate::packet::append(
             m,
             &mut out,
             &format!("{prefix}/post"),
@@ -214,7 +245,7 @@ pub(super) fn plan(
         }
     }
     if head {
-        super::rows::append(
+        crate::packet::append(
             m,
             &mut out,
             "draft_rows/head",

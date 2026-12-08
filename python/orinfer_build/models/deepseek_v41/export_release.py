@@ -302,13 +302,11 @@ class Export:
             self.manifest["host_row_layout"] = "i8-f32-g32-v1"
         for layer in layout["layers"]:
             prefix = f"layers.{layer['layer']}.engram.embed"
-            weight = f"{prefix}.weight"
-            scale = f"{prefix}.scale"
-            sources = {name: self.tensor(name) for name in [weight, scale]}
+            weight, scale = f"{prefix}.weight", f"{prefix}.scale"
+            sources = {name: self.tensor(name) for name in (weight, scale)}
             self.manifest["logical_shapes"].update(
-                {name: source["shape"] for name, source in sources.items()}
+                {name: s["shape"] for name, s in sources.items()}
             )
-            first = 0
             if self.pack_host:
                 w_src, s_src = sources[weight], sources[scale]
                 width = w_src["shape"][1]
@@ -319,18 +317,31 @@ class Export:
                     or width % 32
                 ):
                     raise ValueError("Host value/scale dtype or geometry differs")
-                scale_width = width // 32
+                scale_width, row_bytes = width // 32, width + (width // 32) * 4
                 parts = []
-                part_index = 0
-                for head, rows in enumerate(layer["primes"]):
-                    half = (rows + 1) // 2
-                    for part, begin in enumerate(range(0, rows, half)):
-                        count = min(half, rows - begin)
-                        group = f"weights/host/layer-{layer['layer']:02}/head-{head:02}-part-{part:02}.safetensors"
-                        name = f"{prefix}.records.part{part_index:04}"
-                        part_index += 1
+            else:
+                for name in sources:
+                    self.index["row_shards"][name] = []
+            first = 0
+            for head, rows in enumerate(layer["primes"]):
+                half = (rows + 1) // 2
+                for part, begin in enumerate(range(0, rows, half)):
+                    count = min(half, rows - begin)
+                    group = f"weights/host/layer-{layer['layer']:02}/head-{head:02}-part-{part:02}.safetensors"
+                    if self.pack_host:
+                        name = f"{prefix}.records.part{len(parts):04}"
                         parts.append(name)
-                        row_bytes = width + scale_width * 4
+                        src = dict(
+                            row_record=dict(
+                                weight=[w_src["file"], w_src["offset"] + (first + begin) * width],
+                                scale=[
+                                    s_src["file"],
+                                    s_src["offset"] + (first + begin) * scale_width * 4,
+                                ],
+                                rows=count,
+                                width=width,
+                            )
+                        )
                         self.add(
                             group,
                             name,
@@ -338,51 +349,30 @@ class Export:
                                 dtype="U8",
                                 shape=[count, row_bytes],
                                 bytes=count * row_bytes,
-                                source=dict(
-                                    row_record=dict(
-                                        weight=[
-                                            w_src["file"],
-                                            w_src["offset"] + (first + begin) * width,
-                                        ],
-                                        scale=[
-                                            s_src["file"],
-                                            s_src["offset"] + (first + begin) * scale_width * 4,
-                                        ],
-                                        rows=count,
-                                        width=width,
-                                    )
-                                ),
+                                source=src,
                             ),
                         )
-                    first += rows
-                self.index["row_records"][prefix] = dict(format="i8-f32-g32-v1", parts=parts)
-            else:
-                for name in sources:
-                    self.index["row_shards"][name] = []
-                for head, rows in enumerate(layer["primes"]):
-                    half = (rows + 1) // 2
-                    for part, begin in enumerate(range(0, rows, half)):
-                        count = min(half, rows - begin)
-                        group = f"weights/host/layer-{layer['layer']:02}/head-{head:02}-part-{part:02}.safetensors"
-                        for logical, source in sources.items():
-                            dtype, width = source["dtype"], source["shape"][1]
+                    else:
+                        for logical, s in sources.items():
+                            dt, w = s["dtype"], s["shape"][1]
                             name = f"{logical}.head_{head:02}.part_{part:02}"
                             self.index["row_shards"][logical].append(name)
                             self.add(
                                 group,
                                 name,
                                 dict(
-                                    dtype=dtype,
-                                    shape=[count, width],
-                                    bytes=count * width * SIZES[dtype],
+                                    dtype=dt,
+                                    shape=[count, w],
+                                    bytes=count * w * SIZES[dt],
                                     source=dict(
-                                        file=source["file"],
-                                        offset=source["offset"]
-                                        + (first + begin) * width * SIZES[dtype],
+                                        file=s["file"],
+                                        offset=s["offset"] + (first + begin) * w * SIZES[dt],
                                     ),
                                 ),
                             )
-                    first += rows
+                first += rows
+            if self.pack_host:
+                self.index["row_records"][prefix] = dict(format="i8-f32-g32-v1", parts=parts)
             if first != layer["rows"]:
                 raise ValueError("Hash-head partitions do not cover the original table")
         for group, entries in self.groups.items():
@@ -587,7 +577,36 @@ class Export:
                 path.chmod(0o644)
 
 
-class TensorRelease(Export):
+class _IncrementalRelease(Export):
+    def _header(self, path):
+        if path not in self.headers:
+            self.headers[path] = local_header(path)
+        return self.headers[path]
+
+    def _iter_old_tensors(self):
+        for group, record in self.old_records.items():
+            path = self.source / group
+            start, header = self._header(path)
+            for name in sorted(record["tensors"], key=lambda n: header[n]["data_offsets"][0]):
+                spec = header[name]
+                entry = dict(
+                    dtype=spec["dtype"],
+                    shape=spec["shape"],
+                    bytes=spec["data_offsets"][1] - spec["data_offsets"][0],
+                    source=dict(file=str(path), offset=start + spec["data_offsets"][0]),
+                )
+                yield group, path, spec, name, entry
+
+    def write_shard(self, group):
+        if getattr(self, "overlay", False) or group in self.rewrite_groups:
+            return super().write_shard(group)
+        target = self.output / group
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.hardlink_to(self.source / group)
+        return group, deepcopy(self.old_records[group])
+
+
+class TensorRelease(_IncrementalRelease):
     """Replace offline tensor payloads, sharing semantic and experimental exports."""
 
     def __init__(self, *args, overlay=False, **kwargs):
@@ -602,6 +621,7 @@ class TensorRelease(Export):
         )
         self.index = deepcopy(self.old_index)
         self.transforms, self.payloads, self.payload_dtypes, self.override_groups = {}, {}, {}, {}
+        self.file_replacements = {}
         self.rewrite_groups = set()
 
     def replace_tensor(self, definition, values, *, suffix, dtype=None, group):
@@ -631,64 +651,57 @@ class TensorRelease(Export):
             ),
         )
 
+    def _payload_entry(self, name, values):
+        return dict(
+            dtype=self.payload_dtypes[name],
+            shape=list(values.shape),
+            bytes=values.nbytes,
+            source=dict(replacement=name),
+        )
+
     def prepare_overrides(self):
         if self.overlay:
             for name, values in self.payloads.items():
                 group = self.override_groups[name]
                 self.index["weight_map"][name] = group
-                self.groups[group].append(
-                    (
-                        name,
-                        dict(
-                            dtype=self.payload_dtypes[name],
-                            shape=list(values.shape),
-                            bytes=values.nbytes,
-                            source=dict(replacement=name),
-                        ),
+                self.groups[group].append((name, self._payload_entry(name, values)))
+            return
+        extra = defaultdict(list)
+        for group, _, _, name, entry in self._iter_old_tensors():
+            if name in self.transforms:
+                rep = self.transforms[name]
+                if rep in self.file_replacements:
+                    fr = self.file_replacements[rep]
+                    tgt = fr["group"]
+                    if rep != name:
+                        self.index["weight_map"].pop(name, None)
+                    self.index["weight_map"][rep] = tgt
+                    new_entry = dict(
+                        dtype=fr["dtype"],
+                        shape=fr["shape"],
+                        bytes=fr["bytes"],
+                        source=dict(file=fr["file"], offset=fr["offset"]),
                     )
-                )
-        else:
-            for group, record in self.old_records.items():
-                path = self.source / group
-                start, header = local_header(path)
-                for name in sorted(record["tensors"], key=lambda n: header[n]["data_offsets"][0]):
-                    spec = header[name]
-                    entry = dict(
-                        dtype=spec["dtype"],
-                        shape=spec["shape"],
-                        bytes=spec["data_offsets"][1] - spec["data_offsets"][0],
-                        source=dict(file=str(path), offset=start + spec["data_offsets"][0]),
-                    )
-                    if name in self.transforms:
-                        replacement = self.transforms[name]
-                        values = self.payloads[replacement]
-                        self.index["weight_map"][replacement] = self.index["weight_map"].pop(name)
-                        entry.update(
-                            dtype=self.payload_dtypes[replacement],
-                            shape=list(values.shape),
-                            bytes=values.nbytes,
-                            source=dict(replacement=replacement),
-                        )
-                        name = replacement
-                        self.rewrite_groups.add(group)
-                    self.groups[group].append((name, entry))
-            for name, values in self.payloads.items():
-                if name in self.index["weight_map"]:
+                    self.rewrite_groups.add(group)
+                    (self.groups[group] if tgt == group else extra[tgt]).append((rep, new_entry))
                     continue
-                group = self.override_groups[name]
-                self.index["weight_map"][name] = group
-                self.groups[group].append(
-                    (
-                        name,
-                        dict(
-                            dtype=self.payload_dtypes[name],
-                            shape=list(values.shape),
-                            bytes=values.nbytes,
-                            source=dict(replacement=name),
-                        ),
-                    )
-                )
+                if rep != name:
+                    self.index["weight_map"].pop(name, None)
+                self.index["weight_map"][rep] = group
+                entry = self._payload_entry(rep, self.payloads[rep])
+                name = rep
                 self.rewrite_groups.add(group)
+            self.groups[group].append((name, entry))
+        for tgt, items in extra.items():
+            self.groups[tgt].extend(items)
+            self.rewrite_groups.add(tgt)
+        for name, values in self.payloads.items():
+            if name in self.index["weight_map"]:
+                continue
+            group = self.override_groups[name]
+            self.index["weight_map"][name] = group
+            self.groups[group].append((name, self._payload_entry(name, values)))
+            self.rewrite_groups.add(group)
 
     def add_tensor(self, name, values, *, dtype, group):
         if name in self.index["weight_map"] or name in self.payloads:
@@ -705,14 +718,6 @@ class TensorRelease(Export):
             raw = memoryview(self.payloads[name]).cast("B")
             for first in range(0, len(raw), CHUNK):
                 yield raw[first : first + CHUNK]
-
-    def write_shard(self, group):
-        if self.overlay or group in self.rewrite_groups:
-            return super().write_shard(group)
-        target = self.output / group
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.hardlink_to(self.source / group)
-        return group, deepcopy(self.old_records[group])
 
     def export(self, workers):
         if not self.overlay:
@@ -817,16 +822,6 @@ def verify_release(output, workers=4, execution_output=None):
     return proof
 
 
-class _IncrementalRelease(Export):
-    def write_shard(self, group):
-        if group in self.rewrite_groups:
-            return super().write_shard(group)
-        target = self.output / group
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.hardlink_to(self.source / group)
-        return group, deepcopy(self.old_records[group])
-
-
 class PrepackRelease(_IncrementalRelease):
     """Prepare transposed-NZ W4 shards from an existing ND release, hardlinking unchanged shards."""
 
@@ -839,35 +834,17 @@ class PrepackRelease(_IncrementalRelease):
         self.manifest["w4_layout"] = "transposed_nz"
         self.rewrite_groups = set()
         transforms = _plan_w4_nz_transforms(self.model, lambda b: b["prepared_tensor"]["name"])
-        for group, record in self.old_records.items():
-            path = self.source / group
-            if path not in self.headers:
-                self.headers[path] = local_header(path)
-            start, header = self.headers[path]
-            names = sorted(record["tensors"], key=lambda n: header[n]["data_offsets"][0])
-            for name in names:
-                spec = header[name]
-                offset = start + spec["data_offsets"][0]
-                source = dict(file=str(path), offset=offset)
-                shape = spec["shape"]
-                if name in transforms:
-                    e, k, n = transforms[name]
-                    if spec["dtype"] != "I8" or shape != [e, k, n // 2]:
-                        raise ValueError("Original packed W4 tensor contract differs")
-                    source = dict(nz_source=str(path), offset=offset, geometry=[e, k, n])
-                    shape = [e, k // 64, n // 16, 16, 32]
-                    self.rewrite_groups.add(group)
-                self.groups[group].append(
-                    (
-                        name,
-                        dict(
-                            dtype=spec["dtype"],
-                            shape=shape,
-                            bytes=spec["data_offsets"][1] - spec["data_offsets"][0],
-                            source=source,
-                        ),
-                    )
+        for group, path, spec, name, entry in self._iter_old_tensors():
+            if name in transforms:
+                e, k, n = transforms[name]
+                if spec["dtype"] != "I8" or spec["shape"] != [e, k, n // 2]:
+                    raise ValueError("Original packed W4 tensor contract differs")
+                entry["source"] = dict(
+                    nz_source=str(path), offset=entry["source"]["offset"], geometry=[e, k, n]
                 )
+                entry["shape"] = [e, k // 64, n // 16, 16, 32]
+                self.rewrite_groups.add(group)
+            self.groups[group].append((name, entry))
         if len(transforms) != 640 or len(self.rewrite_groups) != 80:
             raise ValueError("Expected complete 40-layer TP8 up/down W4 banks in 80 GPU shards")
         return self
@@ -890,8 +867,7 @@ class HostRecordRelease(_IncrementalRelease):
         self.manifest["host_row_layout"] = "i8-f32-g32-v1"
         self.old_records = old["files"]
         self.rewrite_groups = set()
-        replacements = {}
-        removed = set()
+        replacements, removed = {}, set()
         for logical, values in list(self.index["row_shards"].items()):
             if not logical.endswith(".weight"):
                 continue
@@ -905,9 +881,7 @@ class HostRecordRelease(_IncrementalRelease):
                 if group != self.index["weight_map"][scale]:
                     raise ValueError("Host value/scale pair must share one semantic shard")
                 path = self.source / group
-                if path not in self.headers:
-                    self.headers[path] = local_header(path)
-                start, header = self.headers[path]
+                start, header = self._header(path)
                 w, s = header[value], header[scale]
                 rows, width = w["shape"]
                 if (
@@ -918,10 +892,11 @@ class HostRecordRelease(_IncrementalRelease):
                 ):
                     raise ValueError("Host value/scale dtype or geometry differs")
                 name = prefix + f".records.part{i:04}"
+                row_bytes = width + width // 32 * 4
                 entry = dict(
                     dtype="U8",
-                    shape=[rows, width + width // 32 * 4],
-                    bytes=rows * (width + width // 32 * 4),
+                    shape=[rows, row_bytes],
+                    bytes=rows * row_bytes,
                     source=dict(
                         row_record=dict(
                             weight=[str(path), start + w["data_offsets"][0]],
@@ -943,29 +918,9 @@ class HostRecordRelease(_IncrementalRelease):
             self.index["row_shards"].pop(prefix + ".scale")
         if not replacements:
             raise ValueError("Missing split host row tables")
-        for group, record in self.old_records.items():
-            path = self.source / group
-            if path not in self.headers:
-                self.headers[path] = local_header(path)
-            start, header = self.headers[path]
-            for name in sorted(record["tensors"], key=lambda n: header[n]["data_offsets"][0]):
-                if name in removed:
-                    continue
-                if name in replacements:
-                    self.groups[group].append(replacements[name])
-                else:
-                    spec = header[name]
-                    self.groups[group].append(
-                        (
-                            name,
-                            dict(
-                                dtype=spec["dtype"],
-                                shape=spec["shape"],
-                                bytes=spec["data_offsets"][1] - spec["data_offsets"][0],
-                                source=dict(file=str(path), offset=start + spec["data_offsets"][0]),
-                            ),
-                        )
-                    )
+        for group, _, _, name, entry in self._iter_old_tensors():
+            if name not in removed:
+                self.groups[group].append(replacements.get(name, (name, entry)))
         return self
 
 

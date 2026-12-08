@@ -125,19 +125,16 @@ fn load_impl(
         .clone_from(&package.prefill_batch_profiles);
     model.metadata.greedy_sampling = package.greedy_sampling;
     model.metadata.batch_gdn = package.batch_gdn;
-    // Fork/join order belongs to the native model implementation.
-    model.metadata.graph_branches.clear();
     let bindings = package.read_bindings(&kernel_root, verify_weights)?;
     let plan_kernel_contracts = if build_bindings {
         bindings.plan_contracts.clone()
     } else {
         Default::default()
     };
+    let expert_banks = package.plan.apply(&mut model.metadata, indirect_packets)?;
     let (execution_model, built) = orinfer_models::create(
         orinfer_models::CreateRequest {
-            expert_contracts,
             build_bindings,
-            kernel_contracts: vec![],
             operands: Default::default(),
             model_root: root.to_owned(),
             verify_weights,
@@ -146,7 +143,11 @@ fn load_impl(
             compute_policy: model.compute_policy.clone(),
             expected_signature: package.config_signature,
             metadata: model.metadata,
-            prefill_profiles: package.prefill_profiles,
+            expert_banks: if expert_contracts {
+                expert_banks
+            } else {
+                vec![]
+            },
         },
         bindings,
     )?;

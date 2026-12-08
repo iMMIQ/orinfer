@@ -403,7 +403,14 @@ impl Executor {
         // Buffers below that no weights/paged/lazy/deferred path claims would
         // each take an individual cuMemAlloc; carve them from one fixed arena
         // so load cost scales with bytes instead of the buffer count.
-        let mut direct_offsets: BTreeMap<&str, u64> = BTreeMap::new();
+        enum BufferKind {
+            Weight(usize),
+            Paged,
+            Strided(usize),
+            Deferred,
+            Fixed(u64),
+        }
+        let mut planned = Vec::with_capacity(manifest.buffers.len());
         let mut direct_cursor: u64 = 0;
         for b in &manifest.buffers {
             if b.data.is_some()
@@ -412,29 +419,33 @@ impl Executor {
             {
                 continue;
             }
-            let paged = expert_plan
+            let bytes = initial_buffer_bytes(manifest, b, scopes[&b.name])?;
+            let kind = if let Some(&offset) = weight_layout.offsets.get(&b.name) {
+                BufferKind::Weight(offset)
+            } else if expert_plan
                 .as_ref()
-                .is_some_and(|p| p.names.contains(&b.name));
-            let stride = lazy
-                .and_then(|kv| {
-                    kv.buffers
-                        .get(&b.name)
-                        .or_else(|| kv.prefill_workspace.get(&b.name))
-                })
-                .copied();
-            let deferred = stride.is_none() && deferred_workspace(b, scopes[&b.name])?;
-            if weight_layout.offsets.contains_key(&b.name) || paged || stride.is_some() || deferred
+                .is_some_and(|p| p.names.contains(&b.name))
             {
-                continue;
-            }
-            let bytes = initial_buffer_bytes(manifest, b, scopes[&b.name])? as u64;
-            direct_cursor = direct_cursor
-                .checked_next_multiple_of(b.alignment)
-                .ok_or("Fixed arena alignment overflow")?;
-            direct_offsets.insert(b.name.as_str(), direct_cursor);
-            direct_cursor = direct_cursor
-                .checked_add(bytes)
-                .ok_or("Fixed arena size overflow")?;
+                BufferKind::Paged
+            } else if let Some(&stride) = lazy.and_then(|kv| {
+                kv.buffers
+                    .get(&b.name)
+                    .or_else(|| kv.prefill_workspace.get(&b.name))
+            }) {
+                BufferKind::Strided(stride)
+            } else if deferred_workspace(b, scopes[&b.name])? {
+                BufferKind::Deferred
+            } else {
+                direct_cursor = direct_cursor
+                    .checked_next_multiple_of(b.alignment)
+                    .ok_or("Fixed arena alignment overflow")?;
+                let offset = direct_cursor;
+                direct_cursor = direct_cursor
+                    .checked_add(bytes as u64)
+                    .ok_or("Fixed arena size overflow")?;
+                BufferKind::Fixed(offset)
+            };
+            planned.push((b, bytes, kind));
         }
         let mut fixed_base = 0;
         if direct_cursor != 0 {
@@ -455,59 +466,43 @@ impl Executor {
         let mut weights = crate::weights::Weights::open(base, options.verify_weights)?;
         let mut uploads = Vec::new();
         let mut expert_sources = BTreeMap::new();
-        for b in &manifest.buffers {
-            if b.data.is_some()
-                && b.access == crate::artifact::Access::Read
-                && !used.contains(b.name.as_str())
-            {
-                continue;
-            }
-            let bytes = initial_buffer_bytes(manifest, b, scopes[&b.name])?;
-            let address;
-            let paged = expert_plan
-                .as_ref()
-                .is_some_and(|p| p.names.contains(&b.name));
+        for &(b, bytes, ref kind) in &planned {
             // SAFETY: Allocation length is checked by manifest validation and owned
             // by Session before any fallible operation can return.
-            let stride = lazy
-                .and_then(|kv| {
-                    kv.buffers
-                        .get(&b.name)
-                        .or_else(|| kv.prefill_workspace.get(&b.name))
-                })
-                .copied();
-            let deferred = stride.is_none() && deferred_workspace(b, scopes[&b.name])?;
             let allocation_started = Instant::now();
-            if let Some(&offset) = weight_layout.offsets.get(&b.name) {
-                address = weight_base
+            let address = match *kind {
+                BufferKind::Weight(offset) => weight_base
                     .checked_add(offset as u64)
-                    .ok_or("Weight slice address overflow")?;
-            } else if paged {
-                let reservation = super::virtual_memory::Reservation::reserve(&s, bytes, 1)?;
-                address = reservation.address;
-                s.expert_buffers
-                    .borrow_mut()
-                    .insert(b.name.clone(), reservation);
-            } else if let Some(stride) = stride {
-                let reservation = super::virtual_memory::Reservation::reserve(&s, bytes, stride)?;
-                address = reservation.address;
-                s.virtual_buffers
-                    .borrow_mut()
-                    .insert(b.name.clone(), reservation);
-            } else if deferred {
-                let reservation = super::virtual_memory::Reservation::reserve(&s, bytes, 1)?;
-                address = reservation.address;
-                s.workspace_buffers
-                    .borrow_mut()
-                    .insert(b.name.clone(), reservation);
-            } else {
-                let offset = direct_offsets
-                    .get(b.name.as_str())
-                    .ok_or("Fixed buffer missing from its arena layout")?;
-                address = fixed_base
-                    .checked_add(*offset)
-                    .ok_or("Fixed buffer address overflow")?;
-            }
+                    .ok_or("Weight slice address overflow")?,
+                BufferKind::Paged => {
+                    let reservation = super::virtual_memory::Reservation::reserve(&s, bytes, 1)?;
+                    let addr = reservation.address;
+                    s.expert_buffers
+                        .borrow_mut()
+                        .insert(b.name.clone(), reservation);
+                    addr
+                }
+                BufferKind::Strided(stride) => {
+                    let reservation =
+                        super::virtual_memory::Reservation::reserve(&s, bytes, stride)?;
+                    let addr = reservation.address;
+                    s.virtual_buffers
+                        .borrow_mut()
+                        .insert(b.name.clone(), reservation);
+                    addr
+                }
+                BufferKind::Deferred => {
+                    let reservation = super::virtual_memory::Reservation::reserve(&s, bytes, 1)?;
+                    let addr = reservation.address;
+                    s.workspace_buffers
+                        .borrow_mut()
+                        .insert(b.name.clone(), reservation);
+                    addr
+                }
+                BufferKind::Fixed(offset) => fixed_base
+                    .checked_add(offset)
+                    .ok_or("Fixed buffer address overflow")?,
+            };
             load_stages.buffer_alloc_s += allocation_started.elapsed().as_secs_f64();
             if address % b.alignment != 0 {
                 return Err("Model allocation alignment".into());
@@ -519,7 +514,7 @@ impl Executor {
             }
             if b.data.is_some() {
                 let t = Instant::now();
-                if paged {
+                if matches!(kind, BufferKind::Paged) {
                     if options.verify_weights {
                         weights.read(b)?;
                     }
@@ -545,7 +540,7 @@ impl Executor {
                     });
                     weight_io_hash_s += t.elapsed().as_secs_f64();
                 }
-            } else if stride.is_none() && !deferred {
+            } else if !matches!(kind, BufferKind::Strided(_) | BufferKind::Deferred) {
                 // SAFETY: Whole allocation is owned and not in use yet.
                 unsafe {
                     check(
@@ -828,9 +823,9 @@ impl Executor {
         }
         // Sequence buffers carved from the fixed arena are interior slices of
         // one allocation: lease growth and idle reclaim must skip their free.
-        for name in direct_offsets.keys() {
-            if sequence.addresses.contains_key(*name) {
-                sequence.mark_fixed_slice(name);
+        for &(b, _, ref kind) in &planned {
+            if matches!(kind, BufferKind::Fixed(_)) && sequence.addresses.contains_key(&b.name) {
+                sequence.mark_fixed_slice(&b.name);
             }
         }
         Ok((executor, stats))
@@ -1211,85 +1206,72 @@ impl Executor {
         }
         Ok(())
     }
-    pub(super) fn ensure_program_kernels(&self, name: &str) -> Result<()> {
+    fn ensure_kernels_ready(&self, names: &[&str], extra_pending: &[(&str, usize)]) -> Result<()> {
         let direct = self.direct.as_ref().ok_or("Missing direct bindings")?;
-        let operations = direct
-            .programs
-            .get(name)
-            .ok_or_else(|| format!("Unknown program {name}"))?;
         {
             let mut bindings = direct.kernels.borrow_mut();
-            let mut pending = vec![];
-            for operation in operations {
-                if let crate::model::Operation::Kernel { name } = operation {
-                    let kernel = bindings
-                        .get(name)
-                        .ok_or_else(|| format!("Unknown kernel {name}"))?;
-                    if !kernel.workspaces_ready {
-                        for argument in &kernel.spec.args {
-                            if let Argument::Buffer { name } | Argument::BufferSlice { name, .. } =
-                                argument
-                            {
-                                pending.push((name.as_str(), self.sizes[name]));
-                            }
+            let mut pending: Vec<(&str, usize)> = extra_pending.to_vec();
+            for &name in names {
+                let kernel = bindings
+                    .get(name)
+                    .ok_or_else(|| format!("Unknown kernel {name}"))?;
+                if !kernel.workspaces_ready {
+                    for argument in &kernel.spec.args {
+                        if let Argument::Buffer { name } | Argument::BufferSlice { name, .. } =
+                            argument
+                        {
+                            pending.push((name.as_str(), self.sizes[name]));
                         }
                     }
                 }
             }
             if !pending.is_empty() {
                 self.ensure_workspaces(pending)?;
-                for operation in operations {
-                    if let crate::model::Operation::Kernel { name } = operation
-                        && let Some(kernel) = bindings.get_mut(name)
-                    {
+                for &name in names {
+                    if let Some(kernel) = bindings.get_mut(name) {
                         kernel.workspaces_ready = true;
                     }
                 }
             }
         }
-        for operation in operations {
-            if let crate::model::Operation::Kernel { name } = operation {
-                self.ensure_kernel(name)?;
-            }
+        for &name in names {
+            self.ensure_kernel(name)?;
         }
         Ok(())
+    }
+    pub(super) fn ensure_program_kernels(&self, name: &str) -> Result<()> {
+        let direct = self.direct.as_ref().ok_or("Missing direct bindings")?;
+        let operations = direct
+            .programs
+            .get(name)
+            .ok_or_else(|| format!("Unknown program {name}"))?;
+        let names: Vec<&str> = operations
+            .iter()
+            .filter_map(|op| match op {
+                crate::model::Operation::Kernel { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        self.ensure_kernels_ready(&names, &[])
     }
     pub(super) fn ensure_invocation_kernels(
         &self,
         operations: &[crate::execution::Invocation],
     ) -> Result<()> {
-        let direct = self.direct.as_ref().ok_or("Missing direct bindings")?;
-        {
-            let mut bindings = direct.kernels.borrow_mut();
-            let mut pending = vec![];
-            for invocation in operations {
-                for view in invocation.views.values() {
-                    pending.push((view.buffer.as_str(), self.sizes[&view.buffer]));
-                }
-                if let crate::model::Operation::Kernel { name } = &invocation.operation {
-                    let kernel = bindings
-                        .get(name)
-                        .ok_or_else(|| format!("Unknown kernel {name}"))?;
-                    if !kernel.workspaces_ready {
-                        for argument in &kernel.spec.args {
-                            if let Argument::Buffer { name } | Argument::BufferSlice { name, .. } =
-                                argument
-                            {
-                                pending.push((name.as_str(), self.sizes[name]));
-                            }
-                        }
-                    }
-                } else {
-                    let names: Vec<&str> = match &invocation.operation {
-                        crate::model::Operation::Copy {
-                            source,
-                            destination,
-                            ..
-                        } => vec![source, destination],
-                        crate::model::Operation::Zero { destination, .. } => vec![destination],
-                        _ => vec![],
-                    };
-                    for name in names {
+        let mut names = Vec::new();
+        let mut pending = Vec::new();
+        for invocation in operations {
+            for view in invocation.views.values() {
+                pending.push((view.buffer.as_str(), self.sizes[&view.buffer]));
+            }
+            match &invocation.operation {
+                crate::model::Operation::Kernel { name } => names.push(name.as_str()),
+                crate::model::Operation::Copy {
+                    source,
+                    destination,
+                    ..
+                } => {
+                    for name in [source.as_str(), destination.as_str()] {
                         let name = invocation
                             .views
                             .get(name)
@@ -1297,24 +1279,16 @@ impl Executor {
                         pending.push((name, self.sizes[name]));
                     }
                 }
-            }
-            if !pending.is_empty() {
-                self.ensure_workspaces(pending)?;
-                for invocation in operations {
-                    if let crate::model::Operation::Kernel { name } = &invocation.operation
-                        && let Some(kernel) = bindings.get_mut(name)
-                    {
-                        kernel.workspaces_ready = true;
-                    }
+                crate::model::Operation::Zero { destination, .. } => {
+                    let name = invocation
+                        .views
+                        .get(destination.as_str())
+                        .map_or(destination.as_str(), |v| v.buffer.as_str());
+                    pending.push((name, self.sizes[name]));
                 }
             }
         }
-        for invocation in operations {
-            if let crate::model::Operation::Kernel { name } = &invocation.operation {
-                self.ensure_kernel(name)?;
-            }
-        }
-        Ok(())
+        self.ensure_kernels_ready(&names, &pending)
     }
 
     pub(super) fn ensure_kv(&self, program: &str) -> Result<()> {

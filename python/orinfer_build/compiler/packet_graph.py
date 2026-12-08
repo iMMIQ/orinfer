@@ -248,7 +248,7 @@ def compile_package(data, package, manifest, origin, operator, output, cache, la
     import copy
     import types
     from kernels.cuda.model.retained import primitive as retained
-    from orinfer_build.models.qwen35.rebuild_mtp import ExistingWeights
+    from orinfer_build.models.qwen35.storage import ExistingWeights
     from orinfer_build.models.qwen35.compiler import Aot
     from orinfer_build.compiler.host_compiler import Compiler
 

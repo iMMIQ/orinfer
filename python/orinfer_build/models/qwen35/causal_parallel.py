@@ -7,9 +7,10 @@ from kernels.shared.rows import explicit_scalar
 from orinfer_build.models.qwen35.parallel import (
     LANES,
     ROW_BUFFERS,
-    state_role,
     attention_pointers,
+    deferred_gdn_pointers,
     geometry,
+    state_role,
 )
 from orinfer_build.compiler.private_rows import PrivateRows
 from orinfer_build.compiler.compile import compile_function, instantiate as invoke
@@ -156,17 +157,7 @@ def build(b, *, attention=None, conv=None):
                 prepared = original[f"qwen_rows/layer{layer}/private/prepare"]
                 pointers = attention_pointers(pointers, b.aot.compiler.pointers(prepared))
             if role == "recurrent":
-                pointers.update(
-                    {
-                        arg: dict(kind="buffer", name=f"L{layer}_{target}")
-                        for arg, target in dict(
-                            LogK="GdnLogKey",
-                            LogD="GdnLogDelta",
-                            LogG="GdnLogGate",
-                            Count="GdnLogCount",
-                        ).items()
-                    }
-                )
+                pointers.update(deferred_gdn_pointers(layer))
             modes, pointers = private.bind(fn, pointers, extents=dict.fromkeys(variables, 8))
             entries.append((layer, emitted, fn, variables, modes, pointers))
     offsets, cursor, columns = private.layout()

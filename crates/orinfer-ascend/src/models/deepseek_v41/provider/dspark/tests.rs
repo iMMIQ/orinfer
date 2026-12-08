@@ -535,7 +535,10 @@ fn block_draft_matches_target_with_prefix_restore_and_cancellation() {
             }
         }
     }
-    runtime.team.exchange(Command::Evict(1_000_128)).unwrap();
+    runtime
+        .team
+        .exchange(Command::Evict(vec![1_000_128]))
+        .unwrap();
     runtime.finish_request(&mut request, false).unwrap();
     eprintln!("DSPARK_STATE accepted-prefix lengths 1..{verification_rows} passed");
     let mut short_reference: Option<Vec<u32>> = None;

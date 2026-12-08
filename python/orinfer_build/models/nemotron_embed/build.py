@@ -50,19 +50,7 @@ class Builder(Projections):
             ("T", self.capacity, 2048, 6144, 3072, 1024),
             ("V", self.patches, 1024, 4096, 1024, 1024),
         ]:
-            for role, width in [
-                ("Hidden", h),
-                ("Norm", h),
-                ("QKV", q + 2 * kv),
-                ("Q", q),
-                ("K", kv),
-                ("Value", kv),
-                ("Attention", q),
-                ("Product", h),
-                ("GateUp", 2 * f),
-                ("FFN", f),
-            ]:
-                w.fixed(p + role, "f16", [rows, width])
+            self.transformer_workspace(p, rows, h, f, q, kv)
         w.fixed("A8", "i8", [max(self.capacity, self.patches) * 6144])
         w.fixed("AS", "f16", [max(self.capacity, self.patches)])
         # Produce tables with the checkpoint's reference implementation, offline.
@@ -90,23 +78,8 @@ class Builder(Projections):
             else ("T", "language_model.layers", 16, 2048, 6144, 3072, 1024, 24, 8)
         )
         section = "vision" if vision else "text"
-        for layer in range(layers):
-            base, prefix = f"{section}/layer{layer}", f"{root}.{layer}."
-            attn = prefix + ("attention." if vision else "self_attn.")
-            mlp = prefix + ("feed_forward." if vision else "mlp.")
-            self.norm(
-                base + "/norm1",
-                p + "Hidden",
-                p + "Norm",
-                prefix + ("attention_norm.weight" if vision else "input_layernorm.weight"),
-                h,
-                vision=vision,
-            )
-            self.activation_input(base + "/rotate_qkv", p + "Norm", h, vision=vision)
-            fused = self.w.combined_projection(
-                attn + "qkv_proj.weight", [attn + role + "_proj.weight" for role in ("q", "k", "v")]
-            )
-            self.projection(base + "/qkv", fused, q + 2 * kv, h, p + "QKV", vision=vision)
+
+        def emit_rope(base, _attn):
             self.emit(
                 base + "/rope",
                 f"rope-{vision}-grouped",
@@ -130,61 +103,19 @@ class Builder(Projections):
                 ),
                 vision=vision,
             )
-            self.attention(
-                base + "/attention",
+
+        for layer in range(layers):
+            self.transformer_layer(
+                f"{section}/layer{layer}",
+                f"{root}.{layer}.",
+                p,
+                h,
+                f,
                 q,
+                kv,
                 heads,
                 kv_heads,
-                dict(
-                    Q=p + "Q",
-                    K=p + "K",
-                    V=p + "Value",
-                    Length="VisionLength" if vision else "RowRanges",
-                    Y=p + "Attention",
-                ),
-                vision=vision,
-            )
-            self.activation_input(
-                base + "/quantize_o", p + "Attention", q, compressed=False, vision=vision
-            )
-            self.projection(base + "/o", attn + "o_proj.weight", h, q, p + "Product", vision=vision)
-            self.emit(
-                base + "/add1",
-                f"add-{h}-tile1024",
-                lambda: primitive(e.add, self.capacity, h, block_size=1024),
-                dict(X=p + "Product", Residual=p + "Hidden", Y=p + "Hidden"),
-                vision=vision,
-            )
-            self.norm(
-                base + "/norm2",
-                p + "Hidden",
-                p + "Norm",
-                prefix + ("ffn_norm.weight" if vision else "post_attention_layernorm.weight"),
-                h,
-                vision=vision,
-            )
-            self.activation_input(base + "/rotate_gateup", p + "Norm", h, vision=vision)
-            fused = self.w.combined_projection(
-                mlp + "gate_up_proj.weight",
-                [mlp + role + "_proj.weight" for role in ("gate", "up")],
-            )
-            self.projection(base + "/gate_up", fused, 2 * f, h, p + "GateUp", vision=vision)
-            self.emit(
-                base + "/swiglu",
-                f"swiglu-{f}-tile1024",
-                lambda: primitive(e.activation, self.capacity, f, block_size=1024),
-                dict(X=p + "GateUp", Y=p + "FFN"),
-                vision=vision,
-            )
-            self.activation_input(base + "/rotate_down", p + "FFN", f, vision=vision)
-            self.projection(
-                base + "/down", mlp + "down_proj.weight", h, f, p + "Product", vision=vision
-            )
-            self.emit(
-                base + "/add2",
-                f"add-{h}-tile1024",
-                lambda: primitive(e.add, self.capacity, h, block_size=1024),
-                dict(X=p + "Product", Residual=p + "Hidden", Y=p + "Hidden"),
+                emit_rope=emit_rope,
                 vision=vision,
             )
 

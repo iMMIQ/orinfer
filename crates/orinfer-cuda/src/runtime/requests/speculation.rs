@@ -466,15 +466,6 @@ impl ModelRuntime {
         self.select_auto_speculation(requests, joint, options, slack)
             .map(|choice| choice.selected)
     }
-    #[cfg(test)]
-    pub(super) fn speculative_mixed_step(
-        &mut self,
-        requests: &mut [&mut RequestState],
-        selected: &[(usize, usize)],
-        output: &mut Vec<StepOutput>,
-    ) -> Result<()> {
-        self.speculative_mixed_step_with(requests, selected, output, &mut || {})
-    }
     pub(super) fn speculative_mixed_step_with(
         &mut self,
         requests: &mut [&mut RequestState],
@@ -495,16 +486,6 @@ impl ModelRuntime {
             return Err("Invalid mixed speculative work".into());
         }
         self.speculative_packet_step(requests, &decoders, &prefills, output, overlap)
-    }
-
-    #[cfg(test)]
-    pub(super) fn speculative_batch_step(
-        &mut self,
-        requests: &mut [&mut RequestState],
-        selected: &[(usize, usize)],
-        output: &mut Vec<StepOutput>,
-    ) -> Result<()> {
-        self.speculative_packet_step(requests, selected, &[], output, &mut || {})
     }
 
     pub(super) fn speculative_packet_step(
@@ -903,25 +884,15 @@ impl ModelRuntime {
                 && (!r.is_lookup || matches!(r.plan.tokens, 3 | 4 | 8 | 13 | 24))
         });
         let seg_keys: Vec<_> = segments.iter().map(|s| (s.slot, s.tokens)).collect();
-        if sync_after {
-            self.execution.execute_cached_batch_operation_with(
-                operation,
-                seg_keys,
-                &plan,
-                decode,
-                allow_capture,
-                overlap,
-            )?;
-        } else {
-            self.execution.execute_cached_batch_operation_async_with(
-                operation,
-                seg_keys,
-                &plan,
-                decode,
-                allow_capture,
-                overlap,
-            )?;
-        }
+        self.execution.execute_cached_batch_operation_with(
+            operation,
+            seg_keys,
+            &plan,
+            decode,
+            allow_capture,
+            sync_after,
+            overlap,
+        )?;
         Ok(segments)
     }
 
@@ -1393,7 +1364,20 @@ impl ModelRuntime {
             });
             want_shortlist.push(false);
         }
-        for (&idx, history) in lookup_indices.iter().zip(lookup_histories) {
+        let ordinary_and_lookup_rows = rows.len()
+            + lookup_indices
+                .iter()
+                .map(|&idx| rounds[idx].1.plan.tokens)
+                .sum::<usize>();
+        for (&idx, (history, shortlist)) in lookup_indices
+            .iter()
+            .zip(lookup_histories.iter().map(|h| (h, false)))
+            .chain(
+                mtp_indices
+                    .iter()
+                    .zip(mtp_histories.iter().map(|h| (h, true))),
+            )
+        {
             let (i, round) = &rounds[idx];
             let req = &requests[*i];
             for offset in 0..round.plan.tokens {
@@ -1406,24 +1390,7 @@ impl ModelRuntime {
                     step: req.generated + offset,
                     mask: None,
                 });
-                want_shortlist.push(false);
-            }
-        }
-        let ordinary_and_lookup_rows = rows.len();
-        for (&idx, history) in mtp_indices.iter().zip(mtp_histories) {
-            let (i, round) = &rounds[idx];
-            let req = &requests[*i];
-            for offset in 0..round.plan.tokens {
-                rows.push(SamplingRow {
-                    source: (&spec.verification_logits, req.slot, offset),
-                    history: history
-                        .as_deref()
-                        .map_or(&[][..], |h| &h[..req.history.len() + offset]),
-                    options: &req.sampling,
-                    step: req.generated + offset,
-                    mask: None,
-                });
-                want_shortlist.push(true);
+                want_shortlist.push(shortlist);
             }
         }
         let slots: Vec<_> = decoders
@@ -1699,28 +1666,7 @@ impl ModelRuntime {
         sync_after: bool,
     ) -> Result<()> {
         use orinfer_model_sdk::packet::BatchOperation;
-        let (plan, bindings) = self
-            .batch_plans
-            .cached_batch(segments, BatchOperation::Commit)?;
-        self.upload_spec_bindings(segments, BatchOperation::Commit, bindings)?;
-        if sync_after {
-            self.execution.execute_cached_batch_operation(
-                BatchOperation::Commit,
-                segments.iter().map(|s| (s.slot, s.tokens)).collect(),
-                &plan,
-                true,
-                true,
-            )
-        } else {
-            self.execution.execute_cached_batch_operation_async_with(
-                BatchOperation::Commit,
-                segments.iter().map(|s| (s.slot, s.tokens)).collect(),
-                &plan,
-                true,
-                true,
-                &mut || {},
-            )
-        }
+        self.execute_spec_packet_sync(segments, BatchOperation::Commit, true, sync_after)
     }
     fn upload_spec_bindings(
         &mut self,
@@ -1758,7 +1704,7 @@ impl ModelRuntime {
                         .ok_or("Missing commit pointer table")?;
                     tables.push((table.as_str(), 0..prefix));
                 }
-                BatchOperation::Verification => {
+                BatchOperation::Verification | BatchOperation::MixedRows { .. } => {
                     let table = spec
                         .verification_table
                         .as_ref()
@@ -1772,42 +1718,29 @@ impl ModelRuntime {
                         )?;
                         offset += segment.tokens;
                     }
-                    tables.push((table.buffer.as_str(), 0..prefix));
-                }
-                BatchOperation::MixedRows { prefills } => {
-                    let table = spec
-                        .verification_table
-                        .as_ref()
-                        .ok_or("Missing verification pointer table")?;
-                    let mut offset = 0;
-                    for segment in segments {
-                        self.execution.upload_sequence_ids(
-                            segment.slot,
-                            &table.row_offset,
-                            &[offset as u32],
-                        )?;
-                        offset += segment.tokens;
-                    }
-                    let layers = self
-                        .manifest
-                        .batch_layout
-                        .as_ref()
-                        .map_or(0, |l| l.layers.len());
-                    let verified_count = segments.len().saturating_sub(usize::from(prefills));
-                    let causal_len = verified_count * layers * table.columns.len();
-                    if causal_len > prefix {
-                        return Err("Truncated mixed verification pointer table".into());
-                    }
-                    if causal_len != 0 {
-                        tables.push((table.buffer.as_str(), 0..causal_len));
-                    }
-                    if causal_len < prefix {
-                        let state = self
+                    if let BatchOperation::MixedRows { prefills } = phase {
+                        let layers = self
                             .manifest
-                            .state_pointer_table
+                            .batch_layout
                             .as_ref()
-                            .ok_or("Missing ordinary state table for mixed decode packet")?;
-                        tables.push((state.buffer.as_str(), causal_len..prefix));
+                            .map_or(0, |l| l.layers.len());
+                        let verified_count = segments.len().saturating_sub(usize::from(prefills));
+                        let causal_len = verified_count * layers * table.columns.len();
+                        if causal_len > prefix {
+                            return Err("Truncated mixed verification pointer table".into());
+                        }
+                        if causal_len != 0 {
+                            tables.push((table.buffer.as_str(), 0..causal_len));
+                        }
+                        if causal_len < prefix {
+                            let state =
+                                self.manifest.state_pointer_table.as_ref().ok_or(
+                                    "Missing ordinary state table for mixed decode packet",
+                                )?;
+                            tables.push((state.buffer.as_str(), causal_len..prefix));
+                        }
+                    } else {
+                        tables.push((table.buffer.as_str(), 0..prefix));
                     }
                 }
                 _ => return Err("Unexpected MTP table bindings".into()),
@@ -1833,12 +1766,9 @@ impl ModelRuntime {
         phase: orinfer_model_sdk::packet::BatchOperation,
         execution_phase: ExecutionPhase,
     ) -> Result<()> {
-        let (plan, bindings) = self.batch_plans.cached_batch(segments, phase)?;
-        self.upload_spec_bindings(segments, phase, bindings)?;
-        self.execution.execute_cached_batch_operation(
+        self.execute_spec_packet_sync(
+            segments,
             phase,
-            segments.iter().map(|s| (s.slot, s.tokens)).collect(),
-            &plan,
             execution_phase == ExecutionPhase::Decode,
             true,
         )
@@ -1848,23 +1778,62 @@ impl ModelRuntime {
         segments: &[BatchSegment],
         phase: orinfer_model_sdk::packet::BatchOperation,
     ) -> Result<()> {
+        self.execute_spec_packet_sync(segments, phase, true, false)
+    }
+    fn execute_spec_packet_sync(
+        &mut self,
+        segments: &[BatchSegment],
+        phase: orinfer_model_sdk::packet::BatchOperation,
+        decode: bool,
+        sync_after: bool,
+    ) -> Result<()> {
         let (plan, bindings) = self.batch_plans.cached_batch(segments, phase)?;
         self.upload_spec_bindings(segments, phase, bindings)?;
-        self.execution.execute_cached_batch_operation_async_with(
+        self.execution.execute_cached_batch_operation_with(
             phase,
             segments.iter().map(|s| (s.slot, s.tokens)).collect(),
             &plan,
+            decode,
             true,
-            true,
+            sync_after,
             &mut || {},
         )
+    }
+    fn run_warm_segments(
+        &mut self,
+        mut segments: Vec<BatchSegment>,
+        endpoints: &[BatchSegment],
+        is_last: bool,
+    ) -> Result<()> {
+        use orinfer_model_sdk::packet::BatchOperation;
+        // Canonicalize segment order by token count so indirect CUDA graphs
+        // share one capture across all permutations of the same multiset.
+        segments.sort_unstable_by_key(|s| (s.tokens, s.slot));
+        // Each owner processes its complete causal chain once. Only dense
+        // projection/MoE rows are joined; heads consume request endpoints.
+        if self
+            .batch_plans
+            .supports_batch(&segments, BatchOperation::WarmHead)
+        {
+            if is_last {
+                self.execute_spec_packet_async(&segments, BatchOperation::WarmHead)
+            } else {
+                self.execute_spec_packet(&segments, BatchOperation::WarmHead)
+            }
+        } else {
+            self.execute_spec_packet(&segments, BatchOperation::Warm)?;
+            if is_last {
+                self.execute_spec_packet_async(endpoints, BatchOperation::DraftHead)
+            } else {
+                self.execute_spec_packet(endpoints, BatchOperation::DraftHead)
+            }
+        }
     }
     fn warm_committed_batch(
         &mut self,
         requests: &mut [&mut RequestState],
         committed: &[(usize, CommittedRound)],
     ) -> Result<()> {
-        use orinfer_model_sdk::packet::BatchOperation;
         let spec = self.manifest.mtp.clone().ok_or("Missing MTP adapter")?;
         let capacity = spec.batch_warm_capacity.max(
             *spec
@@ -1898,43 +1867,15 @@ impl ModelRuntime {
                     round.position,
                     tokens,
                 )?;
-                segments.push(BatchSegment {
-                    slot: requests[*i].slot,
-                    tokens,
-                });
-                endpoints.push(BatchSegment {
-                    slot: requests[*i].slot,
-                    tokens: 1,
-                });
+                segments.push(BatchSegment { slot, tokens });
+                endpoints.push(BatchSegment { slot, tokens: 1 });
                 rows += tokens;
                 cursor += 1;
             }
             if segments.is_empty() {
                 return Err("Accepted warm chain exceeds native packet capacity".into());
             }
-            // Canonicalize segment order by token count so indirect CUDA graphs
-            // share one capture across all permutations of the same multiset.
-            segments.sort_unstable_by_key(|s| (s.tokens, s.slot));
-            // Each owner processes its complete causal chain once. Only dense
-            // projection/MoE rows are joined; heads consume request endpoints.
-            let is_last = cursor == committed.len();
-            if self
-                .batch_plans
-                .supports_batch(&segments, BatchOperation::WarmHead)
-            {
-                if is_last {
-                    self.execute_spec_packet_async(&segments, BatchOperation::WarmHead)?;
-                } else {
-                    self.execute_spec_packet(&segments, BatchOperation::WarmHead)?;
-                }
-            } else {
-                self.execute_spec_packet(&segments, BatchOperation::Warm)?;
-                if is_last {
-                    self.execute_spec_packet_async(&endpoints, BatchOperation::DraftHead)?;
-                } else {
-                    self.execute_spec_packet(&endpoints, BatchOperation::DraftHead)?;
-                }
-            }
+            self.run_warm_segments(segments, &endpoints, cursor == committed.len())?;
         }
         let total: usize = committed.iter().map(|(_, c)| c.tokens.len()).sum();
         let seconds = at.elapsed().as_secs_f64();
@@ -1949,7 +1890,6 @@ impl ModelRuntime {
         selected: &[(usize, usize)],
         cursors: &mut [[i32; 2]],
     ) -> Result<()> {
-        use orinfer_model_sdk::packet::BatchOperation;
         let spec = self.manifest.mtp.clone().ok_or("Missing MTP adapter")?;
         let ring = spec
             .hidden_ring
@@ -2017,25 +1957,7 @@ impl ModelRuntime {
             if segments.is_empty() {
                 break;
             }
-            segments.sort_unstable_by_key(|s| (s.tokens, s.slot));
-            let is_last = cursor == pending.len();
-            if self
-                .batch_plans
-                .supports_batch(&segments, BatchOperation::WarmHead)
-            {
-                if is_last {
-                    self.execute_spec_packet_async(&segments, BatchOperation::WarmHead)?;
-                } else {
-                    self.execute_spec_packet(&segments, BatchOperation::WarmHead)?;
-                }
-            } else {
-                self.execute_spec_packet(&segments, BatchOperation::Warm)?;
-                if is_last {
-                    self.execute_spec_packet_async(&endpoints, BatchOperation::DraftHead)?;
-                } else {
-                    self.execute_spec_packet(&endpoints, BatchOperation::DraftHead)?;
-                }
-            }
+            self.run_warm_segments(segments, &endpoints, cursor == pending.len())?;
             for &(idx, i, position, _) in &pending[start..cursor] {
                 requests[i].warm.tokens = position;
                 cursors[idx][1] = position as i32;
@@ -2114,34 +2036,13 @@ impl ModelRuntime {
                     .unwrap_or(segments.len());
                 let chunks: Vec<_> = segments.chunks(lanes.max(1)).collect();
                 for (c_idx, chunk) in chunks.iter().enumerate() {
-                    let (plan, bindings) = self
-                        .batch_plans
-                        .cached_batch(chunk, orinfer_model_sdk::packet::BatchOperation::Draft)?;
-                    self.upload_spec_bindings(
+                    let async_last = all_shortlist && c_idx + 1 == chunks.len();
+                    self.execute_spec_packet_sync(
                         chunk,
                         orinfer_model_sdk::packet::BatchOperation::Draft,
-                        bindings,
+                        true,
+                        !async_last,
                     )?;
-                    let seg_keys: Vec<_> = chunk.iter().map(|s| (s.slot, s.tokens)).collect();
-                    let async_last = all_shortlist && c_idx + 1 == chunks.len();
-                    if async_last {
-                        self.execution.execute_cached_batch_operation_async_with(
-                            orinfer_model_sdk::packet::BatchOperation::Draft,
-                            seg_keys,
-                            &plan,
-                            true,
-                            true,
-                            &mut || {},
-                        )?;
-                    } else {
-                        self.execution.execute_cached_batch_operation(
-                            orinfer_model_sdk::packet::BatchOperation::Draft,
-                            seg_keys,
-                            &plan,
-                            true,
-                            true,
-                        )?;
-                    }
                 }
             } else if let Some(segment) = segments.first() {
                 self.execution.activate_sequence(segment.slot)?;
@@ -2150,22 +2051,20 @@ impl ModelRuntime {
             let slots: Vec<_> = active.iter().map(|&j| requests[drafts[j].0].slot).collect();
             let mut draft_shortlists: Vec<Option<crate::sampling::Distribution>> =
                 vec![None; active.len()];
+            let draft_logits = spec.draft_logits.clone();
+            let make_draft_row = |j: usize| {
+                let (i, draft) = &drafts[j];
+                let req = &requests[*i];
+                SamplingRow {
+                    source: (&draft_logits, req.slot, 0),
+                    history: draft.history.as_deref().unwrap_or(&[]),
+                    options: &req.sampling,
+                    step: req.generated + draft.round.drafts.len(),
+                    mask: None,
+                }
+            };
             let controls: Vec<[i32; 2]> = if all_shortlist && let Some(ref batch) = batch_opt {
-                let draft_logits = spec.draft_logits.clone();
-                let rows_spec: Vec<_> = active
-                    .iter()
-                    .map(|&j| {
-                        let (i, draft) = &drafts[j];
-                        let req = &requests[*i];
-                        SamplingRow {
-                            source: (&draft_logits, req.slot, 0),
-                            history: draft.history.as_deref().unwrap_or(&[]),
-                            options: &req.sampling,
-                            step: req.generated + draft.round.drafts.len(),
-                            mask: None,
-                        }
-                    })
-                    .collect();
+                let rows_spec: Vec<_> = active.iter().map(|&j| make_draft_row(j)).collect();
                 let want = vec![true; rows_spec.len()];
                 let mut seq_slices = Vec::with_capacity(slots.len() * 2);
                 for &slot in &slots {
@@ -2205,20 +2104,9 @@ impl ModelRuntime {
                         }
                     }
                     if !indices.is_empty() && indices.len() <= batch.capacity {
-                        let draft_logits = spec.draft_logits.clone();
                         let rows_spec: Vec<_> = indices
                             .iter()
-                            .map(|&pos| {
-                                let (i, draft) = &drafts[active[pos]];
-                                let req = &requests[*i];
-                                SamplingRow {
-                                    source: (&draft_logits, req.slot, 0),
-                                    history: draft.history.as_deref().unwrap_or(&[]),
-                                    options: &req.sampling,
-                                    step: req.generated + draft.round.drafts.len(),
-                                    mask: None,
-                                }
-                            })
+                            .map(|&pos| make_draft_row(active[pos]))
                             .collect();
                         if let Ok(dists) = self.gpu_sampling_shortlists(batch, &rows_spec) {
                             for (pos, dist) in indices.into_iter().zip(dists) {
@@ -2461,6 +2349,35 @@ impl ModelRuntime {
         if status != 0 || selected < 0 || selected as usize >= vocab {
             return Err("Invalid request draft token".into());
         }
+        let download_draft_dist = |execution: &mut Executor,
+                                   req: &mut RequestState,
+                                   draft_decoder: &mut crate::sampling::Decoder|
+         -> Result<_> {
+            execution.activate_sequence(req.slot)?;
+            let raw = execution.download_bytes(&spec.draft_logits, vocab * 4)?;
+            let fallback_history;
+            let hist: &[u32] = match draft_history.as_deref() {
+                Some(h) => h,
+                None => {
+                    let mut h = req.history.clone();
+                    h.extend_from_slice(drafts);
+                    fallback_history = h;
+                    &fallback_history
+                }
+            };
+            Ok(draft_decoder
+                .law_validated(
+                    &floats(&raw, crate::artifact::Dtype::F32),
+                    hist,
+                    &draft_options,
+                )
+                .inspect_err(|error| {
+                    if draft_decoder.failure().is_some() {
+                        req.decoder.fail(error.clone());
+                    }
+                })?
+                .distribution)
+        };
         let token = if !host_sampling {
             let token = match draft_decoder
                 .greedy_candidate(selected as u32, vocab)
@@ -2470,35 +2387,7 @@ impl ModelRuntime {
                     }
                 })? {
                 Some(token) => token,
-                None => {
-                    self.execution.activate_sequence(req.slot)?;
-                    let raw = self
-                        .execution
-                        .download_bytes(&spec.draft_logits, vocab * 4)?;
-                    let fallback_history;
-                    let hist: &[u32] = match draft_history.as_deref() {
-                        Some(h) => h,
-                        None => {
-                            let mut h = req.history.clone();
-                            h.extend_from_slice(drafts);
-                            fallback_history = h;
-                            &fallback_history
-                        }
-                    };
-                    draft_decoder
-                        .law_validated(
-                            &floats(&raw, crate::artifact::Dtype::F32),
-                            hist,
-                            &draft_options,
-                        )
-                        .inspect_err(|error| {
-                            if draft_decoder.failure().is_some() {
-                                req.decoder.fail(error.clone());
-                            }
-                        })?
-                        .distribution
-                        .draw(0.0)?
-                }
+                None => download_draft_dist(&mut self.execution, req, draft_decoder)?.draw(0.0)?,
             };
             if token != selected as u32 {
                 self.execution
@@ -2509,35 +2398,9 @@ impl ModelRuntime {
             })?;
             token
         } else {
-            let distribution = if let Some(dist) = shortlist {
-                dist
-            } else {
-                self.execution.activate_sequence(req.slot)?;
-                let raw = self
-                    .execution
-                    .download_bytes(&spec.draft_logits, vocab * 4)?;
-                let fallback_history;
-                let hist: &[u32] = match draft_history.as_deref() {
-                    Some(h) => h,
-                    None => {
-                        let mut h = req.history.clone();
-                        h.extend_from_slice(drafts);
-                        fallback_history = h;
-                        &fallback_history
-                    }
-                };
-                draft_decoder
-                    .law_validated(
-                        &floats(&raw, crate::artifact::Dtype::F32),
-                        hist,
-                        &draft_options,
-                    )
-                    .inspect_err(|error| {
-                        if draft_decoder.failure().is_some() {
-                            req.decoder.fail(error.clone());
-                        }
-                    })?
-                    .distribution
+            let distribution = match shortlist {
+                Some(dist) => dist,
+                None => download_draft_dist(&mut self.execution, req, draft_decoder)?,
             };
             let token = distribution.draw(crate::sampling::counter_uniform(
                 req.sampling.seed,
@@ -2952,355 +2815,5 @@ impl ModelRuntime {
             }])?;
         }
         self.finish_verified_round(req, committed, deferred)
-    }
-}
-
-#[cfg(test)]
-#[path = "tests/mtp_graph.rs"]
-mod graph_tests;
-
-#[cfg(test)]
-#[path = "tests/verification.rs"]
-mod verification_tests;
-
-#[cfg(test)]
-mod policy_tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "Requires real MTP model and exclusive GPU experiment lock"]
-    fn validate_flash_warm_input_ownership() {
-        #[derive(serde::Deserialize)]
-        struct Fixture {
-            model: std::path::PathBuf,
-            cases: Vec<GenerationInput>,
-            cuda_graph: String,
-        }
-        let fixture: Fixture = crate::model::read(&std::path::PathBuf::from(
-            std::env::var("ORINFER_BATCH_FIXTURE").unwrap(),
-        ))
-        .unwrap();
-        let mut model = ModelRuntime::load_with_options(
-            &fixture.model,
-            LoadOptions {
-                cuda_graph: fixture.cuda_graph.parse().unwrap(),
-                prefix_cache_bytes: 0,
-                mtp_drafts: Some(3),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let spec = model.manifest.mtp.clone().unwrap();
-        let mut requests = Vec::new();
-        let mut committed = Vec::new();
-        for (i, input) in fixture.cases.into_iter().take(2).enumerate() {
-            let mut req = model.start_request(input, &|| false).unwrap();
-            while req.prefilling {
-                model
-                    .with_request(&mut req, |m, r| {
-                        m.advance_prefill(r, r.input.len().min(4096), false)
-                    })
-                    .unwrap();
-            }
-            let round = model
-                .with_request(&mut req, |m, r| {
-                    let Preparation::Round(round) = m.prepare_speculative_round(r, 4)? else {
-                        return Err("Expected a live speculative round".into());
-                    };
-                    m.verify_single_round(r, &round)?;
-                    let committed = m.sample_verified_round(r, round, None, None)?;
-                    m.restore_verified_cursor(r, &committed, false)?;
-                    Ok(committed)
-                })
-                .unwrap();
-            committed.push((i, round));
-            requests.push(req);
-        }
-        assert_eq!(requests.len(), 2);
-        for req in &mut requests {
-            model
-                .with_request(req, |m, _| {
-                    // A previous request/round may leave any control value.
-                    // Mapping must use this owner's newly uploaded warm length.
-                    m.upload_ids("MtpLength", &[0])?;
-                    m.upload_ids(&spec.input, &[0; 8])
-                })
-                .unwrap();
-        }
-        model
-            .warm_committed_batch(&mut requests.iter_mut().collect::<Vec<_>>(), &committed)
-            .unwrap();
-        for (i, round) in &committed {
-            model
-                .with_request(&mut requests[*i], |m, _| {
-                    assert_eq!(m.read_control("MtpLength")? as usize, round.tokens.len());
-                    assert_eq!(
-                        m.read_controls(&spec.input, round.tokens.len())?,
-                        round.tokens
-                    );
-                    assert_eq!(
-                        m.read_control(&spec.position)? as usize,
-                        round.position + round.tokens.len()
-                    );
-                    Ok(())
-                })
-                .unwrap();
-        }
-        for req in &mut requests {
-            model.finish_request(req, false).unwrap();
-        }
-    }
-    #[test]
-    #[ignore = "Requires real MTP model and exclusive GPU experiment lock"]
-    fn validate_batched_drafts_and_commits() {
-        #[derive(serde::Deserialize)]
-        struct Fixture {
-            model: std::path::PathBuf,
-            output: std::path::PathBuf,
-            cases: Vec<GenerationInput>,
-            cuda_graph: String,
-        }
-        let fixture: Fixture = crate::model::read(&std::path::PathBuf::from(
-            std::env::var("ORINFER_BATCH_FIXTURE").unwrap(),
-        ))
-        .unwrap();
-        assert!(!fixture.output.exists());
-        let mut model = ModelRuntime::load_with_options(
-            &fixture.model,
-            LoadOptions {
-                cuda_graph: fixture.cuda_graph.parse().unwrap(),
-                prefix_cache_bytes: 0,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let spec = model.manifest.mtp.clone().unwrap();
-        assert!(spec.batch_draft_profiles.last().is_some_and(|&n| n >= 8));
-        assert!(spec.batch_commit);
-        assert!(spec.batch_warm);
-        let options = scheduler::Options {
-            target_tpot_ms: 1000.,
-            memory_reserve_bytes: 0,
-            ..Default::default()
-        };
-        let source = &fixture.cases[0];
-        let input = |lane: usize| {
-            let mut tokens = source.input_tokens.clone();
-            tokens.extend([32, 32 + lane as u32]);
-            GenerationInput {
-                audios: vec![],
-                input_tokens: tokens,
-                images: source.images.clone(),
-                max_new_tokens: 16,
-                sampling: source.sampling.clone(),
-                prefix_hints: vec![],
-            }
-        };
-        let log_probs = |values: &[f32]| {
-            let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-            let norm = values
-                .iter()
-                .map(|&x| (x as f64 - max).exp())
-                .sum::<f64>()
-                .ln()
-                + max;
-            values.iter().map(|&x| x as f64 - norm).collect::<Vec<_>>()
-        };
-        let mut rows = vec![];
-        for count in [2, 3, 4, 8] {
-            let mut baselines = vec![];
-            let mut candidates = vec![];
-            for lane in 0..count {
-                let mut req = model.start_request(input(lane), &|| false).unwrap();
-                while req.prefilling {
-                    model.advance_requests(&mut [&mut req], &options).unwrap();
-                }
-                // Fix the shifted token history independently of a rounded
-                // draft selection; compare the whole distribution at each step.
-                let mut scores = vec![];
-                let mut tokens = vec![];
-                for _ in 0..3 {
-                    let selected = model
-                        .with_request(&mut req, |m, _| {
-                            let raw = m
-                                .execution
-                                .download_bytes(&spec.draft_logits, m.manifest.vocab * 4)?;
-                            scores.push(log_probs(&floats(&raw, crate::artifact::Dtype::F32)));
-                            Ok(m.read_control(&spec.token)? as u32)
-                        })
-                        .unwrap();
-                    tokens.push(selected);
-                    model
-                        .with_request(&mut req, |m, _| {
-                            m.prepare_program_inputs(&spec.draft_program, &[selected], &[])?;
-                            m.launch_rows(&spec.draft_program, 1, ExecutionPhase::Decode)
-                        })
-                        .unwrap();
-                }
-                baselines.push(scores);
-                candidates.push(tokens);
-                model.finish_request(&mut req, false).unwrap();
-            }
-            let mut requests = vec![];
-            for lane in 0..count {
-                let mut req = model.start_request(input(lane), &|| false).unwrap();
-                while req.prefilling {
-                    model.advance_requests(&mut [&mut req], &options).unwrap();
-                }
-                requests.push(req);
-            }
-            let mut max_kl = 0f64;
-            for depth in 0..3 {
-                for (lane, req) in requests.iter_mut().enumerate() {
-                    let score = model
-                        .with_request(req, |m, _| {
-                            let raw = m
-                                .execution
-                                .download_bytes(&spec.draft_logits, m.manifest.vocab * 4)?;
-                            Ok(log_probs(&floats(&raw, crate::artifact::Dtype::F32)))
-                        })
-                        .unwrap();
-                    let baseline = &baselines[lane][depth];
-                    let kl: f64 = baseline
-                        .iter()
-                        .zip(&score)
-                        .map(|(b, a)| b.exp() * (b - a))
-                        .sum();
-                    assert!(kl < 0.05, "draft KL {count}/{lane}/{depth}: {kl}");
-                    let token = candidates[lane][depth] as usize;
-                    assert!(
-                        (baseline[token] - score[token]).abs() < 0.1,
-                        "draft selected NLL delta"
-                    );
-                    max_kl = max_kl.max(kl);
-                    model
-                        .execution
-                        .ensure_sequence_program(req.slot, &spec.draft_program)
-                        .unwrap();
-                    model
-                        .prepare_program_inputs(
-                            &spec.draft_program,
-                            &[candidates[lane][depth]],
-                            &[],
-                        )
-                        .unwrap();
-                }
-                let segments: Vec<_> = requests
-                    .iter()
-                    .map(|r| BatchSegment {
-                        slot: r.slot,
-                        tokens: 1,
-                    })
-                    .collect();
-                let (plan, bindings) = model
-                    .batch_plans
-                    .batch_operation(
-                        &segments,
-                        orinfer_model_sdk::packet::BatchOperation::Draft,
-                        true,
-                    )
-                    .unwrap();
-                model
-                    .upload_spec_bindings(
-                        &segments,
-                        orinfer_model_sdk::packet::BatchOperation::Draft,
-                        std::rc::Rc::new(bindings),
-                    )
-                    .unwrap();
-                model
-                    .execution
-                    .execute_batch_operation(
-                        orinfer_model_sdk::packet::BatchOperation::Draft,
-                        segments.iter().map(|s| (s.slot, s.tokens)).collect(),
-                        &plan,
-                        true,
-                        true,
-                    )
-                    .unwrap();
-            }
-            for req in &mut requests {
-                model.finish_request(req, false).unwrap();
-            }
-            // Exercise complete native rounds with unequal histories, changing
-            // membership and tail fallback, then cancellation/arena reuse.
-            let mut outputs = vec![vec![]; count];
-            requests.clear();
-            for (lane, output) in outputs.iter_mut().enumerate() {
-                let mut req = model.start_request(input(lane), &|| false).unwrap();
-                while req.prefilling {
-                    for step in model.advance_requests(&mut [&mut req], &options).unwrap() {
-                        output.extend(step.tokens);
-                    }
-                }
-                requests.push(req);
-            }
-            let at = Instant::now();
-            for _ in 0..3 {
-                let selected: Vec<_> = requests
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| r.limit - r.generated >= 4)
-                    .map(|(i, _)| (i, 4))
-                    .collect();
-                assert_eq!(selected.len(), count);
-                let mut active: Vec<_> = requests.iter_mut().collect();
-                let mut steps = vec![];
-                model
-                    .speculative_batch_step(&mut active, &selected, &mut steps)
-                    .unwrap();
-                for step in steps {
-                    outputs[step.request].extend(step.tokens);
-                }
-            }
-            let round_s = at.elapsed().as_secs_f64();
-            while requests.iter().any(|r| !r.is_finished()) {
-                let mut active: Vec<_> = requests.iter_mut().collect();
-                for step in model.advance_requests(&mut active, &options).unwrap() {
-                    outputs[step.request].extend(step.tokens);
-                }
-            }
-            for (lane, req) in requests.iter_mut().enumerate() {
-                assert_eq!(req.generated, outputs[lane].len());
-                model
-                    .with_request(req, |m, r| {
-                        assert_eq!(
-                            m.read_control(&m.manifest.position)? as usize,
-                            r.input.len() + r.generated - 1
-                        );
-                        Ok(())
-                    })
-                    .unwrap();
-                model.finish_request(req, false).unwrap();
-            }
-            model.execution.reclaim_idle_state().unwrap();
-            assert_eq!(model.execution.resident_kv_bytes(), 0);
-            rows.push(serde_json::json!({"batch":count,"draft_max_kl":max_kl,"three_rounds_s":round_s,"outputs":outputs,"position_and_cleanup_passed":true}));
-            std::fs::write(&fixture.output, serde_json::to_vec_pretty(&rows).unwrap()).unwrap();
-        }
-        let mut peers = vec![];
-        for lane in 0..2 {
-            let mut req = model.start_request(input(lane), &|| false).unwrap();
-            while req.prefilling {
-                model.advance_requests(&mut [&mut req], &options).unwrap();
-            }
-            peers.push(req);
-        }
-        peers[0]
-            .decoder
-            .fail("Injected request constraint failure".into());
-        let before = peers[1].generated;
-        let mut output = vec![];
-        model
-            .speculative_batch_step(
-                &mut peers.iter_mut().collect::<Vec<_>>(),
-                &[(0, 4), (1, 4)],
-                &mut output,
-            )
-            .unwrap();
-        assert!(output.iter().any(|o| o.request == 0 && o.tokens.is_empty()));
-        assert!(peers[1].failure().is_none() && peers[1].generated > before);
-        for req in &mut peers {
-            model.finish_request(req, false).unwrap();
-        }
     }
 }

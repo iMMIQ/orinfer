@@ -40,29 +40,63 @@ def geometry(selection, row=1):
     return selection["configs"][int(key)]
 
 
-def factory(role, context, attention, text=None, recurrent=None):
-    from kernels.cuda.model import kv_int8
-    from kernels.cuda.model.attention_rows import causal_attention_int8, merge_attention_int8
+def deferred_gdn_pointers(layer):
+    return {
+        key: dict(kind="buffer", name=f"L{layer}_{val}")
+        for key, val in dict(
+            LogK="GdnLogKey", LogD="GdnLogDelta", LogG="GdnLogGate", Count="GdnLogCount"
+        ).items()
+    }
+
+
+def setup_deferred_gdn(b, recurrent_choices):
+    deferred_configs = [c for _, c in recurrent_choices if c.get("deferred")]
+    if not deferred_configs:
+        return False
+    if len(recurrent_choices) != 1:
+        raise ValueError("Deferred GDN requires one request-state geometry")
+    from kernels.cuda.model import gdn_deferred
+    from orinfer_build.compiler.compile import primitive
+
+    config = deferred_configs[0]
+    capacity = config["capacity"]
+    b.gdn_execution["decode"] = dict(kind="deferred", capacity=capacity)
+    hk, hv = b.text["linear_num_key_heads"], b.text["linear_num_value_heads"]
+    gdn_deferred.validate_geometry(capacity, hk, hv, config["value_tile"], config["threads"])
+    for layer, kind in enumerate(b.text["layer_types"]):
+        if kind != "linear_attention":
+            continue
+        bindings = dict(State=f"L{layer}_State")
+        for argument, suffix, dtype, shape in [
+            ("LogK", "GdnLogKey", "f16", [capacity, hk, 128]),
+            ("LogD", "GdnLogDelta", "f32", [capacity, hv, 128]),
+            ("LogG", "GdnLogGate", "f32", [capacity, hv]),
+            ("Count", "GdnLogCount", "i32", [hv, 128]),
+        ]:
+            name = f"L{layer}_{suffix}"
+            b.weights.fixed(name, dtype, shape, "sequence")
+            b.reset.append(name)
+            bindings[argument] = name
+        b.emit(
+            f"layer{layer}/private/recurrent_materialize",
+            f"gdn-materialize-{hk}-{hv}-{capacity}",
+            lambda: primitive(gdn_deferred.materialize, capacity, key_heads=hk, value_heads=hv),
+            bindings,
+            dynamic=False,
+        )
+    return True
+
+
+def gdn_factory(role, hk, hv, recurrent=None, *, gate="silu"):
     from kernels.cuda.model.gdn_sequence import _gdn_sequence
-    from kernels.shared.rows import static_rows
     from kernels.cuda.operators.op08_gdn_conv_prep import gdn_conv_prep
     from kernels.cuda.operators.op09_gdn_gates import _compile_gates
     from kernels.cuda.operators.op17_gdn_gated_norm import _compile_gated_norm
-    from orinfer_build.tuning.row_tuning import ATTENTION_TARGET
-
-    text = text or {}
-    hk, hv = text.get("linear_num_key_heads", 16), text.get("linear_num_value_heads", 48)
-    qh, kvh = text.get("num_attention_heads", 24), text.get("num_key_value_heads", 4)
-    dim = text.get("head_dim", 256)
-    gated = text.get("attn_output_gate", True)
 
     if role == "gates":
-        fn = invoke(_compile_gates, packed_ab=True, heads=hv)
-    elif role == "conv":
-        # A request-owned decode CTA has exactly one time row. The compact
-        # layout preserves the prefill reduction tree and caches the old raw
-        # tail before updating this head's history in place.
-        fn = invoke(
+        return invoke(_compile_gates, packed_ab=True, heads=hv)
+    if role == "conv":
+        return invoke(
             gdn_conv_prep,
             1,
             1,
@@ -71,18 +105,18 @@ def factory(role, context, attention, text=None, recurrent=None):
             key_heads=hk,
             value_heads=hv,
         )
-    elif role == "recurrent" and (recurrent or {}).get("deferred"):
+    if role == "recurrent" and (recurrent or {}).get("deferred"):
         from kernels.cuda.model.gdn_deferred import recurrent as logged_recurrent
 
-        fn = logged_recurrent(
+        return logged_recurrent(
             recurrent["capacity"],
             key_heads=hk,
             value_heads=hv,
             value_tile=recurrent["value_tile"],
             threads=recurrent["threads"],
         )
-    elif role == "recurrent":
-        fn = invoke(
+    if role == "recurrent":
+        return invoke(
             _gdn_sequence,
             1,
             in_place=True,
@@ -90,8 +124,27 @@ def factory(role, context, attention, text=None, recurrent=None):
             value_heads=hv,
             **(recurrent or dict(value_tile=16, threads=32, prefetch_qk=True)),
         )
-    elif role == "gated_norm":
-        fn = invoke(_compile_gated_norm, 1, heads=hv)
+    if role == "gated_norm":
+        return invoke(
+            _compile_gated_norm, 1, heads=hv, **({} if gate == "silu" else dict(gate=gate))
+        )
+    raise ValueError(f"Unknown GDN role: {role}")
+
+
+def factory(role, context, attention, text=None, recurrent=None):
+    from kernels.cuda.model import kv_int8
+    from kernels.cuda.model.attention_rows import causal_attention_int8, merge_attention_int8
+    from kernels.shared.rows import static_rows
+    from orinfer_build.tuning.row_tuning import ATTENTION_TARGET
+
+    text = text or {}
+    hk, hv = text.get("linear_num_key_heads", 16), text.get("linear_num_value_heads", 48)
+    qh, kvh = text.get("num_attention_heads", 24), text.get("num_key_value_heads", 4)
+    dim = text.get("head_dim", 256)
+    gated = text.get("attn_output_gate", True)
+
+    if role in ("gates", "conv", "recurrent", "gated_norm"):
+        fn = gdn_factory(role, hk, hv, recurrent)
     elif role == "prepare":
         fn = invoke(
             kv_int8.full_prepare_mrope_int8,
@@ -152,41 +205,7 @@ def build(b, attention=None, recurrent=None):
         else:
             recurrent = dict(configs=[{}], default="0", selections=[], used=["0"])
     w = b.weights
-    recurrent_choices = list(b.row_choices(recurrent, LANES))
-    deferred_configs = [c for _, c in recurrent_choices if c.get("deferred")]
-    deferred = bool(deferred_configs)
-    if deferred:
-        if len(recurrent_choices) != 1:
-            raise ValueError("Deferred GDN requires one request-state geometry")
-        from kernels.cuda.model import gdn_deferred
-        from orinfer_build.compiler.compile import primitive
-
-        config = deferred_configs[0]
-        capacity = config["capacity"]
-        b.gdn_execution["decode"] = dict(kind="deferred", capacity=capacity)
-        hk, hv = b.text["linear_num_key_heads"], b.text["linear_num_value_heads"]
-        gdn_deferred.validate_geometry(capacity, hk, hv, config["value_tile"], config["threads"])
-        for layer, kind in enumerate(b.text["layer_types"]):
-            if kind != "linear_attention":
-                continue
-            bindings = dict(State=f"L{layer}_State")
-            for argument, suffix, dtype, shape in [
-                ("LogK", "GdnLogKey", "f16", [capacity, hk, 128]),
-                ("LogD", "GdnLogDelta", "f32", [capacity, hv, 128]),
-                ("LogG", "GdnLogGate", "f32", [capacity, hv]),
-                ("Count", "GdnLogCount", "i32", [hv, 128]),
-            ]:
-                name = f"L{layer}_{suffix}"
-                w.fixed(name, dtype, shape, "sequence")
-                b.reset.append(name)
-                bindings[argument] = name
-            b.emit(
-                f"layer{layer}/private/recurrent_materialize",
-                f"gdn-materialize-{hk}-{hv}-{capacity}",
-                lambda: primitive(gdn_deferred.materialize, capacity, key_heads=hk, value_heads=hv),
-                bindings,
-                dynamic=False,
-            )
+    setup_deferred_gdn(b, list(b.row_choices(recurrent, LANES)))
     kernels = {k["name"]: k for k in b.aot.kernels}
     layers = []
     private = PrivateRows(w, ROW_BUFFERS, SCRATCH, state_role, LANES, len(b.text["layer_types"]))
@@ -210,17 +229,7 @@ def build(b, attention=None, recurrent=None):
                 prepared = kernels[f"qwen_rows/layer{layer}/private/prepare"]
                 pointers = attention_pointers(pointers, b.aot.compiler.pointers(prepared))
             if config and config.get("deferred"):
-                pointers.update(
-                    {
-                        key: dict(kind="buffer", name=f"L{layer}_{value}")
-                        for key, value in dict(
-                            LogK="GdnLogKey",
-                            LogD="GdnLogDelta",
-                            LogG="GdnLogGate",
-                            Count="GdnLogCount",
-                        ).items()
-                    }
-                )
+                pointers.update(deferred_gdn_pointers(layer))
             if role == "conv":
                 pointers["History"] = pointers["HI"]
             fn = factory(role, b.context, attention, b.text, config)

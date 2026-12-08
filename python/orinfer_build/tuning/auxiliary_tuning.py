@@ -101,6 +101,31 @@ def fuse_config(family, output, source):
     return config
 
 
+def _apply_replace(
+    package, replacements, launches, retired=(), added=(), *, contracts=None, update_contracts=False
+):
+    retired = set(retired)
+    seen = set()
+    kernels = []
+    for k in package["kernels"]:
+        if k["name"] in retired:
+            continue
+        seen.add(k["name"])
+        kernels.append(replacements.get(k["name"], k))
+    kernels.extend(v for name, v in replacements.items() if name not in seen)
+    kernels.extend(added)
+    package["kernels"] = kernels
+    rem = dict(launches)
+    package["dynamic_batch_kernels"] = [
+        rem.pop(k["name"], k) for k in package["dynamic_batch_kernels"] if k["name"] not in retired
+    ] + list(rem.values())
+    if update_contracts or contracts is not None:
+        base = set(package["plan_kernel_contracts"] if contracts is None else contracts)
+        package["plan_kernel_contracts"] = sorted(
+            (base - retired) | replacements.keys() | {k["name"] for k in added}
+        )
+
+
 def qsa_pair(old, first, compiler, capacity, context, config, layout=None):
     from kernels.cuda.model import qsa_selection
     from kernels.cuda.model.independent_rows import independent_rows
@@ -109,26 +134,14 @@ def qsa_pair(old, first, compiler, capacity, context, config, layout=None):
     dynamic = layout is not None or any(a["kind"] == "i32" for a in old["args"])
     parts = config["parts"]
     if layout is None:
-        p, first_p = compiler.pointers(old), compiler.pointers(first)
-        if "Hist" not in first_p:
-            raise ValueError("Missing QSA candidate workspace")
-        spec = compiler.buffers[first_p["Hist"]["name"]]
-        if math.prod(spec["shape"]) < capacity * parts * 1024:
-            raise ValueError("QSA candidate union exceeds the published workspace")
-        stages = [
-            (
-                first,
-                dict(Scores=p["Scores"], Position=p["Position"], Selected=first_p["Hist"]),
-                {},
-                True,
-            ),
-            (
-                old,
-                dict(Candidates=first_p["Hist"], Position=p["Position"], Selected=p["Selected"]),
-                {},
-                False,
-            ),
-        ]
+        roles, first_roles = compiler.pointers(old), compiler.pointers(first)
+        if (
+            "Hist" not in first_roles
+            or math.prod(compiler.buffers[first_roles["Hist"]["name"]]["shape"])
+            < capacity * parts * 1024
+        ):
+            raise ValueError("Missing or undersized QSA candidate workspace")
+        offsets, first_offsets, columns, stride = {}, {}, None, 0
     else:
         columns = layout["state_columns"]
         stride = len(columns) * len(layout["layers"])
@@ -138,23 +151,28 @@ def qsa_pair(old, first, compiler, capacity, context, config, layout=None):
         )
         if "Hist" not in first_roles or ((context + 4095) // 4096) * 256 < parts * 1024:
             raise ValueError("Missing bounded private QSA candidate union")
-        hist, offset = first_roles["Hist"], first_offsets["Hist"]
-        stages = [
-            (
-                first,
-                dict(Scores=roles["Scores"], Position=roles["Position"], Selected=hist),
-                dict(Scores=offsets["Scores"], Position=offsets["Position"], Selected=offset),
-                True,
-            ),
-            (
-                old,
-                dict(Candidates=hist, Position=roles["Position"], Selected=roles["Selected"]),
-                dict(Candidates=offset, Position=offsets["Position"], Selected=offsets["Selected"]),
-                False,
-            ),
-        ]
+    hist = first_roles["Hist"]
+    h_off = first_offsets.get("Hist")
+    stages = [
+        (
+            first,
+            dict(Scores=roles["Scores"], Position=roles["Position"], Selected=hist),
+            dict(Scores=offsets["Scores"], Position=offsets["Position"], Selected=h_off)
+            if layout
+            else {},
+            True,
+        ),
+        (
+            old,
+            dict(Candidates=hist, Position=roles["Position"], Selected=roles["Selected"]),
+            dict(Candidates=h_off, Position=offsets["Position"], Selected=offsets["Selected"])
+            if layout
+            else {},
+            False,
+        ),
+    ]
     result = []
-    for source, roles, offsets, partial in stages:
+    for source, stage_roles, stage_offsets, partial in stages:
         key = (
             "aux-qsa-stage-"
             + identity(
@@ -164,13 +182,13 @@ def qsa_pair(old, first, compiler, capacity, context, config, layout=None):
                     dynamic=dynamic,
                     private=layout is not None,
                     partial=partial,
-                    roles=roles if layout else None,
-                    offsets=offsets,
+                    roles=stage_roles if layout else None,
+                    offsets=stage_offsets,
                 )
             )[:16]
         )
 
-        def build(roles=roles, offsets=offsets, partial=partial):
+        def build(roles=stage_roles, offsets=stage_offsets, partial=partial):
             rows = 1 if layout else capacity
             fn = (
                 qsa_selection.select.__wrapped__(
@@ -181,23 +199,23 @@ def qsa_pair(old, first, compiler, capacity, context, config, layout=None):
                     rows, parts, dynamic_rows=dynamic and layout is None, threads=config["threads"]
                 )
             )
-            if layout is not None:
-                return independent_rows(
-                    fn,
-                    128,
-                    roles,
-                    {n: i for i, n in enumerate(columns)},
-                    row_stride=stride,
-                    offsets=offsets,
-                    dynamic=True,
-                )[0]
-            return fn
+            if layout is None:
+                return fn
+            return independent_rows(
+                fn,
+                128,
+                roles,
+                {n: i for i, n in enumerate(columns)},
+                row_stride=stride,
+                offsets=offsets,
+                dynamic=True,
+            )[0]
 
         result.append(
             compiler.emit(
                 source,
                 source["name"],
-                compiler.pointers(source) if layout else roles,
+                compiler.pointers(source) if layout else stage_roles,
                 capacity,
                 build=build,
                 key=key,
@@ -398,10 +416,7 @@ def publish_qsa_prefill(package, manifest, compiler, *, attention_only=False):
     if not replacements:
         raise ValueError("Missing Flash Next native prefill QSA bindings")
     _publish_mixed_qsa(manifest, compiler, originals, dynamics, replacements, launches)
-    package["kernels"] = [replacements.get(k["name"], k) for k in package["kernels"]]
-    package["dynamic_batch_kernels"] = [
-        launches.get(k["name"], k) for k in package["dynamic_batch_kernels"]
-    ]
+    _apply_replace(package, replacements, launches)
     return sorted(replacements)
 
 
@@ -442,10 +457,7 @@ def publish_qsa_sort_prefill(package, manifest, compiler):
             )
     if not replacements:
         raise ValueError("Missing native QSA prefill merge")
-    package["kernels"] = [replacements.get(k["name"], k) for k in package["kernels"]]
-    package["dynamic_batch_kernels"] = [
-        launches.get(k["name"], k) for k in package["dynamic_batch_kernels"]
-    ]
+    _apply_replace(package, replacements, launches)
     return sorted(replacements)
 
 
@@ -503,17 +515,7 @@ def publish_expert_input_prefill(package, manifest, compiler):
             added[skip] = dict(split, name=skip)
     if not added:
         raise ValueError("Missing native expert down input producers")
-    package["kernels"] = [
-        k for k in package["kernels"] if k["name"] not in retired and k["name"] not in added
-    ] + list(added.values())
-    package["dynamic_batch_kernels"] = [
-        k
-        for k in package["dynamic_batch_kernels"]
-        if k["name"] not in retired and k["name"] not in launches
-    ] + list(launches.values())
-    package["plan_kernel_contracts"] = sorted(
-        (set(package["plan_kernel_contracts"]) - retired) | added.keys()
-    )
+    _apply_replace(package, added, launches, retired, update_contracts=True)
     return sorted(added)
 
 
@@ -665,17 +667,7 @@ def publish_q4_prefill(data, package, manifest, compiler):
                         launches[name] = launch
     if not replacements:
         raise ValueError("Missing Flash Next dense Q4 prefill bindings")
-    package["kernels"] = [
-        k for k in package["kernels"] if k["name"] not in retired and k["name"] not in replacements
-    ] + list(replacements.values())
-    package["dynamic_batch_kernels"] = [
-        k
-        for k in package["dynamic_batch_kernels"]
-        if k["name"] not in retired and k["name"] not in launches
-    ] + list(launches.values())
-    package["plan_kernel_contracts"] = sorted(
-        (set(package["plan_kernel_contracts"]) - retired) | replacements.keys()
-    )
+    _apply_replace(package, replacements, launches, retired, update_contracts=True)
     return sorted(replacements)
 
 
@@ -738,10 +730,7 @@ def publish_conv_prefill(package, manifest, compiler):
             )
     if not replacements:
         raise ValueError("Missing Flash prefill convolution bindings")
-    package["kernels"] = [replacements.get(k["name"], k) for k in package["kernels"]]
-    package["dynamic_batch_kernels"] = [
-        launches.get(k["name"], k) for k in package["dynamic_batch_kernels"]
-    ]
+    _apply_replace(package, replacements, launches)
     return sorted(replacements)
 
 
@@ -935,15 +924,7 @@ def publish(data, package, manifest, compiler, output, families=("router", "ple"
         for k in package["kernels"]
         if "/rows/" in k["name"] and k["name"].split("/rows/")[0] in replaced
     }
-    package["kernels"] = [
-        replaced.get(k["name"], k) for k in package["kernels"] if k["name"] not in removed
-    ] + added
-    package["dynamic_batch_kernels"] = [
-        launches.pop(k["name"], k)
-        for k in package["dynamic_batch_kernels"]
-        if k["name"] not in removed
-    ] + list(launches.values())
-    package["plan_kernel_contracts"] = sorted((contracts - removed) | {k["name"] for k in added})
+    _apply_replace(package, replaced, launches, removed, added, contracts=contracts)
     write_json(
         output / "published.json", dict(source=source, bindings=report, fusion_configs=configs)
     )

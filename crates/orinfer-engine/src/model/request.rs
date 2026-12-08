@@ -96,11 +96,6 @@ impl RequestState {
     pub fn generated_tokens(&self) -> usize {
         self.core().generated_tokens()
     }
-    pub fn computed_prompt_tokens(&self) -> usize {
-        self.core()
-            .offset
-            .saturating_sub(self.prefix_statistics().cached_tokens)
-    }
     pub fn decode_slack_s(&self, target_tpot_ms: f64) -> Option<f64> {
         self.core().decode_slack_s(target_tpot_ms)
     }

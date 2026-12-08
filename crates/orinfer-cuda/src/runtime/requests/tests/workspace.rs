@@ -12,7 +12,7 @@ fn run(model: &mut ModelRuntime, source: &GenerationInput) -> (Vec<u32>, BTreeMa
             tokens.extend(output.tokens);
         }
     }
-    let state = single_decode::state(model, &mut request);
+    let state = sampling::state_digests(model, &mut request);
     model.finish_request(&mut request, false).unwrap();
     (tokens, state)
 }

@@ -1,6 +1,8 @@
 //! DSpark shares target verification and commits only confirmed state.
 use super::*;
 mod policy;
+#[cfg(test)]
+mod tests;
 use policy::PostDraftPlan;
 pub(super) use policy::{Budget, Costs, Feedback, Identity, Policy, Work};
 
@@ -1260,15 +1262,3 @@ impl Runtime {
         Ok(steps)
     }
 }
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod rejection_test;
-
-#[cfg(test)]
-mod varlen_test;
-
-#[cfg(test)]
-mod selection_test;

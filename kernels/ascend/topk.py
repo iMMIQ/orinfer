@@ -190,55 +190,53 @@ def select_chunk(
 
 
 @T.macro
-def _local_row(
-    scores,
-    lengths,
-    out,
-    x,
-    pairs,
-    positions,
-    mask,
-    lanes,
-    halves,
-    floor_int,
-    floor_float,
-    offsets,
-    gather_offsets,
-    selected_indices,
-    selected_values,
-    selected_mask,
-    row,
-    chunk,
-    block,
-    length,
-    selected,
+def _local_kernel(
+    scores, lengths, out, active, rows, chunks, block, length, selected, active_guard
 ):
-    start = chunk * block
-    available = T.min(block, length - start)
-    valid = T.min(available, T.max(0, lengths[row] - start))
-    if valid > 0:
-        T.tile.fill(x, -T.infinity("float32"))
-        T.copy(scores[row, start : start + available], x[:available])
-    select_chunk(
-        x,
-        pairs,
-        positions,
-        mask,
-        lanes,
-        halves,
-        floor_int,
-        floor_float,
-        offsets,
-        gather_offsets,
-        selected_indices,
-        selected_values,
-        selected_mask,
-        valid,
-        start,
-        selected,
-        block,
-    )
-    T.copy(pairs, out[row, chunk, :])
+    with T.Kernel(T.ceildiv(rows * chunks, 2), is_npu=True) as (cid, vid):
+        x = T.alloc_ub((block,), "float32")
+        positions = T.alloc_ub((block,), "float32")
+        mask = T.alloc_ub((block // 8,), "uint8")
+        pairs = T.alloc_ub((2 * selected,), "float32")
+        lanes = T.alloc_ub((2 * selected,), "float32")
+        halves = T.alloc_ub((2 * selected,), "float32")
+        floor_int = T.alloc_ub((2 * selected,), "int32")
+        floor_float = T.alloc_ub((2 * selected,), "float32")
+        offsets = T.alloc_ub((2 * selected,), "float32")
+        gather_offsets = T.alloc_ub((2 * selected,), "uint32")
+        selected_indices = T.alloc_ub((selected,), "float32")
+        selected_values = T.alloc_ub((selected,), "float32")
+        selected_mask = T.alloc_ub((selected // 8,), "uint8")
+        index = cid * 2 + vid
+        row = index // chunks
+        chunk = index % chunks
+        if row < rows and (not active_guard or active[0] != 0):
+            start = chunk * block
+            available = T.min(block, length - start)
+            valid = T.min(available, T.max(0, lengths[row] - start))
+            if valid > 0:
+                T.tile.fill(x, -T.infinity("float32"))
+                T.copy(scores[row, start : start + available], x[:available])
+            select_chunk(
+                x,
+                pairs,
+                positions,
+                mask,
+                lanes,
+                halves,
+                floor_int,
+                floor_float,
+                offsets,
+                gather_offsets,
+                selected_indices,
+                selected_values,
+                selected_mask,
+                valid,
+                start,
+                selected,
+                block,
+            )
+            T.copy(pairs, out[row, chunk, :])
 
 
 def local(rows, length, selected=512, active_guard=False):
@@ -256,48 +254,7 @@ def local(rows, length, selected=512, active_guard=False):
             out: T.Tensor((rows, chunks, 2 * selected), "float32"),
             active: T.Tensor((1,), "int32"),
         ):
-            with T.Kernel(T.ceildiv(rows * chunks, 2), is_npu=True) as (cid, vid):
-                x = T.alloc_ub((block,), "float32")
-                positions = T.alloc_ub((block,), "float32")
-                mask = T.alloc_ub((block // 8,), "uint8")
-                pairs = T.alloc_ub((2 * selected,), "float32")
-                lanes = T.alloc_ub((2 * selected,), "float32")
-                halves = T.alloc_ub((2 * selected,), "float32")
-                floor_int = T.alloc_ub((2 * selected,), "int32")
-                floor_float = T.alloc_ub((2 * selected,), "float32")
-                offsets = T.alloc_ub((2 * selected,), "float32")
-                gather_offsets = T.alloc_ub((2 * selected,), "uint32")
-                selected_indices = T.alloc_ub((selected,), "float32")
-                selected_values = T.alloc_ub((selected,), "float32")
-                selected_mask = T.alloc_ub((selected // 8,), "uint8")
-                index = cid * 2 + vid
-                row = index // chunks
-                chunk = index % chunks
-                if row < rows:
-                    if active[0] != 0:
-                        _local_row(
-                            scores,
-                            lengths,
-                            out,
-                            x,
-                            pairs,
-                            positions,
-                            mask,
-                            lanes,
-                            halves,
-                            floor_int,
-                            floor_float,
-                            offsets,
-                            gather_offsets,
-                            selected_indices,
-                            selected_values,
-                            selected_mask,
-                            row,
-                            chunk,
-                            block,
-                            length,
-                            selected,
-                        )
+            _local_kernel(scores, lengths, out, active, rows, chunks, block, length, selected, True)
 
         return main_guarded
 
@@ -307,47 +264,7 @@ def local(rows, length, selected=512, active_guard=False):
         lengths: T.Tensor((rows,), "int32"),
         out: T.Tensor((rows, chunks, 2 * selected), "float32"),
     ):
-        with T.Kernel(T.ceildiv(rows * chunks, 2), is_npu=True) as (cid, vid):
-            x = T.alloc_ub((block,), "float32")
-            positions = T.alloc_ub((block,), "float32")
-            mask = T.alloc_ub((block // 8,), "uint8")
-            pairs = T.alloc_ub((2 * selected,), "float32")
-            lanes = T.alloc_ub((2 * selected,), "float32")
-            halves = T.alloc_ub((2 * selected,), "float32")
-            floor_int = T.alloc_ub((2 * selected,), "int32")
-            floor_float = T.alloc_ub((2 * selected,), "float32")
-            offsets = T.alloc_ub((2 * selected,), "float32")
-            gather_offsets = T.alloc_ub((2 * selected,), "uint32")
-            selected_indices = T.alloc_ub((selected,), "float32")
-            selected_values = T.alloc_ub((selected,), "float32")
-            selected_mask = T.alloc_ub((selected // 8,), "uint8")
-            index = cid * 2 + vid
-            row = index // chunks
-            chunk = index % chunks
-            if row < rows:
-                _local_row(
-                    scores,
-                    lengths,
-                    out,
-                    x,
-                    pairs,
-                    positions,
-                    mask,
-                    lanes,
-                    halves,
-                    floor_int,
-                    floor_float,
-                    offsets,
-                    gather_offsets,
-                    selected_indices,
-                    selected_values,
-                    selected_mask,
-                    row,
-                    chunk,
-                    block,
-                    length,
-                    selected,
-                )
+        _local_kernel(scores, lengths, out, lengths, rows, chunks, block, length, selected, False)
 
     return main
 
@@ -516,6 +433,52 @@ def _merge_tree_row(
         T.pipe_barrier("ALL")
 
 
+@T.macro
+def _merge_tree_kernel(
+    candidates,
+    lengths,
+    out,
+    active,
+    rows,
+    sources,
+    selected,
+    leaf_size,
+    second_groups,
+    third_groups,
+    active_guard,
+):
+    with T.Kernel(T.ceildiv(rows, 2), is_npu=True) as (cid, vid):
+        a = T.alloc_ub((2 * selected,), "float32")
+        b = T.alloc_ub((2 * selected,), "float32")
+        c = T.alloc_ub((2 * selected,), "float32")
+        d = T.alloc_ub((2 * selected,), "float32")
+        merged = T.alloc_ub((8 * selected,), "float32")
+        first_stage = T.alloc_ub((1, 4, 2 * selected), "float32")
+        second_stage = T.alloc_ub((1, second_groups, 2 * selected), "float32")
+        empty = T.alloc_ub((2 * selected,), "float32")
+        row = cid * 2 + vid
+        if row < rows and (not active_guard or active[0] != 0):
+            _merge_tree_row(
+                candidates,
+                lengths,
+                out,
+                row,
+                sources,
+                selected,
+                leaf_size,
+                second_groups,
+                third_groups,
+                a,
+                b,
+                c,
+                d,
+                merged,
+                first_stage,
+                second_stage,
+                empty,
+            )
+
+
 def merge_tree(rows, sources, selected=512, leaf_size=4096, source_stride=0, active_guard=False):
     """Preserve the four-way tree, bypassing canonical empty causal subtrees."""
     if sources not in (16, 32, 64, 128) or selected < 32 or selected > 512 or selected % 32:
@@ -536,37 +499,19 @@ def merge_tree(rows, sources, selected=512, leaf_size=4096, source_stride=0, act
             out: T.Tensor((rows, 1, 2 * selected), "float32"),
             active: T.Tensor((1,), "int32"),
         ):
-            with T.Kernel(T.ceildiv(rows, 2), is_npu=True) as (cid, vid):
-                a = T.alloc_ub((2 * selected,), "float32")
-                b = T.alloc_ub((2 * selected,), "float32")
-                c = T.alloc_ub((2 * selected,), "float32")
-                d = T.alloc_ub((2 * selected,), "float32")
-                merged = T.alloc_ub((8 * selected,), "float32")
-                first_stage = T.alloc_ub((1, 4, 2 * selected), "float32")
-                second_stage = T.alloc_ub((1, second_groups, 2 * selected), "float32")
-                empty = T.alloc_ub((2 * selected,), "float32")
-                row = cid * 2 + vid
-                if row < rows:
-                    if active[0] != 0:
-                        _merge_tree_row(
-                            candidates,
-                            lengths,
-                            out,
-                            row,
-                            sources,
-                            selected,
-                            leaf_size,
-                            second_groups,
-                            third_groups,
-                            a,
-                            b,
-                            c,
-                            d,
-                            merged,
-                            first_stage,
-                            second_stage,
-                            empty,
-                        )
+            _merge_tree_kernel(
+                candidates,
+                lengths,
+                out,
+                active,
+                rows,
+                sources,
+                selected,
+                leaf_size,
+                second_groups,
+                third_groups,
+                True,
+            )
 
         return main_guarded
 
@@ -576,36 +521,19 @@ def merge_tree(rows, sources, selected=512, leaf_size=4096, source_stride=0, act
         lengths: T.Tensor((rows, 1), "int32"),
         out: T.Tensor((rows, 1, 2 * selected), "float32"),
     ):
-        with T.Kernel(T.ceildiv(rows, 2), is_npu=True) as (cid, vid):
-            a = T.alloc_ub((2 * selected,), "float32")
-            b = T.alloc_ub((2 * selected,), "float32")
-            c = T.alloc_ub((2 * selected,), "float32")
-            d = T.alloc_ub((2 * selected,), "float32")
-            merged = T.alloc_ub((8 * selected,), "float32")
-            first_stage = T.alloc_ub((1, 4, 2 * selected), "float32")
-            second_stage = T.alloc_ub((1, second_groups, 2 * selected), "float32")
-            empty = T.alloc_ub((2 * selected,), "float32")
-            row = cid * 2 + vid
-            if row < rows:
-                _merge_tree_row(
-                    candidates,
-                    lengths,
-                    out,
-                    row,
-                    sources,
-                    selected,
-                    leaf_size,
-                    second_groups,
-                    third_groups,
-                    a,
-                    b,
-                    c,
-                    d,
-                    merged,
-                    first_stage,
-                    second_stage,
-                    empty,
-                )
+        _merge_tree_kernel(
+            candidates,
+            lengths,
+            out,
+            lengths,
+            rows,
+            sources,
+            selected,
+            leaf_size,
+            second_groups,
+            third_groups,
+            False,
+        )
 
     return main
 

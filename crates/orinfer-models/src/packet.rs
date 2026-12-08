@@ -37,11 +37,6 @@ impl Operands {
         Self { args, buffers }
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.args.is_empty()
-    }
-
     pub(crate) fn arguments(&self, name: &str) -> Result<&[Argument]> {
         self.args
             .get(name)

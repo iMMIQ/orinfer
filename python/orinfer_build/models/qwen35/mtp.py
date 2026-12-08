@@ -6,17 +6,105 @@ WARM = 512
 VERIFY = 8
 
 
+def emit_gdn_verify(b, layer, verify_rows, *, hk_verify=None):
+    from kernels.cuda.model import flash_mtp, speculation, speculative_factors
+    from kernels.cuda.model.gdn_sequence import _gdn_sequence, gdn_commit
+
+    w = b.weights
+    hk = b.hk if hk_verify is None else hk_verify
+    for suffix, dtype, shape in [
+        ("VerifyUpdate", "f32", [verify_rows, b.hv, 128]),
+        ("VerifyK", "f16", [hk, verify_rows, 128]),
+        ("VerifyG", "f32", [verify_rows, b.hv]),
+        ("HistoryPrefixes", "f16", [verify_rows, 3, b.qkv]),
+    ]:
+        w.fixed(f"L{layer}_{suffix}", dtype, shape, "sequence")
+    for role, key, fn, args in [
+        (
+            f"verify/layer{layer}/history",
+            f"gdn-history-prefix-{b.qkv}-{verify_rows}",
+            lambda: primitive(flash_mtp.history_prefix, verify_rows, b.qkv, 3, dynamic_rows=True),
+            dict(X="QKV", State=f"L{layer}_History", Prefix=f"L{layer}_HistoryPrefixes"),
+        ),
+        (
+            f"verify/layer{layer}/recurrent",
+            f"gdn-verify-seq-{b.hk}-{b.hv}-{verify_rows}",
+            lambda: primitive(
+                _gdn_sequence,
+                verify_rows,
+                value_tile=16,
+                threads=32,
+                compact=True,
+                dynamic_rows=True,
+                key_heads=b.hk,
+                value_heads=b.hv,
+            ),
+            dict(
+                Q="Q",
+                K="K",
+                V="V",
+                G="g",
+                Beta="Beta",
+                State=f"L{layer}_State",
+                Prefix=f"L{layer}_VerifyUpdate",
+                Out="Y",
+            ),
+        ),
+        (
+            f"verify/layer{layer}/factors",
+            f"gdn-factors-{b.hk}-{b.hv}-{verify_rows}",
+            lambda: primitive(
+                speculative_factors.save_gdn_factors,
+                verify_rows,
+                dynamic_rows=True,
+                key_heads=b.hk,
+                value_heads=b.hv,
+            ),
+            dict(K="K", G="g", SavedK=f"L{layer}_VerifyK", SavedG=f"L{layer}_VerifyG"),
+        ),
+        (
+            f"restore/layer{layer}/state",
+            f"gdn-commit-{b.hk}-{b.hv}-{verify_rows}",
+            lambda: primitive(
+                gdn_commit,
+                verify_rows,
+                value_tile=16,
+                dynamic_rows=True,
+                key_heads=b.hk,
+                value_heads=b.hv,
+            ),
+            dict(
+                K=f"L{layer}_VerifyK",
+                G=f"L{layer}_VerifyG",
+                Update=f"L{layer}_VerifyUpdate",
+                Accepted="AcceptedInputs",
+                State=f"L{layer}_State",
+            ),
+        ),
+        (
+            f"restore/layer{layer}/history",
+            f"gdn-restore-hist-{b.qkv}-{verify_rows}",
+            lambda: primitive(
+                speculation.select_prefix, verify_rows, 3 * b.qkv, "float16", dynamic_rows=True
+            ),
+            dict(
+                Prefix=f"L{layer}_HistoryPrefixes",
+                Count="AcceptedInputs",
+                State=f"L{layer}_History",
+            ),
+        ),
+    ]:
+        b.emit(role, key, fn, args, verify_rows)
+
+
 def build(b):
     from kernels.cuda.model import (
         qwen35,
         control,
         speculation,
-        speculative_factors,
         causal_rows,
-        flash_mtp,
         flash_control,
     )
-    from kernels.cuda.model.gdn_sequence import _gdn_sequence, gdn_commit
     from kernels.cuda.model.kv_int8 import full_prepare_mrope_int8
     from kernels.cuda.operators.op02_residual_norm import residual_norm
     from kernels.cuda.operators.op23_final_norm import final_norm
@@ -303,89 +391,8 @@ def build(b):
         ),
     )
     for i, kind in enumerate(b.text["layer_types"]):
-        if kind != "linear_attention":
-            continue
-        for suffix, dtype, shape in [
-            ("VerifyUpdate", "f32", [VERIFY, b.hv, 128]),
-            ("VerifyK", "f16", [16, VERIFY, 128]),
-            ("VerifyG", "f32", [VERIFY, b.hv]),
-            ("HistoryPrefixes", "f16", [VERIFY, 3, b.qkv]),
-        ]:
-            w.fixed(f"L{i}_{suffix}", dtype, shape, "sequence")
-        b.emit(
-            f"verify/layer{i}/history",
-            "verify-history",
-            lambda: primitive(flash_mtp.history_prefix, VERIFY, b.qkv, 3, dynamic_rows=True),
-            dict(X="QKV", State=f"L{i}_History", Prefix=f"L{i}_HistoryPrefixes"),
-            VERIFY,
-        )
-        b.emit(
-            f"verify/layer{i}/recurrent",
-            "verify-recurrent",
-            lambda: primitive(
-                _gdn_sequence,
-                VERIFY,
-                value_tile=16,
-                threads=32,
-                compact=True,
-                dynamic_rows=True,
-                key_heads=b.hk,
-                value_heads=b.hv,
-            ),
-            dict(
-                Q="Q",
-                K="K",
-                V="V",
-                G="g",
-                Beta="Beta",
-                State=f"L{i}_State",
-                Prefix=f"L{i}_VerifyUpdate",
-                Out="Y",
-            ),
-            VERIFY,
-        )
-        b.emit(
-            f"verify/layer{i}/factors",
-            "verify-factors",
-            lambda: primitive(
-                speculative_factors.save_gdn_factors,
-                VERIFY,
-                dynamic_rows=True,
-                key_heads=b.hk,
-                value_heads=b.hv,
-            ),
-            dict(K="K", G="g", SavedK=f"L{i}_VerifyK", SavedG=f"L{i}_VerifyG"),
-            VERIFY,
-        )
-        b.emit(
-            f"restore/layer{i}/state",
-            "verify-commit",
-            lambda: primitive(
-                gdn_commit,
-                VERIFY,
-                value_tile=16,
-                dynamic_rows=True,
-                key_heads=b.hk,
-                value_heads=b.hv,
-            ),
-            dict(
-                K=f"L{i}_VerifyK",
-                G=f"L{i}_VerifyG",
-                Update=f"L{i}_VerifyUpdate",
-                Accepted="AcceptedInputs",
-                State=f"L{i}_State",
-            ),
-            VERIFY,
-        )
-        b.emit(
-            f"restore/layer{i}/history",
-            "verify-history-commit",
-            lambda: primitive(
-                speculation.select_prefix, VERIFY, 3 * b.qkv, "float16", dynamic_rows=True
-            ),
-            dict(Prefix=f"L{i}_HistoryPrefixes", Count="AcceptedInputs", State=f"L{i}_History"),
-            VERIFY,
-        )
+        if kind == "linear_attention":
+            emit_gdn_verify(b, i, VERIFY, hk_verify=16)
     identity = w.constant("RowIdentity", __import__("numpy").arange(128, dtype="int32"))
     b.emit(
         "verify/norm",

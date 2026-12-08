@@ -13,7 +13,7 @@ from orinfer_build.tuning.projection_tuning import measurement_rows, profile_row
 class BuildTests(unittest.TestCase):
     def test_hc_fusion_requires_adjacent_decode_operations(self):
         from types import SimpleNamespace
-        from orinfer_build.models.flash_next.hc_fusion import decode_pairs
+        from orinfer_build.models.flash_next.passes import decode_pairs
 
         combine = dict(name="combine", args=[None] * 4)
         norm = dict(name="norm", args=[None] * 3)

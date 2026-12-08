@@ -2304,25 +2304,15 @@ impl ModelRuntime {
         let allow_capture = selected
             .iter()
             .all(|&(i, _)| requests[i].limit - requests[i].generated >= 2);
-        if pipeline_sampling {
-            self.execution.execute_batch_operation_async_with(
-                orinfer_model_sdk::packet::BatchOperation::Ordinary,
-                graph_key,
-                &plan,
-                decode_only,
-                allow_capture,
-                overlap,
-            )?;
-        } else {
-            self.execution.execute_batch_operation_with(
-                orinfer_model_sdk::packet::BatchOperation::Ordinary,
-                graph_key,
-                &plan,
-                decode_only,
-                allow_capture,
-                overlap,
-            )?;
-        }
+        self.execution.execute_batch_operation_with(
+            orinfer_model_sdk::packet::BatchOperation::Ordinary,
+            graph_key,
+            &plan,
+            decode_only,
+            allow_capture,
+            !pipeline_sampling,
+            overlap,
+        )?;
         profile_mark("execute");
         let commit_at = Instant::now();
         *self

@@ -1,4 +1,4 @@
-"""Validate, archive and install schema-2 CUDA execution packages."""
+"""Validate, archive and install schema-3 CUDA execution packages."""
 
 from orinfer_build.common.paths import ROOT
 
@@ -28,11 +28,11 @@ def read_bindings(package, directory):
     from orinfer_build.contracts.catalog import expand
 
     if (
-        package.get("schema_version") != 2
+        package.get("schema_version") != 3
         or "catalog" not in package
         or any(key in package for key in ("kernels", "runtime_abi", "execution"))
     ):
-        raise ValueError("Expected a schema 2 execution package with data bindings")
+        raise ValueError("Expected a schema 3 execution package with data bindings")
     identity = package["bindings"]
     if identity["file"] != "bindings.json" or identity.get("tensor") is not None:
         raise ValueError("Expected a standalone bindings.json")

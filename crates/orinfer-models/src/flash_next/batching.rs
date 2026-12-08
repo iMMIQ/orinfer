@@ -1,4 +1,4 @@
-//! Shared dense/MoE work with request-private recurrence and sparse attention.
+//! Shared dense/MoE decode packets with request-private recurrence and sparse attention.
 use crate::{
     artifact::Result,
     execution::Invocation,
@@ -7,100 +7,8 @@ use crate::{
 use orinfer_model_sdk::architecture::BatchSegment;
 use std::collections::BTreeMap;
 
-const PROFILES: [usize; 7] = [2, 4, 8, 16, 32, 64, 128];
-const POINTERS: &str = "FlashBatchPointers";
-
-pub(super) fn stages() -> Vec<(String, usize)> {
-    let pre = 12;
-    let post = 29;
-    let mut out = vec![("begin".into(), 1), ("head".into(), 9)];
-    for layer in 0..48 {
-        let attention = layer % 4 == 3;
-        if layer == 1 {
-            out.push((format!("layer{layer}/ple"), 7));
-        }
-        out.extend([
-            (
-                format!("layer{layer}/pre"),
-                pre - usize::from(attention) + usize::from(layer == 1),
-            ),
-            (format!("layer{layer}/post"), post - usize::from(attention)),
-            (
-                format!("layer{layer}/private"),
-                if attention {
-                    19
-                } else if layer == 1 {
-                    4
-                } else {
-                    2
-                },
-            ),
-        ]);
-    }
-    out
-}
-
-pub(super) fn register(m: &mut Manifest) -> Result<()> {
-    if !super::unified_decode::present(m)
-        || m.dynamic_batch_kernels["flash_decode/begin/k0"].capacity
-            != super::unified_decode::COMPUTATION_CAPACITY
-        || m.batch_profiles != PROFILES
-    {
-        return Err("Flash decode requires 2/4/8/16/32/64/128 profiles".into());
-    }
-    let layout = m
-        .batch_layout
-        .as_ref()
-        .ok_or("Missing Flash batch layout")?;
-    if layout.hidden != 2560
-        || layout.layers
-            != (0..48)
-                .map(|i| {
-                    if i % 4 == 3 {
-                        "full_attention".into()
-                    } else {
-                        "linear_attention".into()
-                    }
-                })
-                .collect::<Vec<String>>()
-        || layout.row_strides.get("M1_Embedding") != Some(&5120)
-        || layout.row_strides.get("M1_Ple") != Some(&5120)
-        || layout.row_strides.get("Logits") != Some(&(m.vocab * 4))
-        || layout.row_strides.get("Selected") != Some(&8)
-    {
-        return Err("Invalid Flash decode row/state layout".into());
-    }
-    let columns = layout.state_columns.clone();
-    if !columns.is_empty() {
-        if columns.windows(2).any(|p| p[0] >= p[1])
-            || m.buffers
-                .iter()
-                .find(|b| b.name == POINTERS)
-                .is_none_or(|b| {
-                    b.dtype != crate::artifact::Dtype::U64
-                        || { b.shape != [128 * (48 * columns.len() + 10)] }
-                        || b.data.is_some()
-                })
-            || columns.iter().any(|name| {
-                !(0..48).any(|layer| {
-                    let target = private_role(name, layer);
-                    m.buffers
-                        .iter()
-                        .any(|b| b.name == target && b.data.is_none())
-                })
-            })
-        {
-            return Err("Invalid Flash private address-table layout".into());
-        }
-        m.state_pointer_table = Some(crate::model::StatePointerTable {
-            buffer: POINTERS.into(),
-            max_rows: 128,
-        });
-    } else if m.buffers.iter().any(|b| b.name == POINTERS) {
-        return Err("Flash private address table needs column identities".into());
-    }
-    super::unified_decode::register(m)
-}
+const CAPACITY: usize = 128;
+const PREFIX: &str = "flash_decode";
 
 fn private_role(column: &str, layer: usize) -> String {
     column.strip_prefix("State_").map_or_else(
@@ -126,13 +34,12 @@ pub(super) fn state_bindings(
     }
     // A prefill-only packet clears every decoder pointer in the shared table.
     if !segments.is_empty() {
-        crate::packet::Rows::packet(segments, 128, 128)?;
+        crate::packet::Rows::packet(segments, CAPACITY, CAPACITY)?;
     }
     let roles = crate::packet::layer_roles(m, 48, &layout.state_columns, |role, layer| {
         [private_role(role, layer)]
     });
-    let rows = super::unified_decode::CAPACITY;
-    let mut result = crate::packet::private_bindings(segments, rows, &roles);
+    let mut result = crate::packet::private_bindings(segments, CAPACITY, &roles);
     let io = [
         Some("M1_Embedding".to_owned()),
         Some("M1_Ple".to_owned()),
@@ -145,19 +52,19 @@ pub(super) fn state_bindings(
         m.mtp.as_ref().map(|_| "MtpHiddenRing".into()),
         Some("State_ple".into()),
     ];
-    result.extend(crate::packet::private_bindings(segments, rows, &io));
+    result.extend(crate::packet::private_bindings(segments, CAPACITY, &io));
     Ok(result)
 }
+
 pub(super) fn plan(m: &Manifest, segments: &[BatchSegment]) -> Result<Vec<Invocation>> {
     if segments.iter().any(|s| s.tokens != 1) {
         return super::mixed::plan(m, segments);
     }
-    crate::packet::Rows::packet(segments, 128, 128)?;
+    crate::packet::Rows::packet(segments, CAPACITY, CAPACITY)?;
     unified_plan(m, segments)
 }
 
 fn unified_plan(m: &Manifest, segments: &[BatchSegment]) -> Result<Vec<Invocation>> {
-    use super::unified_decode::PREFIX;
     let rows = m
         .row_execution
         .as_ref()

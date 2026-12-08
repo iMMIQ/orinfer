@@ -82,22 +82,11 @@ impl Contract {
         if let Some(r) = &self.rejection {
             r.preflight(self, base)?;
         }
-        let parts = self.vocab.div_ceil(1024);
-        let local = vec![
-            (Dtype::F32, vec![self.capacity, self.vocab], Access::Read),
-            (Dtype::I32, vec![self.capacity, 4], Access::Read),
-            (Dtype::I32, vec![1], Access::Read),
-            (Dtype::F32, vec![self.capacity, parts, 2], Access::Write),
-        ];
-        let merge = vec![
-            (Dtype::F32, vec![self.capacity, parts, 2], Access::Read),
-            (Dtype::I32, vec![1], Access::Read),
-            (Dtype::F32, vec![self.capacity, 2], Access::Write),
-        ];
-        for (name, op, expected) in [
-            (&self.local, "sampling.categorical", local),
-            (&self.merge, "sampling.merge", merge),
-        ] {
+        let check_spec = |name: &str,
+                          op: &str,
+                          expected: &[(Dtype, Vec<usize>, Access)],
+                          msg: &str|
+         -> Result<()> {
             let spec: Spec = crate::model::read(&resolve_file(base, name)?)?;
             spec.validate()?;
             if spec.op != op
@@ -108,14 +97,39 @@ impl Contract {
                     .iter()
                     .zip(expected)
                     .any(|(a, (dtype, shape, access))| {
-                        a.dtype != dtype || a.shape != shape || a.access != access
+                        a.dtype != *dtype || a.shape != *shape || a.access != *access
                     })
             {
-                return Err("A2 categorical operand/row contract differs".into());
+                return Err(msg.into());
             }
-        }
+            Ok(())
+        };
+        let parts = self.vocab.div_ceil(1024);
+        let local = [
+            (Dtype::F32, vec![self.capacity, self.vocab], Access::Read),
+            (Dtype::I32, vec![self.capacity, 4], Access::Read),
+            (Dtype::I32, vec![1], Access::Read),
+            (Dtype::F32, vec![self.capacity, parts, 2], Access::Write),
+        ];
+        let merge = [
+            (Dtype::F32, vec![self.capacity, parts, 2], Access::Read),
+            (Dtype::I32, vec![1], Access::Read),
+            (Dtype::F32, vec![self.capacity, 2], Access::Write),
+        ];
+        check_spec(
+            &self.local,
+            "sampling.categorical",
+            &local,
+            "A2 categorical operand/row contract differs",
+        )?;
+        check_spec(
+            &self.merge,
+            "sampling.merge",
+            &merge,
+            "A2 categorical operand/row contract differs",
+        )?;
         if let (Some(local), Some(merge)) = (&self.processed_local, &self.processed_merge) {
-            let base_operands = vec![
+            let base_operands = [
                 (Dtype::F32, vec![self.capacity, self.vocab], Access::Read),
                 (Dtype::I32, vec![self.capacity, 4], Access::Read),
                 (Dtype::I32, vec![1], Access::Read),
@@ -131,7 +145,7 @@ impl Contract {
                     Access::Write,
                 ),
             ];
-            let merge_operands = vec![
+            let merge_operands = [
                 (
                     Dtype::F32,
                     vec![self.capacity, parts, processed::WIDTH],
@@ -145,26 +159,18 @@ impl Contract {
                     Access::Write,
                 ),
             ];
-            for (name, op, expected) in [
-                (local, "sampling_processed.local", base_operands),
-                (merge, "sampling_processed.merge", merge_operands),
-            ] {
-                let spec: Spec = crate::model::read(&resolve_file(base, name)?)?;
-                spec.validate()?;
-                if spec.op != op
-                    || spec.row_capacity()? != Some(self.capacity)
-                    || spec.operands.len() != expected.len()
-                    || spec
-                        .operands
-                        .iter()
-                        .zip(expected)
-                        .any(|(a, (dtype, shape, access))| {
-                            a.dtype != dtype || a.shape != shape || a.access != access
-                        })
-                {
-                    return Err("Processed sampler operand/row contract differs".into());
-                }
-            }
+            check_spec(
+                local,
+                "sampling_processed.local",
+                &base_operands,
+                "Processed sampler operand/row contract differs",
+            )?;
+            check_spec(
+                merge,
+                "sampling_processed.merge",
+                &merge_operands,
+                "Processed sampler operand/row contract differs",
+            )?;
         }
         Ok(())
     }

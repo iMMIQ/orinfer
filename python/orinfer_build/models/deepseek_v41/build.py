@@ -1608,7 +1608,7 @@ def kernel_rebuild_task(spec, placeholder):
 def compile_task(task_and_output):
     task, output = task_and_output
     if task.get("private"):
-        from orinfer_build.models.deepseek_v41.batch import compile_task as compile_private
+        from orinfer_build.models.deepseek_v41.assembly import compile_task as compile_private
 
         return compile_private((task, output))
     torch.set_num_threads(2)

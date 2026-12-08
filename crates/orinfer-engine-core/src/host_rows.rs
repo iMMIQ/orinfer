@@ -778,6 +778,32 @@ impl Int8Rows {
         #[inline(always)]
         unsafe fn prefetch_read(_ptr: *const u8) {}
 
+        #[inline(always)]
+        fn prefetch_row(
+            data: &[u8],
+            first: usize,
+            width: usize,
+            next_row: Option<&u64>,
+            max_lines: usize,
+        ) {
+            if let Some(&row) = next_row
+                && let Ok(nr) = usize::try_from(row)
+                && let Some(off) = nr.checked_sub(first).and_then(|v| v.checked_mul(width))
+                && off + width <= data.len()
+            {
+                // SAFETY: off + width <= data.len() bounds every cache-line prefetch.
+                unsafe {
+                    let p = data.as_ptr().add(off);
+                    prefetch_read(p);
+                    for line in 1..max_lines {
+                        if width > line * 64 {
+                            prefetch_read(p.add(line * 64));
+                        }
+                    }
+                }
+            }
+        }
+
         if values.capacity() < val_bytes {
             values.reserve(val_bytes);
         }
@@ -799,39 +825,19 @@ impl Int8Rows {
                         .as_ref()
                         .ok_or("Host-row plane is not resident")?;
                     let row_bytes = records.row_bytes;
-                    let base_ptr = data.as_ptr();
-                    let data_len = data.len();
                     for (idx, ((&row, v_dst), s_dst)) in chunk_ids
                         .iter()
                         .zip(val_out.chunks_exact_mut(val_width))
                         .zip(scale_out.chunks_exact_mut(scale_width))
                         .enumerate()
                     {
-                        if let Some(&next_row) = chunk_ids.get(idx + PREFETCH_DIST)
-                            && let Ok(nr) = usize::try_from(next_row)
-                            && let Some(nb) = nr
-                                .checked_sub(*first)
-                                .and_then(|v| v.checked_mul(row_bytes))
-                            && nb + row_bytes <= data_len
-                        {
-                            // SAFETY: nb + row_bytes <= data_len bounds the prefetch addresses.
-                            unsafe {
-                                let p = base_ptr.add(nb);
-                                prefetch_read(p);
-                                if row_bytes > 64 {
-                                    prefetch_read(p.add(64));
-                                }
-                                if row_bytes > 128 {
-                                    prefetch_read(p.add(128));
-                                }
-                                if row_bytes > 192 {
-                                    prefetch_read(p.add(192));
-                                }
-                                if row_bytes > 256 {
-                                    prefetch_read(p.add(256));
-                                }
-                            }
-                        }
+                        prefetch_row(
+                            data,
+                            *first,
+                            row_bytes,
+                            chunk_ids.get(idx + PREFETCH_DIST),
+                            5,
+                        );
                         let src = records.resident_slice(
                             usize::try_from(row).map_err(|_| "Host row offset overflow")?,
                         )?;
@@ -865,40 +871,9 @@ impl Int8Rows {
                         .zip(scale_out.chunks_exact_mut(scale_width))
                         .enumerate()
                     {
-                        if let Some(&next_row) = chunk_ids.get(idx + PREFETCH_DIST)
-                            && let Ok(nr) = usize::try_from(next_row)
-                        {
-                            if let Some(wb) = nr
-                                .checked_sub(*w_first)
-                                .and_then(|v| v.checked_mul(val_width))
-                                && wb + val_width <= w_data.len()
-                            {
-                                // SAFETY: wb + val_width <= w_data.len().
-                                unsafe {
-                                    let p = w_data.as_ptr().add(wb);
-                                    prefetch_read(p);
-                                    if val_width > 64 {
-                                        prefetch_read(p.add(64));
-                                    }
-                                    if val_width > 128 {
-                                        prefetch_read(p.add(128));
-                                    }
-                                    if val_width > 192 {
-                                        prefetch_read(p.add(192));
-                                    }
-                                }
-                            }
-                            if let Some(sb) = nr
-                                .checked_sub(*s_first)
-                                .and_then(|v| v.checked_mul(scale_width))
-                                && sb + scale_width <= s_data.len()
-                            {
-                                // SAFETY: sb + scale_width <= s_data.len().
-                                unsafe {
-                                    prefetch_read(s_data.as_ptr().add(sb));
-                                }
-                            }
-                        }
+                        let next_row = chunk_ids.get(idx + PREFETCH_DIST);
+                        prefetch_row(w_data, *w_first, val_width, next_row, 4);
+                        prefetch_row(s_data, *s_first, scale_width, next_row, 1);
                         let r = usize::try_from(row).map_err(|_| "Host row offset overflow")?;
                         let w_src = weight.resident_slice(r)?;
                         let s_src = scale.resident_slice(r)?;

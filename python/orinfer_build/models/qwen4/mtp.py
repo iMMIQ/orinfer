@@ -1,6 +1,7 @@
 """Qwen4 MTP Layer 0 (QSA + 256E/top-8 E8P-Q4 MoE + HC) and exact-prefix verification."""
 
 from orinfer_build.compiler.compile import primitive
+from orinfer_build.models.qwen35.mtp import emit_gdn_verify
 from orinfer_build.models.qwen4 import hc, moe, qsa
 
 WARM = 4096
@@ -17,9 +18,7 @@ def build(b):
         ple,
         qwen4,
         speculation,
-        speculative_factors,
     )
-    from kernels.cuda.model.gdn_sequence import _gdn_sequence, gdn_commit
     from kernels.cuda.operators.op30_activation_quantization import _compile as a8_compile
     from kernels.cuda.vision.features import overlay
 
@@ -490,96 +489,7 @@ def build(b):
             )
 
         if kind == "linear_attention":
-            for suffix, dtype, shape in [
-                ("HistoryPrefixes", "f16", [VERIFY, 3, b.qkv]),
-                ("VerifyK", "f16", [b.hk, VERIFY, 128]),
-                ("VerifyG", "f32", [VERIFY, b.hv]),
-                ("VerifyUpdate", "f32", [VERIFY, b.hv, 128]),
-            ]:
-                w.fixed(f"L{layer}_{suffix}", dtype, shape, "sequence")
-            b.emit(
-                f"verify/layer{layer}/history",
-                f"gdn-history-prefix-{b.qkv}",
-                lambda: primitive(flash_mtp.history_prefix, VERIFY, b.qkv, 3, dynamic_rows=True),
-                dict(X="QKV", State=f"L{layer}_History", Prefix=f"L{layer}_HistoryPrefixes"),
-                VERIFY,
-            )
-            b.emit(
-                f"verify/layer{layer}/recurrent",
-                f"gdn-verify-seq-{b.hk}-{b.hv}",
-                lambda: primitive(
-                    _gdn_sequence,
-                    VERIFY,
-                    value_tile=16,
-                    threads=32,
-                    compact=True,
-                    dynamic_rows=True,
-                    key_heads=b.hk,
-                    value_heads=b.hv,
-                ),
-                dict(
-                    Q="Q",
-                    K="K",
-                    V="V",
-                    G="g",
-                    Beta="Beta",
-                    State=f"L{layer}_State",
-                    Prefix=f"L{layer}_VerifyUpdate",
-                    Out="Y",
-                ),
-                VERIFY,
-            )
-            b.emit(
-                f"verify/layer{layer}/factors",
-                f"gdn-factors-{b.hk}-{b.hv}",
-                lambda: primitive(
-                    speculative_factors.save_gdn_factors,
-                    VERIFY,
-                    dynamic_rows=True,
-                    key_heads=b.hk,
-                    value_heads=b.hv,
-                ),
-                dict(
-                    K="K",
-                    G="g",
-                    SavedK=f"L{layer}_VerifyK",
-                    SavedG=f"L{layer}_VerifyG",
-                ),
-                VERIFY,
-            )
-            b.emit(
-                f"restore/layer{layer}/state",
-                f"gdn-commit-{b.hk}-{b.hv}",
-                lambda: primitive(
-                    gdn_commit,
-                    VERIFY,
-                    value_tile=16,
-                    key_heads=b.hk,
-                    value_heads=b.hv,
-                    dynamic_rows=True,
-                ),
-                dict(
-                    K=f"L{layer}_VerifyK",
-                    G=f"L{layer}_VerifyG",
-                    Update=f"L{layer}_VerifyUpdate",
-                    Accepted="AcceptedInputs",
-                    State=f"L{layer}_State",
-                ),
-                VERIFY,
-            )
-            b.emit(
-                f"restore/layer{layer}/history",
-                f"gdn-restore-hist-{b.qkv}",
-                lambda: primitive(
-                    speculation.select_prefix, VERIFY, 3 * b.qkv, "float16", dynamic_rows=True
-                ),
-                dict(
-                    Prefix=f"L{layer}_HistoryPrefixes",
-                    Count="AcceptedInputs",
-                    State=f"L{layer}_History",
-                ),
-                VERIFY,
-            )
+            emit_gdn_verify(b, layer, VERIFY)
         else:
             w.fixed(f"L{layer}_PendingPrefix", "f16", [VERIFY, 4, 128], "sequence")
             qsa.emit_qsa_private(

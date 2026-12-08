@@ -26,12 +26,6 @@ def work_path(kind, *parts, root=ROOT):
     return work_root(root) / kind / Path(*parts)
 
 
-def workspace_name(root=ROOT):
-    config = Path(root) / "artifacts/layout.json"
-    value = json.loads(config.read_text()).get("workspace") if config.exists() else None
-    return value or Path(root).name
-
-
 def gpu_lock_path(root=ROOT):
     if value := os.environ.get("ORINFER_GPU_LOCK"):
         return Path(value).expanduser().resolve()

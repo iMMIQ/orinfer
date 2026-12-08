@@ -111,6 +111,75 @@ def _restore_chunk(ids, starts, res_cur, experts, selected, chunk):
     )
 
 
+@T.macro
+def _local_scalar_step(
+    ids_b,
+    pos_b,
+    meta_b,
+    cnt_batch,
+    positions,
+    experts,
+    selected,
+    chunk,
+    part,
+    base,
+    avail,
+    ci,
+    sb_n,
+    mte2_ev,
+    mte3_ev,
+):
+    from tilelang import tvm
+
+    T.wait_flag("MTE2", "S", mte2_ev)
+    if ci >= 2:
+        T.wait_flag("MTE3", "S", mte3_ev)
+    T.evaluate(
+        tvm.tir.call_intrin(
+            "handle",
+            tvm.ir.Op.get("tl.ascend_mma"),
+            f"orinfer_local_chunk_scalar<{experts}, {selected}, {chunk}>",
+            ids_b.access_ptr("r"),
+            pos_b.access_ptr("w"),
+            meta_b.access_ptr("w"),
+            part,
+            base * 65536 + avail,
+        )
+    )
+    if ci + 2 < sb_n:
+        T.set_flag("S", "MTE2", mte2_ev)
+    for e in T.serial(experts):
+        cnt_batch[e, ci] = meta_b[e]
+    T.set_flag("S", "MTE3", mte3_ev)
+    T.wait_flag("S", "MTE3", mte3_ev)
+    for e in T.serial(experts):
+        cnt = meta_b[e]
+        if cnt > 0:
+            off = meta_b[experts + e]
+            aligned = T.ceildiv(cnt, 8) * 8
+            T.copy(pos_b[off : off + aligned], positions[e, part, :aligned])
+    if ci + 2 < sb_n:
+        T.set_flag("MTE3", "S", mte3_ev)
+
+
+@T.macro
+def _local_gather_step(
+    ordered_b, lanes, masks, counts, positions, width, available, expert, part, offset, g_end, ev
+):
+    T.evaluate(_compact_routes_fast(ordered_b, lanes, masks, width, available * 8))
+    T.set_flag("V", "MTE3", ev)
+    T.set_flag("S", "MTE3", ev)
+    T.wait_flag("V", "MTE3", ev)
+    T.wait_flag("S", "MTE3", ev)
+    T.copy(ordered_b[width : width + 1], counts[expert, part : part + 1])
+    cnt = ordered_b[width]
+    if cnt > 0:
+        aligned = T.min(width, T.ceildiv(cnt, 8) * 8)
+        T.copy(ordered_b[:aligned], positions[expert, part, :aligned])
+    if offset + 2 < g_end:
+        T.set_flag("MTE3", "V", ev)
+
+
 def local(rows, base=0, experts=48, selected=6, chunk=32):
     """Compact per-chunk expert routes via single-pass scalar (large batches) or GatherMask (small batches).
 
@@ -120,7 +189,6 @@ def local(rows, base=0, experts=48, selected=6, chunk=32):
     """
     if not 1 <= selected <= 8 or chunk != 32:
         raise ValueError("Parallel regroup requires 1–8 routes and 32-token chunks")
-    from tilelang import tvm
 
     chunks = T.ceildiv(rows, chunk)
     width = chunk * 8
@@ -183,71 +251,41 @@ def local(rows, base=0, experts=48, selected=6, chunk=32):
                                         )
                                         T.set_flag("MTE2", "S", 1)
                                 if buf == 0:
-                                    T.wait_flag("MTE2", "S", 0)
-                                    if ci >= 2:
-                                        T.wait_flag("MTE3", "S", 2)
-                                    T.evaluate(
-                                        tvm.tir.call_intrin(
-                                            "handle",
-                                            tvm.ir.Op.get("tl.ascend_mma"),
-                                            f"orinfer_local_chunk_scalar<{experts}, {selected}, {chunk}>",
-                                            ids0.access_ptr("r"),
-                                            pos0.access_ptr("w"),
-                                            meta0.access_ptr("w"),
-                                            part,
-                                            base * 65536 + avail,
-                                        )
+                                    _local_scalar_step(
+                                        ids0,
+                                        pos0,
+                                        meta0,
+                                        cnt_batch,
+                                        positions,
+                                        experts,
+                                        selected,
+                                        chunk,
+                                        part,
+                                        base,
+                                        avail,
+                                        ci,
+                                        sb_n,
+                                        0,
+                                        2,
                                     )
-                                    if ci + 2 < sb_n:
-                                        T.set_flag("S", "MTE2", 0)
-                                    for e in T.serial(experts):
-                                        cnt_batch[e, ci] = meta0[e]
-                                    T.set_flag("S", "MTE3", 2)
-                                    T.wait_flag("S", "MTE3", 2)
-                                    for e in T.serial(experts):
-                                        cnt = meta0[e]
-                                        if cnt > 0:
-                                            off = meta0[experts + e]
-                                            aligned = T.ceildiv(cnt, 8) * 8
-                                            T.copy(
-                                                pos0[off : off + aligned],
-                                                positions[e, part, :aligned],
-                                            )
-                                    if ci + 2 < sb_n:
-                                        T.set_flag("MTE3", "S", 2)
                                 else:
-                                    T.wait_flag("MTE2", "S", 1)
-                                    if ci >= 2:
-                                        T.wait_flag("MTE3", "S", 3)
-                                    T.evaluate(
-                                        tvm.tir.call_intrin(
-                                            "handle",
-                                            tvm.ir.Op.get("tl.ascend_mma"),
-                                            f"orinfer_local_chunk_scalar<{experts}, {selected}, {chunk}>",
-                                            ids1.access_ptr("r"),
-                                            pos1.access_ptr("w"),
-                                            meta1.access_ptr("w"),
-                                            part,
-                                            base * 65536 + avail,
-                                        )
+                                    _local_scalar_step(
+                                        ids1,
+                                        pos1,
+                                        meta1,
+                                        cnt_batch,
+                                        positions,
+                                        experts,
+                                        selected,
+                                        chunk,
+                                        part,
+                                        base,
+                                        avail,
+                                        ci,
+                                        sb_n,
+                                        1,
+                                        3,
                                     )
-                                    if ci + 2 < sb_n:
-                                        T.set_flag("S", "MTE2", 1)
-                                    for e in T.serial(experts):
-                                        cnt_batch[e, ci] = meta1[e]
-                                    T.set_flag("S", "MTE3", 3)
-                                    T.wait_flag("S", "MTE3", 3)
-                                    for e in T.serial(experts):
-                                        cnt = meta1[e]
-                                        if cnt > 0:
-                                            off = meta1[experts + e]
-                                            aligned = T.ceildiv(cnt, 8) * 8
-                                            T.copy(
-                                                pos1[off : off + aligned],
-                                                positions[e, part, :aligned],
-                                            )
-                                    if ci + 2 < sb_n:
-                                        T.set_flag("MTE3", "S", 3)
                             T.set_flag("S", "MTE3", 4)
                             T.wait_flag("S", "MTE3", 4)
                             for e in T.serial(experts):
@@ -302,39 +340,35 @@ def local(rows, base=0, experts=48, selected=6, chunk=32):
                             )
                             T.pipe_barrier("V")
                             if buf == 0:
-                                T.evaluate(
-                                    _compact_routes_fast(
-                                        ordered0, lanes, masks, width, available * 8
-                                    )
+                                _local_gather_step(
+                                    ordered0,
+                                    lanes,
+                                    masks,
+                                    counts,
+                                    positions,
+                                    width,
+                                    available,
+                                    expert,
+                                    part,
+                                    offset,
+                                    g_end,
+                                    4,
                                 )
-                                T.set_flag("V", "MTE3", 4)
-                                T.set_flag("S", "MTE3", 4)
-                                T.wait_flag("V", "MTE3", 4)
-                                T.wait_flag("S", "MTE3", 4)
-                                T.copy(ordered0[width : width + 1], counts[expert, part : part + 1])
-                                cnt = ordered0[width]
-                                if cnt > 0:
-                                    aligned = T.min(width, T.ceildiv(cnt, 8) * 8)
-                                    T.copy(ordered0[:aligned], positions[expert, part, :aligned])
-                                if offset + 2 < g_end:
-                                    T.set_flag("MTE3", "V", 4)
                             else:
-                                T.evaluate(
-                                    _compact_routes_fast(
-                                        ordered1, lanes, masks, width, available * 8
-                                    )
+                                _local_gather_step(
+                                    ordered1,
+                                    lanes,
+                                    masks,
+                                    counts,
+                                    positions,
+                                    width,
+                                    available,
+                                    expert,
+                                    part,
+                                    offset,
+                                    g_end,
+                                    5,
                                 )
-                                T.set_flag("V", "MTE3", 5)
-                                T.set_flag("S", "MTE3", 5)
-                                T.wait_flag("V", "MTE3", 5)
-                                T.wait_flag("S", "MTE3", 5)
-                                T.copy(ordered1[width : width + 1], counts[expert, part : part + 1])
-                                cnt = ordered1[width]
-                                if cnt > 0:
-                                    aligned = T.min(width, T.ceildiv(cnt, 8) * 8)
-                                    T.copy(ordered1[:aligned], positions[expert, part, :aligned])
-                                if offset + 2 < g_end:
-                                    T.set_flag("MTE3", "V", 5)
                         T.pipe_barrier("ALL")
 
     return (
@@ -403,258 +437,30 @@ def _scan_shift_add(values_pad, shifted, width, distance, n):
             T.pipe_barrier("V")
 
 
-def _vector_prefix_tiled(rows, experts, selected, chunk, pad_last, scan_rows):
-    """Tiled bounded vector prefix scan for large capacities (4096 < scan_rows <= 8192)."""
+@T.macro
+def _scan_window(values_pad, shifted, base_lanes, lanes, work, addresses, width, n):
+    for d in (1, 2, 4):
+        _scan_gather_step(values_pad, shifted, base_lanes, lanes, work, addresses, width, d, n)
+    for d in (8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192):
+        _scan_shift_add(values_pad, shifted, width, d, n)
+
+
+def _vector_prefix(rows, experts, selected, chunk, pad_last, scan_rows):
+    """Exact bounded scan over the model's local experts and selected routes."""
     if (
         not 1 <= scan_rows <= 8192
         or not 1 <= experts <= 128
         or not 1 <= selected <= 8
         or chunk != 32
     ):
-        raise ValueError(
-            "Tiled vector regroup scan requires E1–128/top1–8/chunk32 and <= 8192 rows"
-        )
+        raise ValueError("Vector regroup scan requires E1–128/top1–8/chunk32 and at most 8192 rows")
     max_chunks = (scan_rows + chunk - 1) // chunk
-    tile_experts = max(1, min(experts, 4096 // max_chunks))
-    width = ((tile_experts * max_chunks + 63) // 64) * 64
+    max_width = max(((experts * max_chunks + 63) // 64) * 64, ((scan_rows + 63) // 64) * 64)
+    tiled = max_width > 6144
+    tile_experts = max(1, min(experts, 4096 // max_chunks)) if tiled else experts
+    width = ((tile_experts * max_chunks + 63) // 64) * 64 if tiled else max_width
     chunks = T.ceildiv(rows, chunk)
     num_tiles = (experts + tile_experts - 1) // tile_experts
-
-    if scan_rows >= 4096 and experts == 48 and chunk == 32 and max_chunks % 64 == 0:
-        from tilelang import tvm
-        from kernels.ascend.kv_int8 import _contiguous_view
-
-        n_exp_aiv = 16
-        per_aiv_e = 3
-        c_pad = max_chunks
-        w_local = ((per_aiv_e * c_pad + 63) // 64) * 64
-        w_err = 2048
-
-        @T.prim_func
-        def main_par16(
-            counts: T.Tensor((experts * chunks,), "int32"),
-            offsets: T.Tensor((experts * chunks,), "int32"),
-            groups: T.Tensor((experts,), "int64"),
-            errors: T.Tensor((rows + 1,), "int32"),
-        ):
-            with T.Kernel(9, is_npu=True) as (cid, vid):
-                with T.Scope("V"):
-                    aiv = cid * 2 + vid
-                    if aiv == n_exp_aiv:
-                        wk_e = T.alloc_ub((w_err,), "int32")
-                        ln_e = T.alloc_ub((1, w_err), "float32")
-                        mx_e = T.alloc_ub((1, 1), "float32")
-                        sm_e = T.alloc_ub((8,), "int32")
-                        sm_e[0] = 0
-                        for seg in T.serial(T.ceildiv(rows, w_err)):
-                            sb = seg * w_err
-                            sl = T.min(w_err, rows - sb)
-                            T.tile.fill(wk_e, 0)
-                            T.set_flag("V", "MTE2", 0)
-                            T.wait_flag("V", "MTE2", 0)
-                            T.copy(errors[sb : sb + sl], wk_e[:sl])
-                            T.set_flag("MTE2", "S", 0)
-                            T.wait_flag("MTE2", "S", 0)
-                            if seg == 0:
-                                sm_e[0] = wk_e[0]
-                                wk_e[0] = 0
-                            T.set_flag("S", "V", 0)
-                            T.wait_flag("S", "V", 0)
-                            T.tile.cast(ln_e, wk_e, "CAST_NONE", w_err)
-                            T.pipe_barrier("V")
-                            T.tile.abs(ln_e, ln_e)
-                            T.pipe_barrier("V")
-                            T.reduce_max(ln_e, mx_e, dim=1)
-                            T.set_flag("V", "S", 1)
-                            T.wait_flag("V", "S", 1)
-                            if mx_e[0, 0] != 0.0:
-                                sm_e[0] = 1
-                            T.set_flag("S", "V", 2)
-                            T.wait_flag("S", "V", 2)
-                        T.set_flag("S", "MTE3", 1)
-                        T.wait_flag("S", "MTE3", 1)
-                        T.copy(sm_e[:1], errors[:1])
-                    elif aiv < n_exp_aiv:
-                        if chunks <= 32:
-                            all_c = T.alloc_ub((experts * 32,), "int32")
-                            loc_off = T.alloc_ub((per_aiv_e * 32,), "int32")
-                            grp_v2 = T.alloc_ub((experts + 2,), "int64")
-                            tot_b2 = T.alloc_ub((8,), "int32")
-                            total_c = experts * chunks
-                            T.copy(counts[:total_c], all_c[:total_c])
-                            T.set_flag("MTE2", "S", 0)
-                            T.wait_flag("MTE2", "S", 0)
-                            pad_tot = rows * selected if pad_last else 0
-                            T.evaluate(
-                                tvm.tir.call_intrin(
-                                    "handle",
-                                    tvm.ir.Op.get("tl.ascend_mma"),
-                                    f"orinfer_prefix_par16<{experts}, {per_aiv_e}>",
-                                    all_c.access_ptr("r"),
-                                    loc_off.access_ptr("w"),
-                                    grp_v2.access_ptr("w"),
-                                    aiv * 65536 + chunks,
-                                    pad_tot,
-                                )
-                            )
-                            if aiv == 0:
-                                tot_b2[0] = T.cast(grp_v2[experts], "int32")
-                            T.set_flag("S", "MTE3", 0)
-                            T.wait_flag("S", "MTE3", 0)
-                            e0 = aiv * per_aiv_e
-                            loc_n = per_aiv_e * chunks
-                            T.copy(loc_off[:loc_n], offsets[e0 * chunks : e0 * chunks + loc_n])
-                            if aiv == 0:
-                                T.copy(grp_v2[:experts], groups)
-                                T.copy(tot_b2[:1], errors[rows : rows + 1])
-                        else:
-                            all_i = T.alloc_ub((experts, c_pad), "int32")
-                            all_f = T.alloc_ub((experts, c_pad), "float32")
-                            row_sums = T.alloc_ub((experts, 1), "float32")
-                            vp = T.alloc_ub((1, w_local + 64), "float32")
-                            orig = T.alloc_ub((1, w_local), "float32")
-                            sh = T.alloc_ub((1, w_local), "float32")
-                            bl = T.alloc_ub((1, w_local), "float32")
-                            ln = T.alloc_ub((1, w_local), "float32")
-                            wk = T.alloc_ub((w_local,), "int32")
-                            addr = T.alloc_ub((w_local,), "uint32")
-                            grp_v = T.alloc_ub((experts,), "int64")
-                            tot_b = T.alloc_ub((8,), "int32")
-                            base_sum = T.alloc_ub((8,), "int32")
-                            e0 = aiv * per_aiv_e
-                            if chunks == c_pad:
-                                T.copy(counts[: experts * c_pad], all_i)
-                                T.set_flag("MTE2", "V", 0)
-                                T.wait_flag("MTE2", "V", 0)
-                                T.tile.cast(all_f, all_i, "CAST_NONE", experts * c_pad)
-                                T.pipe_barrier("V")
-                                T.reduce_sum(all_f, row_sums, dim=1)
-                                T.set_flag("V", "S", 0)
-                                T.wait_flag("V", "S", 0)
-                                base_sum[0] = 0
-                                tot_b[0] = 0
-                                for e in T.serial(experts):
-                                    es = T.cast(row_sums[e, 0], "int32")
-                                    if e < e0:
-                                        base_sum[0] = base_sum[0] + es
-                                    tot_b[0] = tot_b[0] + es
-                                    if aiv == 0:
-                                        grp_v[e] = T.cast(es, "int64")
-                                if aiv == 0:
-                                    if pad_last:
-                                        grp_v[experts - 1] = (
-                                            grp_v[experts - 1] + rows * selected - tot_b[0]
-                                        )
-                                    T.set_flag("S", "MTE3", 0)
-                                    T.wait_flag("S", "MTE3", 0)
-                                    T.copy(grp_v, groups)
-                                    T.copy(tot_b[:1], errors[rows : rows + 1])
-                            else:
-                                if aiv == 0:
-                                    T.tile.fill(all_i, 0)
-                                    T.set_flag("V", "MTE2", 0)
-                                    T.wait_flag("V", "MTE2", 0)
-                                    for e in T.serial(experts):
-                                        T.copy(
-                                            counts[e * chunks : (e + 1) * chunks],
-                                            all_i[e, :chunks],
-                                        )
-                                    T.set_flag("MTE2", "V", 0)
-                                    T.wait_flag("MTE2", "V", 0)
-                                    T.tile.cast(all_f, all_i, "CAST_NONE", experts * c_pad)
-                                    T.pipe_barrier("V")
-                                    T.reduce_sum(all_f, row_sums, dim=1)
-                                    T.set_flag("V", "S", 0)
-                                    T.wait_flag("V", "S", 0)
-                                    base_sum[0] = 0
-                                    tot_b[0] = 0
-                                    for e in T.serial(experts):
-                                        es = T.cast(row_sums[e, 0], "int32")
-                                        tot_b[0] = tot_b[0] + es
-                                        grp_v[e] = T.cast(es, "int64")
-                                    if pad_last:
-                                        grp_v[experts - 1] = (
-                                            grp_v[experts - 1] + rows * selected - tot_b[0]
-                                        )
-                                    T.set_flag("S", "MTE3", 0)
-                                    T.wait_flag("S", "MTE3", 0)
-                                    T.copy(grp_v, groups)
-                                    T.copy(tot_b[:1], errors[rows : rows + 1])
-                                else:
-                                    n_pre = e0 * chunks
-                                    all_i_1d = _contiguous_view(all_i, (experts * c_pad,))
-                                    T.tile.fill(all_i_1d, 0)
-                                    T.set_flag("V", "MTE2", 0)
-                                    T.wait_flag("V", "MTE2", 0)
-                                    T.copy(counts[:n_pre], all_i_1d[:n_pre])
-                                    T.set_flag("MTE2", "V", 0)
-                                    T.wait_flag("MTE2", "V", 0)
-                                    T.tile.cast(all_f, all_i, "CAST_NONE", experts * c_pad)
-                                    T.pipe_barrier("V")
-                                    T.reduce_sum(all_f, row_sums, dim=1)
-                                    T.set_flag("V", "S", 0)
-                                    T.wait_flag("V", "S", 0)
-                                    base_sum[0] = 0
-                                    for e in T.serial(experts):
-                                        base_sum[0] = base_sum[0] + T.cast(row_sums[e, 0], "int32")
-                            loc_n = per_aiv_e * chunks
-                            T.tile.fill(vp, 0.0)
-                            T.tile.fill(wk, 0)
-                            T.set_flag("V", "MTE2", 1)
-                            T.wait_flag("V", "MTE2", 1)
-                            T.copy(counts[e0 * chunks : e0 * chunks + loc_n], wk[:loc_n])
-                            T.set_flag("MTE2", "V", 1)
-                            T.wait_flag("MTE2", "V", 1)
-                            T.tile.cast(vp[0, 64 : 64 + w_local], wk, "CAST_NONE", w_local)
-                            T.pipe_barrier("V")
-                            T.copy(vp[0, 64 : 64 + w_local], orig[0, :])
-                            T.tile.createvecindex(bl, 0.0)
-                            T.pipe_barrier("V")
-                            for s in T.serial(3):
-                                dist_f = T.cast(1 << s, "float32")
-                                T.tile.add(ln, bl, T.float32(64.0) - dist_f)
-                                T.pipe_barrier("V")
-                                T.tile.mul(ln, ln, 4.0)
-                                T.pipe_barrier("V")
-                                T.tile.cast(wk, ln, "CAST_RINT", w_local)
-                                T.pipe_barrier("V")
-                                T.reinterpretcast(addr, wk, "uint32_t")
-                                T.tile.gather(sh, vp, addr, 0)
-                                T.pipe_barrier("V")
-                                T.tile.add(
-                                    vp[0, 64 : 64 + w_local],
-                                    vp[0, 64 : 64 + w_local],
-                                    sh[0, :],
-                                )
-                                T.pipe_barrier("V")
-                            _scan_shift_add(vp, sh, w_local, 8, loc_n)
-                            _scan_shift_add(vp, sh, w_local, 16, loc_n)
-                            _scan_shift_add(vp, sh, w_local, 32, loc_n)
-                            _scan_shift_add(vp, sh, w_local, 64, loc_n)
-                            _scan_shift_add(vp, sh, w_local, 128, loc_n)
-                            _scan_shift_add(vp, sh, w_local, 256, loc_n)
-                            _scan_shift_add(vp, sh, w_local, 512, loc_n)
-                            T.pipe_barrier("V")
-                            T.tile.sub(
-                                vp[0, 64 : 64 + w_local], vp[0, 64 : 64 + w_local], orig[0, :]
-                            )
-                            T.pipe_barrier("V")
-                            bf = T.cast(base_sum[0], "float32")
-                            T.tile.add(vp[0, 64 : 64 + w_local], vp[0, 64 : 64 + w_local], bf)
-                            T.pipe_barrier("V")
-                            T.tile.cast(wk, vp[0, 64 : 64 + w_local], "CAST_RINT", w_local)
-                            T.set_flag("V", "MTE3", 1)
-                            T.wait_flag("V", "MTE3", 1)
-                            T.copy(wk[:loc_n], offsets[e0 * chunks : e0 * chunks + loc_n])
-                    T.pipe_barrier("ALL")
-
-        return (
-            main_par16.with_attr(
-                "orinfer.component_sources", ["kernels/ascend/include/route_mask.h"]
-            )
-            .with_attr("orinfer.explicit_sync", True)
-            .with_attr("orinfer.linear_allocation", True)
-        )
 
     @T.prim_func
     def main(
@@ -698,48 +504,9 @@ def _vector_prefix_tiled(rows, experts, selected, chunk, pad_last, scan_rows):
                         T.pipe_barrier("V")
                         T.copy(values_pad[0, 64 : 64 + width], orig[0, :])
                         T.pipe_barrier("V")
-                        _scan_gather_step(
-                            values_pad,
-                            shifted,
-                            base_lanes,
-                            lanes,
-                            work,
-                            addresses,
-                            width,
-                            1,
-                            tile_n,
+                        _scan_window(
+                            values_pad, shifted, base_lanes, lanes, work, addresses, width, tile_n
                         )
-                        _scan_gather_step(
-                            values_pad,
-                            shifted,
-                            base_lanes,
-                            lanes,
-                            work,
-                            addresses,
-                            width,
-                            2,
-                            tile_n,
-                        )
-                        _scan_gather_step(
-                            values_pad,
-                            shifted,
-                            base_lanes,
-                            lanes,
-                            work,
-                            addresses,
-                            width,
-                            4,
-                            tile_n,
-                        )
-                        _scan_shift_add(values_pad, shifted, width, 8, tile_n)
-                        _scan_shift_add(values_pad, shifted, width, 16, tile_n)
-                        _scan_shift_add(values_pad, shifted, width, 32, tile_n)
-                        _scan_shift_add(values_pad, shifted, width, 64, tile_n)
-                        _scan_shift_add(values_pad, shifted, width, 128, tile_n)
-                        _scan_shift_add(values_pad, shifted, width, 256, tile_n)
-                        _scan_shift_add(values_pad, shifted, width, 512, tile_n)
-                        _scan_shift_add(values_pad, shifted, width, 1024, tile_n)
-                        _scan_shift_add(values_pad, shifted, width, 2048, tile_n)
                         T.set_flag("V", "S", 1)
                         T.wait_flag("V", "S", 1)
                         prev[0] = T.int64(0)
@@ -758,12 +525,13 @@ def _vector_prefix_tiled(rows, experts, selected, chunk, pad_last, scan_rows):
                             orig[0, :],
                         )
                         T.pipe_barrier("V")
-                        T.tile.add(
-                            values_pad[0, 64 : 64 + width],
-                            values_pad[0, 64 : 64 + width],
-                            base_f,
-                        )
-                        T.pipe_barrier("V")
+                        if tiled:
+                            T.tile.add(
+                                values_pad[0, 64 : 64 + width],
+                                values_pad[0, 64 : 64 + width],
+                                base_f,
+                            )
+                            T.pipe_barrier("V")
                         T.tile.cast(work, values_pad[0, 64 : 64 + width], "CAST_RINT", width)
                         T.set_flag("V", "MTE3", 2)
                         T.wait_flag("V", "MTE3", 2)
@@ -815,135 +583,34 @@ def _vector_prefix_tiled(rows, experts, selected, chunk, pad_last, scan_rows):
     return main.with_attr("orinfer.explicit_sync", True)
 
 
-def _vector_prefix(rows, experts, selected, chunk, pad_last, scan_rows):
-    """Exact bounded scan over the model's local experts and selected routes."""
-    max_chunks = (scan_rows + chunk - 1) // chunk
-    max_width = max(
-        ((experts * max_chunks + 63) // 64) * 64,
-        ((scan_rows + 63) // 64) * 64,
-    )
-    if (
-        not 1 <= scan_rows <= 8192
-        or not 1 <= experts <= 128
-        or not 1 <= selected <= 8
-        or chunk != 32
-    ):
-        raise ValueError("Vector regroup scan requires E1–128/top1–8/chunk32 and at most 8192 rows")
-    if max_width > 6144:
-        return _vector_prefix_tiled(rows, experts, selected, chunk, pad_last, scan_rows)
-    chunks = T.ceildiv(rows, chunk)
-    width = max_width
-
-    @T.prim_func
-    def main(
-        counts: T.Tensor((experts * chunks,), "int32"),
-        offsets: T.Tensor((experts * chunks,), "int32"),
-        groups: T.Tensor((experts,), "int64"),
-        errors: T.Tensor((rows + 1,), "int32"),
-    ):
-        with T.Kernel(1, is_npu=True) as (cid, vid):
-            with T.Scope("V"):
-                values_pad = T.alloc_ub((1, width + 64), "float32")
-                orig = T.alloc_ub((1, width), "float32")
-                shifted = T.alloc_ub((1, width), "float32")
-                base_lanes = T.alloc_ub((1, width), "float32")
-                lanes = T.alloc_ub((1, width), "float32")
-                work = T.alloc_ub((width,), "int32")
-                addresses = T.alloc_ub((width,), "uint32")
-                group_values = T.alloc_ub((experts,), "int64")
-                summary = T.alloc_ub((8,), "int32")
-                total = T.alloc_ub((8,), "int32")
-                prev = T.alloc_ub((8,), "int64")
-                maximum = T.alloc_ub((1, 1), "float32")
-                if vid == 0:
-                    n = experts * chunks
-                    T.tile.fill(values_pad, 0.0)
-                    T.tile.fill(work, 0)
-                    T.pipe_barrier("V")
-                    T.set_flag("V", "MTE2", 0)
-                    T.wait_flag("V", "MTE2", 0)
-                    T.copy(counts[:n], work[:n])
-                    T.set_flag("MTE2", "V", 0)
-                    T.wait_flag("MTE2", "V", 0)
-                    T.tile.cast(values_pad[0, 64 : 64 + width], work, "CAST_NONE", width)
-                    T.pipe_barrier("V")
-                    T.copy(values_pad[0, 64 : 64 + width], orig[0, :])
-                    T.tile.createvecindex(base_lanes, 0.0)
-                    T.pipe_barrier("V")
-                    _scan_gather_step(
-                        values_pad, shifted, base_lanes, lanes, work, addresses, width, 1, n
-                    )
-                    _scan_gather_step(
-                        values_pad, shifted, base_lanes, lanes, work, addresses, width, 2, n
-                    )
-                    _scan_gather_step(
-                        values_pad, shifted, base_lanes, lanes, work, addresses, width, 4, n
-                    )
-                    _scan_shift_add(values_pad, shifted, width, 8, n)
-                    _scan_shift_add(values_pad, shifted, width, 16, n)
-                    _scan_shift_add(values_pad, shifted, width, 32, n)
-                    _scan_shift_add(values_pad, shifted, width, 64, n)
-                    _scan_shift_add(values_pad, shifted, width, 128, n)
-                    _scan_shift_add(values_pad, shifted, width, 256, n)
-                    _scan_shift_add(values_pad, shifted, width, 512, n)
-                    _scan_shift_add(values_pad, shifted, width, 1024, n)
-                    _scan_shift_add(values_pad, shifted, width, 2048, n)
-                    _scan_shift_add(values_pad, shifted, width, 4096, n)
-                    _scan_shift_add(values_pad, shifted, width, 8192, n)
-                    T.set_flag("V", "S", 1)
-                    T.wait_flag("V", "S", 1)
-                    total[0] = T.cast(values_pad[0, 64 + n - 1], "int32")
-                    prev[0] = T.int64(0)
-                    for expert in T.serial(experts):
-                        cur = T.cast(values_pad[0, 64 + (expert + 1) * chunks - 1], "int64")
-                        group_values[expert] = cur - prev[0]
-                        prev[0] = cur
-                    if pad_last:
-                        group_values[experts - 1] = (
-                            group_values[experts - 1] + rows * selected - total[0]
-                        )
-                    T.set_flag("S", "MTE3", 1)
-                    T.wait_flag("S", "MTE3", 1)
-                    T.copy(group_values, groups)
-                    T.copy(total[:1], errors[rows : rows + 1])
-                    T.tile.sub(
-                        values_pad[0, 64 : 64 + width],
-                        values_pad[0, 64 : 64 + width],
-                        orig[0, :],
-                    )
-                    T.pipe_barrier("V")
-                    T.tile.cast(work, values_pad[0, 64 : 64 + width], "CAST_RINT", width)
-                    T.set_flag("V", "MTE3", 2)
-                    T.wait_flag("V", "MTE3", 2)
-                    T.copy(work[:n], offsets[:n])
-                    T.pipe_barrier("ALL")
-                else:
-                    T.tile.fill(work, 0)
-                    T.pipe_barrier("V")
-                    T.set_flag("V", "MTE2", 0)
-                    T.wait_flag("V", "MTE2", 0)
-                    T.copy(errors[:rows], work[:rows])
-                    T.set_flag("MTE2", "S", 0)
-                    T.wait_flag("MTE2", "S", 0)
-                    summary[0] = work[0]
-                    work[0] = 0
-                    T.set_flag("S", "V", 0)
-                    T.wait_flag("S", "V", 0)
-                    T.tile.cast(lanes, work, "CAST_NONE", width)
-                    T.pipe_barrier("V")
-                    T.tile.abs(lanes, lanes)
-                    T.pipe_barrier("V")
-                    T.reduce_max(lanes, maximum, dim=1)
-                    T.set_flag("V", "S", 1)
-                    T.wait_flag("V", "S", 1)
-                    if maximum[0, 0] != 0.0:
-                        summary[0] = 1
-                    T.set_flag("S", "MTE3", 1)
-                    T.wait_flag("S", "MTE3", 1)
-                    T.copy(summary[:1], errors[:1])
-                    T.pipe_barrier("ALL")
-
-    return main.with_attr("orinfer.explicit_sync", True)
+@T.macro
+def _pack_step(
+    ids_b, row_i_b, original, row_f, gather, width, count, start, i, n_parts, mte2_ev, mte3_ev
+):
+    T.wait_flag("MTE2", "V", mte2_ev)
+    if count > 0:
+        aligned = T.min(width, T.ceildiv(count, 8) * 8)
+        T.tile.cast(original, ids_b, "CAST_NONE", aligned)
+    if i + 2 < n_parts:
+        T.set_flag("V", "MTE2", mte2_ev)
+    if count > 0:
+        aligned = T.min(width, T.ceildiv(count, 8) * 8)
+        T.pipe_barrier("V")
+        T.tile.mul(row_f, original, 0.125)
+        T.pipe_barrier("V")
+        if i >= 2:
+            T.wait_flag("MTE3", "V", mte3_ev)
+        T.tile.cast(row_i_b, row_f, "CAST_FLOOR", aligned)
+        T.set_flag("V", "MTE3", mte3_ev)
+        T.wait_flag("V", "MTE3", mte3_ev)
+        T.copy(row_i_b[:count], gather[start : start + count])
+        if i + 2 < n_parts:
+            T.set_flag("MTE3", "V", mte3_ev)
+    else:
+        if i >= 2:
+            T.wait_flag("MTE3", "V", mte3_ev)
+        if i + 2 < n_parts:
+            T.set_flag("MTE3", "V", mte3_ev)
 
 
 def pack(rows, experts=48, selected=6, chunk=32):
@@ -1009,55 +676,35 @@ def pack(rows, experts=48, selected=6, chunk=32):
                                             T.copy(positions[expert, part + 1, :nal], ids1[:nal])
                                         T.set_flag("MTE2", "V", 1)
                                 if i % 2 == 0:
-                                    T.wait_flag("MTE2", "V", 0)
-                                    if count > 0:
-                                        aligned = T.min(width, T.ceildiv(count, 8) * 8)
-                                        T.tile.cast(original, ids0, "CAST_NONE", aligned)
-                                    if i + 2 < n_parts:
-                                        T.set_flag("V", "MTE2", 0)
-                                    if count > 0:
-                                        aligned = T.min(width, T.ceildiv(count, 8) * 8)
-                                        T.pipe_barrier("V")
-                                        T.tile.mul(row_f, original, 0.125)
-                                        T.pipe_barrier("V")
-                                        if i >= 2:
-                                            T.wait_flag("MTE3", "V", 2)
-                                        T.tile.cast(row_i0, row_f, "CAST_FLOOR", aligned)
-                                        T.set_flag("V", "MTE3", 2)
-                                        T.wait_flag("V", "MTE3", 2)
-                                        T.copy(row_i0[:count], gather[start : start + count])
-                                        if i + 2 < n_parts:
-                                            T.set_flag("MTE3", "V", 2)
-                                    else:
-                                        if i >= 2:
-                                            T.wait_flag("MTE3", "V", 2)
-                                        if i + 2 < n_parts:
-                                            T.set_flag("MTE3", "V", 2)
+                                    _pack_step(
+                                        ids0,
+                                        row_i0,
+                                        original,
+                                        row_f,
+                                        gather,
+                                        width,
+                                        count,
+                                        start,
+                                        i,
+                                        n_parts,
+                                        0,
+                                        2,
+                                    )
                                 else:
-                                    T.wait_flag("MTE2", "V", 1)
-                                    if count > 0:
-                                        aligned = T.min(width, T.ceildiv(count, 8) * 8)
-                                        T.tile.cast(original, ids1, "CAST_NONE", aligned)
-                                    if i + 2 < n_parts:
-                                        T.set_flag("V", "MTE2", 1)
-                                    if count > 0:
-                                        aligned = T.min(width, T.ceildiv(count, 8) * 8)
-                                        T.pipe_barrier("V")
-                                        T.tile.mul(row_f, original, 0.125)
-                                        T.pipe_barrier("V")
-                                        if i >= 2:
-                                            T.wait_flag("MTE3", "V", 3)
-                                        T.tile.cast(row_i1, row_f, "CAST_FLOOR", aligned)
-                                        T.set_flag("V", "MTE3", 3)
-                                        T.wait_flag("V", "MTE3", 3)
-                                        T.copy(row_i1[:count], gather[start : start + count])
-                                        if i + 2 < n_parts:
-                                            T.set_flag("MTE3", "V", 3)
-                                    else:
-                                        if i >= 2:
-                                            T.wait_flag("MTE3", "V", 3)
-                                        if i + 2 < n_parts:
-                                            T.set_flag("MTE3", "V", 3)
+                                    _pack_step(
+                                        ids1,
+                                        row_i1,
+                                        original,
+                                        row_f,
+                                        gather,
+                                        width,
+                                        count,
+                                        start,
+                                        i,
+                                        n_parts,
+                                        1,
+                                        3,
+                                    )
                             T.pipe_barrier("ALL")
                         else:
                             for i in T.serial(n_parts):
@@ -1085,6 +732,39 @@ def pack(rows, experts=48, selected=6, chunk=32):
     return main.with_attr("orinfer.explicit_sync", True).with_attr(
         "orinfer.linear_allocation", True
     )
+
+
+@T.macro
+def _restore_step(
+    ids_b,
+    rc_b,
+    starts,
+    flat_restore,
+    width,
+    experts,
+    selected,
+    chunk,
+    part,
+    avail,
+    step,
+    n_steps,
+    mte2_ev,
+    mte3_ev,
+):
+    T.tile.fill(rc_b[:width], -1)
+    T.set_flag("V", "S", mte3_ev)
+    T.wait_flag("MTE2", "S", mte2_ev)
+    T.wait_flag("V", "S", mte3_ev)
+    rc_b[width + experts + 1] = part
+    rc_b[width + experts + 2] = avail
+    T.evaluate(_restore_chunk(ids_b, starts, rc_b, experts, selected, chunk))
+    if step + 2 < n_steps:
+        T.set_flag("S", "MTE2", mte2_ev)
+    T.set_flag("S", "MTE3", mte3_ev)
+    T.wait_flag("S", "MTE3", mte3_ev)
+    T.copy(rc_b[: avail * 8], flat_restore[part * width : part * width + avail * 8])
+    if step + 2 < n_steps:
+        T.set_flag("MTE3", "V", mte3_ev)
 
 
 def restore(rows, base=0, experts=48, selected=6, chunk=32, scan_rows=2048):
@@ -1159,45 +839,39 @@ def restore(rows, base=0, experts=48, selected=6, chunk=32, scan_rows=2048):
                                 else:
                                     T.wait_flag("MTE3", "V", 3)
                             if buf == 0:
-                                T.tile.fill(rc0[:width], -1)
-                                T.set_flag("V", "S", 2)
-                                T.wait_flag("MTE2", "S", 0)
-                                T.wait_flag("V", "S", 2)
-                                rc0[width + experts + 1] = part
-                                rc0[width + experts + 2] = avail
-                                T.evaluate(
-                                    _restore_chunk(ids0, starts, rc0, experts, selected, chunk)
+                                _restore_step(
+                                    ids0,
+                                    rc0,
+                                    starts,
+                                    flat_restore,
+                                    width,
+                                    experts,
+                                    selected,
+                                    chunk,
+                                    part,
+                                    avail,
+                                    step,
+                                    n_steps,
+                                    0,
+                                    2,
                                 )
-                                if step + 2 < n_steps:
-                                    T.set_flag("S", "MTE2", 0)
-                                T.set_flag("S", "MTE3", 2)
-                                T.wait_flag("S", "MTE3", 2)
-                                T.copy(
-                                    rc0[: avail * 8],
-                                    flat_restore[part * width : part * width + avail * 8],
-                                )
-                                if step + 2 < n_steps:
-                                    T.set_flag("MTE3", "V", 2)
                             else:
-                                T.tile.fill(rc1[:width], -1)
-                                T.set_flag("V", "S", 3)
-                                T.wait_flag("MTE2", "S", 1)
-                                T.wait_flag("V", "S", 3)
-                                rc1[width + experts + 1] = part
-                                rc1[width + experts + 2] = avail
-                                T.evaluate(
-                                    _restore_chunk(ids1, starts, rc1, experts, selected, chunk)
+                                _restore_step(
+                                    ids1,
+                                    rc1,
+                                    starts,
+                                    flat_restore,
+                                    width,
+                                    experts,
+                                    selected,
+                                    chunk,
+                                    part,
+                                    avail,
+                                    step,
+                                    n_steps,
+                                    1,
+                                    3,
                                 )
-                                if step + 2 < n_steps:
-                                    T.set_flag("S", "MTE2", 1)
-                                T.set_flag("S", "MTE3", 3)
-                                T.wait_flag("S", "MTE3", 3)
-                                T.copy(
-                                    rc1[: avail * 8],
-                                    flat_restore[part * width : part * width + avail * 8],
-                                )
-                                if step + 2 < n_steps:
-                                    T.set_flag("MTE3", "V", 3)
                         T.pipe_barrier("ALL")
                     else:
                         for step in T.serial(n_steps):
@@ -1236,98 +910,3 @@ def restore(rows, base=0, experts=48, selected=6, chunk=32, scan_rows=2048):
     return main.with_attr("orinfer.explicit_sync", True).with_attr(
         "orinfer.component_sources", ["kernels/ascend/include/route_mask.h"]
     )
-
-
-def small_regroup(
-    rows,
-    base=0,
-    experts=48,
-    selected=6,
-    total_experts=384,
-    pad_last=False,
-    max_rows=128,
-):
-    """Single-kernel bit-exact MoE regrouping for small decode/tail batches (rows <= 384).
-
-    Replaces the 5-kernel clear/local/prefix/pack/restore chain with one UB pass
-    eliminating 4 inter-kernel launches/barriers and intermediate GM traffic per layer.
-    """
-    if not 1 <= selected <= 8 or not 1 <= max_rows <= 384 or not 1 <= experts <= 128:
-        raise ValueError("Small regroup requires top1-8, E1-128 and max_rows <= 384")
-    lanes = (selected + 7) // 8 * 8
-    exp_ub = (experts + 7) // 8 * 8
-
-    @T.prim_func
-    def main(
-        indices: T.Tensor((rows, lanes), "int32"),
-        gather: T.Tensor((rows * selected,), "int32"),
-        restore: T.Tensor((rows, lanes), "int32"),
-        groups: T.Tensor((experts,), "int64"),
-        errors: T.Tensor((rows + 1,), "int32"),
-    ):
-        with T.Kernel(1, is_npu=True) as (cid, vid):
-            T.reads(indices[0:rows, 0:lanes])
-            T.writes(
-                gather[0 : rows * selected],
-                restore[0:rows, 0:lanes],
-                groups[0:experts],
-                errors[0 : rows + 1],
-            )
-            with T.Scope("V"):
-                ids = T.alloc_ub((max_rows, lanes), "int32")
-                gather_ub = T.alloc_ub((max_rows * selected,), "int32")
-                restore_ub = T.alloc_ub((max_rows, lanes), "int32")
-                counts = T.alloc_ub((exp_ub,), "int32")
-                cursor = T.alloc_ub((exp_ub,), "int32")
-                grp_ub = T.alloc_ub((exp_ub,), "int64")
-                err_ub = T.alloc_ub((max_rows + 8,), "int32")
-                state = T.alloc_ub((8,), "int32")
-                if vid == 0:
-                    T.copy(indices[:rows, :], ids[:rows, :])
-                    T.tile.fill(gather_ub, -1)
-                    T.tile.fill(restore_ub, -1)
-                    T.tile.fill(counts, 0)
-                    T.tile.fill(err_ub, 0)
-                    T.tile.fill(state, 0)
-                    T.pipe_barrier("V")
-                    T.set_flag("MTE2", "S", 5)
-                    T.wait_flag("MTE2", "S", 5)
-                    T.set_flag("V", "S", 5)
-                    T.wait_flag("V", "S", 5)
-                    for r in T.serial(rows):
-                        for l in T.serial(selected):
-                            raw = ids[r, l]
-                            if raw < 0 or raw >= total_experts:
-                                state[0] = 1
-                            e = raw - base
-                            if 0 <= e and e < experts:
-                                counts[e] = counts[e] + 1
-                    for e in T.serial(experts):
-                        c = counts[e]
-                        cursor[e] = state[1]
-                        grp_ub[e] = T.cast(c, "int64")
-                        state[1] = state[1] + c
-                    if pad_last:
-                        grp_ub[experts - 1] = grp_ub[experts - 1] + T.cast(
-                            rows * selected - state[1], "int64"
-                        )
-                    for r in T.serial(rows):
-                        for l in T.serial(selected):
-                            e = ids[r, l] - base
-                            if 0 <= e and e < experts:
-                                pos = cursor[e]
-                                cursor[e] = pos + 1
-                                gather_ub[pos] = r
-                                restore_ub[r, l] = pos
-                    err_ub[0] = state[0]
-                    err_ub[rows] = state[1]
-                    T.set_flag("S", "MTE3", 5)
-                    T.wait_flag("S", "MTE3", 5)
-                    T.copy(gather_ub[: rows * selected], gather[: rows * selected])
-                    T.copy(restore_ub[:rows, :], restore[:rows, :])
-                    T.copy(grp_ub[:experts], groups[:experts])
-                    T.copy(err_ub[: rows + 1], errors[: rows + 1])
-                    T.set_flag("MTE3", "V", 7)
-                    T.wait_flag("MTE3", "V", 7)
-
-    return main.with_attr("orinfer.explicit_sync", True)

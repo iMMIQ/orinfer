@@ -419,26 +419,16 @@ def projections(b, section, bank_up, bank_down, *, rows=4096, draft=False):
     expert("expert_down", h, f, bank_down, "MoeDownA8", "MoeDownAS", "MoeOutput")
 
 
-def build(b, section, prefix, *, rows=4096, draft=False):
-    from kernels.cuda.model import moe, rotation_a8
-    from kernels.cuda.operators.op30_activation_quantization import _compile as a8_compile
+def emit_routing(b, emit, prefix, norm, dispatch_a, dispatch_scale, rows):
+    from kernels.cuda.model import moe
+    from orinfer_build.common.gpu import gpu_lock
+    from orinfer_build.tuning.expert_tuning import MoeTuner
 
-    workspace(b)
-    w, h, f = b.weights, b.h, b.f
+    h = b.h
     e, top = b.text["num_experts"], b.text["num_experts_per_tok"]
-    norm = "MtpNorm" if draft else "Norm"
-    output = "MtpHidden" if draft else "Hidden"
-    gate_up = "MtpGateUp" if draft else "GateUp"
-    codec = "w8" if draft else "e8p_q4"
-    bank_up, bank_down = banks(b, prefix, draft)
-    emit = emitter(b, section, rows)
-
-    router = w.combined(
+    router = b.weights.combined(
         prefix + ".router", [prefix + ".gate.weight", prefix + ".shared_expert_gate.weight"]
     )
-    from orinfer_build.tuning.expert_tuning import MoeTuner
-    from orinfer_build.common.gpu import gpu_lock
-
     if not hasattr(b, "moe_router_tuner"):
         b.moe_router_tuner = MoeTuner(b.output / "moe-tuning", b.aot.identity)
     with gpu_lock(b.lock):
@@ -495,8 +485,8 @@ def build(b, section, prefix, *, rows=4096, draft=False):
         "dispatch",
         moe.expert_dispatch,
         dict(
-            A="A8",
-            Scale="AS",
+            A=dispatch_a,
+            Scale=dispatch_scale,
             IDs="MoeIDs",
             RelativeSlot="MoeRelative",
             RowOffsets="MoeOffsets",
@@ -510,6 +500,23 @@ def build(b, section, prefix, *, rows=4096, draft=False):
         top,
         h,
     )
+
+
+def build(b, section, prefix, *, rows=4096, draft=False):
+    from kernels.cuda.model import moe, rotation_a8
+    from kernels.cuda.operators.op30_activation_quantization import _compile as a8_compile
+    from orinfer_build.common.gpu import gpu_lock
+
+    workspace(b)
+    h, f = b.h, b.f
+    top = b.text["num_experts_per_tok"]
+    norm = "MtpNorm" if draft else "Norm"
+    output = "MtpHidden" if draft else "Hidden"
+    gate_up = "MtpGateUp" if draft else "GateUp"
+    codec = "w8" if draft else "e8p_q4"
+    bank_up, bank_down = banks(b, prefix, draft)
+    emit = emitter(b, section, rows)
+    emit_routing(b, emit, prefix, norm, "A8", "AS", rows)
     for role, offset in (("gate", 0), ("up", f if draft else 4096 * f)):
         b.projection(
             section + "/" + role,

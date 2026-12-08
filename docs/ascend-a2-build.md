@@ -212,4 +212,4 @@ bash tools/environments/ascend/run.sh python3 -m orinfer_build.models.deepseek_v
 ```
 
 - **Determinism**: Default serving uses high-performance HCCL; set `HCCL_DETERMINISTIC=strict` for bit-exact cross-batch diagnostics.
-- **Operator tests**: Live under `tests/ascend/operators/` (`validate`, `validate_rows`, `validate_private_rows`, `validate_kv_int8`, `validate_expert_fusion`, `validate_frontier`, etc.).
+- **Operator tests**: Live under `tests/ascend/operators/validate.py` and `python/orinfer_build/models/deepseek_v41/validate.py`.

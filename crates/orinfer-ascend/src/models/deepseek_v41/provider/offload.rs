@@ -133,7 +133,7 @@ impl Runtime {
             return Ok(false);
         }
         let count = victims.len();
-        self.team.exchange(Command::EvictMany(victims))?;
+        self.team.exchange(Command::Evict(victims))?;
         self.cache_reclamation.host += count;
         self.health.host_prefix_evictions += count;
         self.health.host_evict_max_s = self
@@ -158,6 +158,15 @@ impl Runtime {
         max_batch: usize,
         target_bytes: usize,
     ) -> Result<bool> {
+        self.evict_batch_except(protected, max_batch, target_bytes, false)
+    }
+    fn evict_batch_except(
+        &mut self,
+        protected: Option<u64>,
+        max_batch: usize,
+        target_bytes: usize,
+        stop_on_offloadable: bool,
+    ) -> Result<bool> {
         let target = target_bytes.max(64 << 20);
         let active = self.active_device_lineage();
         let before_bytes = self.cache.device.bytes;
@@ -170,6 +179,9 @@ impl Runtime {
             else {
                 break;
             };
+            if stop_on_offloadable && !victims.is_empty() && self.should_offload_entry(key) {
+                break;
+            }
             let entry = self
                 .cache
                 .device
@@ -184,7 +196,7 @@ impl Runtime {
             return Ok(false);
         }
         let count = victims.len();
-        self.team.exchange(Command::EvictMany(victims))?;
+        self.team.exchange(Command::Evict(victims))?;
         self.cache_reclamation.device += count;
         self.health.prefix_evictions += count;
         self.cache
@@ -223,39 +235,7 @@ impl Runtime {
         }
         // Batch-evict consecutive non-offloadable entries without discarding
         // offload-eligible entries behind them.
-        let before_bytes = self.cache.device.bytes;
-        let mut victims = Vec::with_capacity(16);
-        for _ in 0..16 {
-            let Some(key) = self
-                .cache
-                .device
-                .victim_except_with_active(protected, |id| active.contains(&id))
-            else {
-                break;
-            };
-            if !victims.is_empty() && self.should_offload_entry(key) {
-                break;
-            }
-            let entry = self
-                .cache
-                .device
-                .remove(key)
-                .ok_or("Missing device prefix")?;
-            victims.push(entry.snapshot.id);
-            if before_bytes.saturating_sub(self.cache.device.bytes) >= (64 << 20) {
-                break;
-            }
-        }
-        if victims.is_empty() {
-            return Ok(false);
-        }
-        let count = victims.len();
-        self.team.exchange(Command::EvictMany(victims))?;
-        self.cache_reclamation.device += count;
-        self.health.prefix_evictions += count;
-        self.cache
-            .update_statistics(self.team.ranks(), &mut self.prefix);
-        Ok(true)
+        self.evict_batch_except(protected, 16, 64 << 20, true)
     }
     fn should_offload_entry(&self, key: u64) -> bool {
         if self.cache.host.budget == 0 {
@@ -315,7 +295,7 @@ impl Runtime {
             }
         }
         if host_snapshot.is_none() {
-            self.team.exchange(Command::Evict(id))?;
+            self.team.exchange(Command::Evict(vec![id]))?;
         }
         let entry = self
             .cache

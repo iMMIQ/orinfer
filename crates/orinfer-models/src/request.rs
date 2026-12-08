@@ -1,18 +1,10 @@
-use orinfer_model_sdk::{
-    architecture::{ExpertBank, PrefillProfile},
-    model::Manifest,
-};
+use orinfer_model_sdk::{architecture::ExpertBank, model::Manifest};
 
 #[cfg_attr(test, derive(serde::Deserialize, serde::Serialize))]
 pub struct CreateRequest {
-    #[cfg_attr(test, serde(default))]
-    pub expert_contracts: bool,
-    /// Offline inspection retains contracts used only while lowering the model.
+    /// Offline inspection retains all package bindings; runtime keeps only used kernels.
     #[cfg_attr(test, serde(default))]
     pub build_bindings: bool,
-    /// Immutable bindings required by architecture-owned execution and residency contracts.
-    #[cfg_attr(test, serde(default))]
-    pub kernel_contracts: Vec<crate::artifact::Kernel>,
     #[cfg_attr(test, serde(default))]
     pub model_root: std::path::PathBuf,
     #[cfg_attr(test, serde(skip))]
@@ -25,8 +17,10 @@ pub struct CreateRequest {
     pub compute_policy: String,
     pub expected_signature: serde_json::Value,
     pub metadata: Manifest,
-    pub prefill_profiles: Vec<PrefillProfile>,
+    #[cfg_attr(test, serde(default))]
+    pub expert_banks: Vec<ExpertBank>,
 }
+
 pub struct CreatedPlan {
     pub expert_banks: Vec<ExpertBank>,
     pub metadata: Manifest,

@@ -10,6 +10,7 @@ from orinfer_build.common.paths import ROOT
 
 import argparse
 from copy import deepcopy
+from importlib import import_module
 import json
 import math
 import struct
@@ -18,6 +19,7 @@ import tempfile
 
 from orinfer_build.common.files import atomic_json, file_hash, source_hash
 from orinfer_build.contracts.row_contract import resolve
+from orinfer_build.contracts.row_parameters import dynamic_parameters
 
 
 def selected_packet_ranges(packets, minimum, maximum=None):
@@ -640,17 +642,44 @@ def publish_package(model, base, destination):
     return len(assets)
 
 
+def compile_task(item):
+    task, base = item
+    from kernels.ascend.private_rows import indirect
+    from kernels.shared.rows import row_count
+    from orinfer_build.compiler.ascend.build import compile_kernel
+
+    arguments = dict(task["arguments"])
+    m = row_count(task["capacity"], True)
+    for name, factor in task["dynamic"].items():
+        arguments[name] = m * factor
+    function = getattr(import_module(task["module"]), task["name"])(**arguments)
+    parameters = dynamic_parameters(task["arguments"], task["dynamic"], task["capacity"])
+    op = task["module"].split(".")[-1] + "." + task["name"]
+    capacity = task["capacity"]
+    if "columns" in task:
+        function, _, _ = indirect(
+            function, task["columns"], task["owners"], capacity, table_columns=task["table_columns"]
+        )
+        parameters.update(task["metadata"])
+        op = "private_rows." + op.replace(".", "_")
+        capacity = 4096
+    path = compile_kernel(
+        function,
+        op,
+        task["specs"],
+        parameters,
+        Path(base) / "cache",
+        row_capacity=capacity,
+        grid_limit=task.get("grid_limit", 64),
+    )
+    return task["key"], str(path.relative_to(base))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--package-output", type=Path)
-    parser.add_argument("--sequence-min-rows", type=int, default=512)
-    parser.add_argument("--reduce-scatter", action="store_true")
-    parser.add_argument("--shared-attention", action="store_true")
-    parser.add_argument("--fused-attention", action="store_true")
-    parser.add_argument("--fp32-sums", action="store_true")
-    parser.add_argument("--fused-min-rows", type=int, default=512)
     parser.add_argument("--compile-workers", type=int, default=4)
     parser.add_argument("--tune-projections", choices=("off", "local", "all"), default="off")
     parser.add_argument("--model-dir", type=Path)
@@ -662,69 +691,27 @@ def main():
         parser.error("Output must preserve the input reference")
     if args.tune_projections != "off" and args.model_dir is None:
         parser.error("Real-weight projection tuning requires --model-dir")
-    if args.tune_projections == "local" and not args.shared_attention:
-        parser.error("Local projection tuning requires --shared-attention")
     if not 4 <= args.packet_cache_capacity <= 4096:
         parser.error("Packet cache capacity must be in 4..4096")
     base = args.plan.parent
-    root = ROOT
     source = source_hash(
-        root,
+        ROOT,
         [p for p in Path(__file__).parent.glob("*.py") if not p.name.startswith("test_")]
         + [
-            root / "python/orinfer_build/contracts/row_contract.py",
-            root / "python/orinfer_build/contracts/row_selection.py",
-            root / "python/orinfer_build/contracts/ascend/geometry.py",
+            ROOT / "python/orinfer_build/contracts/row_contract.py",
+            ROOT / "python/orinfer_build/contracts/row_selection.py",
+            ROOT / "python/orinfer_build/contracts/ascend/geometry.py",
         ],
     )
     model = canonical(json.loads(args.plan.read_text()))
     model["packet_cache_capacity"] = args.packet_cache_capacity
-    policy = {
-        k: v
-        for k, v in vars(args).items()
-        if k not in ("plan", "output", "package_output", "compile_workers", "model_dir")
-    }
-    identity = dict(source=source, input=file_hash(args.plan), policy=policy)
-    import hashlib
-
-    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:20]
-    prefix = base / (".assembly-" + key)
-    reference = prefix.with_name(prefix.name + "-reference.json")
-    atomic_json(reference, model)
-    current, stages = reference, []
-
-    from orinfer_build.models.deepseek_v41 import shard_indexer, sequence_parallel, fuse_attention
-
-    def run(module, transform, **options):
-        nonlocal current
-        output = prefix.with_name(prefix.name + f"-{len(stages)}.json")
-        transform(current, output, workers=args.compile_workers, **options)
-        stages.append(dict(stage=module, sha256=file_hash(output)))
-        current = output
-
-    run("shard_indexer", shard_indexer.build, min_rows=args.sequence_min_rows)
-    run(
-        "sequence_parallel",
-        sequence_parallel.build,
-        min_rows=args.sequence_min_rows,
-        reduce_scatter=args.reduce_scatter,
-        shared_attention=args.shared_attention,
-    )
-    if args.fused_attention:
-        run(
-            "fuse_attention",
-            fuse_attention.build,
-            min_rows=args.fused_min_rows,
-            tile_m=64,
-            tile_k=256,
-            reuse_kv=True,
-        )
+    stages = []
     if args.tune_projections != "off":
         from orinfer_build.models.deepseek_v41.tune import Options, tune
 
-        current = tune(
+        tuned = tune(
             Options(
-                plan=current,
+                plan=args.plan,
                 model_dir=args.model_dir,
                 output=base / ".tuning-projections",
                 joint=True,
@@ -732,19 +719,14 @@ def main():
                 local_only=args.tune_projections == "local",
             )
         )
-        stages.append(dict(stage="tune", sha256=file_hash(current)))
-    model = json.loads(current.read_text())
-    if args.fp32_sums:
-        from orinfer_build.models.deepseek_v41.sum_precision import compile_promoted
-
-        model, sums = compile_promoted(model, base, args.compile_workers)
-        stages.append(dict(stage="fp32_sums", **sums))
+        model = json.loads(tuned.read_text())
+        stages.append(dict(stage="tune", sha256=file_hash(tuned)))
     model = compact_buffers(model)
     validation = validate_rows(model, base, model_dir=args.model_dir)
     assets = publish_package(model, base, args.package_output) if args.package_output else None
     atomic_json(args.output, model)
     receipt = dict(
-        identity=identity,
+        identity=dict(source=source, input=file_hash(args.plan)),
         stages=stages,
         validation=validation,
         package_assets=assets,

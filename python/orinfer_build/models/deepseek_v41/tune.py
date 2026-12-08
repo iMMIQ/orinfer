@@ -690,5 +690,91 @@ def file_hash_bytes(tensor):
     ).hexdigest()
 
 
+def baseline_configs(parameters, configs):
+    """Compare candidates with the published schedule, including previously tuned tiles."""
+    baseline = {key: parameters.get(key, value) for key, value in configs[0].items()}
+    return [baseline] + [config for config in configs if config != baseline]
+
+
+def head_configs(parameters):
+    """Keep the released head tile as reference and preserve its output layout."""
+    baseline = dict(
+        tile_m=parameters.get("tile_m", 16),
+        tile_n=parameters.get("tile_n", 32),
+        pipeline_stages=parameters.get("pipeline_stages", 0),
+    )
+    configs = [baseline]
+    for m, s in ((baseline["tile_m"], 3), (128, 0), (128, 3)):
+        candidate = dict(baseline, tile_m=m, pipeline_stages=s)
+        if candidate not in configs:
+            configs.append(candidate)
+    return configs
+
+
+def canonical_partials(values, rows, output, tile_n):
+    """Compare logical columns/splits, excluding unpublished vocabulary padding."""
+    blocks = (output + tile_n - 1) // tile_n
+    return (
+        values[:rows]
+        .reshape(rows, blocks, 8, tile_n)
+        .swapaxes(2, 3)
+        .reshape(rows, blocks * tile_n, 8)[:, :output, :]
+    )
+
+
+def head_row_policy(records, contracts, maximum_regression=0.1):
+    """Choose a fallback and one measured larger-row interval with matching ABI."""
+    from orinfer_build.contracts.row_selection import guarded_winner
+
+    def signature(spec):
+        return json.dumps(
+            {
+                **{
+                    k: spec.get(k)
+                    for k in ("op", "source_sha256", "compiler", "target", "operands")
+                },
+                "parameters": {
+                    k: v
+                    for k, v in spec["parameters"].items()
+                    if k not in ("tile_m", "pipeline_stages", "_grid_limit")
+                },
+            },
+            sort_keys=True,
+        )
+
+    names = sorted(contracts)
+    policies = [dict(default=name, variant=None, minimum=1) for name in names]
+    for fallback in names:
+        for variant in names:
+            if fallback == variant or signature(contracts[fallback]) != signature(
+                contracts[variant]
+            ):
+                continue
+            policies += [
+                dict(default=fallback, variant=variant, minimum=row)
+                for row in sorted({r["rows"] for r in records})
+                if row > 1
+            ]
+    cases = [
+        dict(
+            rows=r["rows"],
+            times={
+                str(i): r["times"][
+                    p["variant"]
+                    if p["variant"] is not None and r["rows"] >= p["minimum"]
+                    else p["default"]
+                ]
+                for i, p in enumerate(policies)
+            },
+        )
+        for r in records
+    ]
+    reference = next(
+        str(i) for i, p in enumerate(policies) if p["default"] == "0" and p["variant"] is None
+    )
+    selected = guarded_winner(cases, reference=reference, maximum_regression=maximum_regression)
+    return policies[int(selected)]
+
+
 if __name__ == "__main__":
     main()

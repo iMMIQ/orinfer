@@ -31,20 +31,11 @@ class Builder(Projections):
             ("Length", "i32", [1]),
             ("Control", "i32", [1]),
             ("ClassLogits", "f32", [128, 2]),
-            ("THidden", "f16", [self.capacity, 1024]),
-            ("TNorm", "f16", [self.capacity, 1024]),
-            ("TQKV", "f16", [self.capacity, 4096]),
-            ("TQ", "f16", [self.capacity, 2048]),
-            ("TK", "f16", [self.capacity, 1024]),
-            ("TValue", "f16", [self.capacity, 1024]),
-            ("TAttention", "f16", [self.capacity, 2048]),
-            ("TProduct", "f16", [self.capacity, 1024]),
-            ("TGateUp", "f16", [self.capacity, 6144]),
-            ("TFFN", "f16", [self.capacity, 3072]),
             ("A8", "i8", [self.capacity * 3072]),
             ("AS", "f16", [self.capacity]),
         ]:
             self.w.fixed(name, dtype, shape)
+        self.transformer_workspace("T", self.capacity, 1024, 3072, 2048, 1024)
         import torch
         from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
         from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
@@ -57,7 +48,7 @@ class Builder(Projections):
             self.w.constant(name, data[0].numpy())
 
     def text(self):
-        from kernels.cuda.model import e8p_q4, embedding as e, reranking as r, encoder_rows
+        from kernels.cuda.model import e8p_q4, reranking as r, encoder_rows
 
         self.emit(
             "embedding",
@@ -72,17 +63,8 @@ class Builder(Projections):
                 Output="THidden",
             ),
         )
-        for layer in range(28):
-            base = f"layer{layer}"
-            root = f"model.layers.{layer}."
-            attn = root + "self_attn."
-            mlp = root + "mlp."
-            self.norm(base + "/norm1", "THidden", "TNorm", root + "input_layernorm.weight", 1024)
-            self.activation_input(base + "/rotate_qkv", "TNorm", 1024)
-            fused = self.w.combined_projection(
-                attn + "qkv_proj.weight", [attn + role + "_proj.weight" for role in ("q", "k", "v")]
-            )
-            self.projection(base + "/qkv", fused, 4096, 1024, "TQKV")
+
+        def emit_rope(base, attn):
             self.emit(
                 base + "/qk_rope",
                 "qk-rope-heads16",
@@ -99,44 +81,20 @@ class Builder(Projections):
                     V="TValue",
                 ),
             )
-            self.attention(
-                base + "/attention",
+
+        for layer in range(28):
+            self.transformer_layer(
+                f"layer{layer}",
+                f"model.layers.{layer}.",
+                "T",
+                1024,
+                3072,
                 2048,
+                1024,
                 16,
                 8,
-                dict(Q="TQ", K="TK", V="TValue", Length="RowRanges", Y="TAttention"),
+                emit_rope=emit_rope,
                 causal=True,
-            )
-            self.activation_input(base + "/quantize_o", "TAttention", 2048, compressed=False)
-            self.projection(base + "/o", attn + "o_proj.weight", 1024, 2048, "TProduct")
-            self.emit(
-                base + "/add1",
-                "add-1024-tile1024",
-                lambda: primitive(e.add, self.capacity, 1024, block_size=1024),
-                dict(X="TProduct", Residual="THidden", Y="THidden"),
-            )
-            self.norm(
-                base + "/norm2", "THidden", "TNorm", root + "post_attention_layernorm.weight", 1024
-            )
-            self.activation_input(base + "/rotate_gateup", "TNorm", 1024)
-            fused = self.w.combined_projection(
-                mlp + "gate_up_proj.weight",
-                [mlp + role + "_proj.weight" for role in ("gate", "up")],
-            )
-            self.projection(base + "/gate_up", fused, 6144, 1024, "TGateUp")
-            self.emit(
-                base + "/swiglu",
-                "swiglu-3072-tile1024",
-                lambda: primitive(e.activation, self.capacity, 3072, block_size=1024),
-                dict(X="TGateUp", Y="TFFN"),
-            )
-            self.activation_input(base + "/rotate_down", "TFFN", 3072)
-            self.projection(base + "/down", mlp + "down_proj.weight", 1024, 3072, "TProduct")
-            self.emit(
-                base + "/add2",
-                "add-1024-tile1024",
-                lambda: primitive(e.add, self.capacity, 1024, block_size=1024),
-                dict(X="TProduct", Residual="THidden", Y="THidden"),
             )
         self.norm("final_norm", "THidden", "TNorm", "model.norm.weight", 1024)
         self.emit(

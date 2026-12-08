@@ -11,15 +11,6 @@ use std::{
 use crate::backend::snapshot::size;
 pub(crate) use crate::backend::snapshot::{Allocation, Piece, Plan, Range, Snapshot, Workspace};
 impl Executor {
-    #[cfg(test)]
-    pub(crate) fn snapshot_resident_bytes(&self) -> usize {
-        self.session
-            .snapshot_allocations
-            .borrow()
-            .iter()
-            .map(|a| a.bytes)
-            .sum()
-    }
     pub(crate) fn plan_snapshot(
         &self,
         ranges: BTreeMap<String, Range>,
@@ -102,10 +93,6 @@ impl Executor {
             kv,
             new_bytes,
         })
-    }
-    #[cfg(test)]
-    pub(crate) fn snapshot(&mut self, plan: &Plan) -> Result<Option<Snapshot>> {
-        self.snapshot_recycling(plan, &mut Vec::new())
     }
     pub(crate) fn snapshot_recycling(
         &mut self,

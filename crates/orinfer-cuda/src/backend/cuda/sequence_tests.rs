@@ -1,6 +1,6 @@
 use super::*;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gpu-profile"))]
 impl Executor {
     pub(crate) fn profile_events(&mut self, count: usize) -> Result<Vec<sys::CUevent>> {
         let mut events = Vec::with_capacity(count);
@@ -15,36 +15,6 @@ impl Executor {
         }
         Ok(events)
     }
-    #[cfg(feature = "gpu-profile")]
-    pub(crate) fn profile_hot_graph(
-        &mut self,
-        key: &[(usize, usize)],
-        repetitions: usize,
-    ) -> Result<Vec<f32>> {
-        let batch = {
-            self.batch_graphs
-                .borrow()
-                .iter()
-                .find(|(cached, _)| {
-                    **cached == crate::backend::cuda::executor::BatchGraphKey::from(key.to_vec())
-                        || cached.shared.is_some()
-                            && cached.operation
-                                == orinfer_model_sdk::packet::BatchOperation::Ordinary
-                            && cached.rows == key.len()
-                            && key.iter().all(|(_, tokens)| *tokens == 1)
-                })
-                .map(|(_, graph)| graph.0)
-        };
-        let graph = if let Some(graph) = batch {
-            graph
-        } else if key.len() == 1 {
-            self.program_graph("decode")?
-        } else {
-            return Err("Missing hot batch graph".into());
-        };
-        self.profile_graph_time(graph, repetitions)
-    }
-    #[cfg(feature = "gpu-profile")]
     pub(crate) fn profile_invocations_hot(
         &mut self,
         operations: &[Invocation],
@@ -54,7 +24,6 @@ impl Executor {
         let graph = self.capture(operations)?;
         self.profile_graph_time(graph, repetitions)
     }
-    #[cfg(feature = "gpu-profile")]
     fn profile_graph_time(&mut self, graph: Handle, repetitions: usize) -> Result<Vec<f32>> {
         let events = self.profile_events(2)?;
         let mut times = vec![];
@@ -89,56 +58,6 @@ impl Executor {
         operations: &[Invocation],
     ) -> Result<Vec<Vec<f32>>> {
         self.profile_graph_operations_at_position(operations, None)
-    }
-    #[cfg(feature = "gpu-profile")]
-    pub(crate) fn profile_stream_operations_at_position(
-        &mut self,
-        operations: &[Invocation],
-        position: (&str, u32),
-        exact_state: bool,
-    ) -> Result<Vec<Vec<f32>>> {
-        self.sync()?;
-        self.ensure_invocation_kernels(operations)?;
-        let events = self.profile_events(operations.len() + 1)?;
-        let mut trials = vec![];
-        for trial in 0..if exact_state { 1 } else { 4 } {
-            self.upload_ids(position.0, &[position.1])?;
-            for (i, operation) in operations.iter().enumerate() {
-                // SAFETY: Owned events and live worker stream; ordinary launches.
-                unsafe {
-                    check(
-                        sys::cuEventRecord(events[i], self.session.stream),
-                        "profile stream boundary",
-                    )?;
-                }
-                self.invoke(operation)?;
-            }
-            // SAFETY: Records completion after all ordinary launches.
-            unsafe {
-                check(
-                    sys::cuEventRecord(*events.last().unwrap(), self.session.stream),
-                    "profile stream end",
-                )?;
-            }
-            self.sync()?;
-            if trial == 0 && !exact_state {
-                continue;
-            }
-            let mut times = vec![];
-            for pair in events.windows(2) {
-                let mut ms = 0.;
-                // SAFETY: Completed events on the same stream, in launch order.
-                unsafe {
-                    check(
-                        sys::cuEventElapsedTime(&mut ms, pair[0], pair[1]),
-                        "profile stream elapsed",
-                    )?;
-                }
-                times.push(ms);
-            }
-            trials.push(times);
-        }
-        Ok(trials)
     }
     pub(crate) fn profile_graph_operations_at_position(
         &mut self,
