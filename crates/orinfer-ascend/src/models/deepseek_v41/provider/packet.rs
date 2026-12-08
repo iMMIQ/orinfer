@@ -268,13 +268,27 @@ pub(super) fn select_rows(
             }
             let count = if prefill {
                 let first = capacity.max(4096);
-                let next = if request.shared_prefix_wanted {
+                let stride_next = if request.shared_prefix_wanted {
                     4096 - request.offset % 4096
                 } else if request.offset < first {
                     first - request.offset
                 } else {
                     let period = if first > 4096 { first * 4 } else { 16384 };
                     period - request.offset % period
+                };
+                let next = if request.cache_prompt {
+                    request
+                        .checkpoints
+                        .range((
+                            std::ops::Bound::Excluded(request.offset),
+                            std::ops::Bound::Unbounded,
+                        ))
+                        .next()
+                        .map_or(stride_next, |&checkpoint| {
+                            stride_next.min(checkpoint - request.offset)
+                        })
+                } else {
+                    stride_next
                 };
                 let left = request.input.len() - request.offset;
                 // A soft latency budget may expand for the first atomic

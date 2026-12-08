@@ -448,3 +448,81 @@ fn stop_inside_qwen_tool_call_and_structured_json_is_independent_of_chunking() {
         }
     }
 }
+
+#[test]
+fn cross_token_stop_spanning_control_marker_matches_single_chunk() {
+    // Token-boundary stop `</think>\n\n` across separate tokens.
+    let mut p = Output::new(true, tools(), vec!["</think>\n\n".into()], "stop");
+    p.tool_format(ToolFormat::DeepSeekV41);
+    p.token_boundaries();
+    p.push_token("思考", None).unwrap();
+    assert!(p.is_reasoning());
+    p.push_token("</think>", Some("</think>")).unwrap();
+    assert!(!p.stopped);
+    assert!(!p.is_reasoning());
+    p.push_token("\n", None).unwrap();
+    assert!(!p.stopped);
+    p.push_token("\n", None).unwrap();
+    assert!(p.stopped);
+    p.push_token("正文", None).unwrap();
+    p.finish(false, &json!("auto"), true).unwrap();
+    assert_eq!(p.reasoning_content, "思考");
+    assert_eq!(p.content, "");
+    assert_eq!(p.finish_reason(false), "stop");
+
+    // When the follow-up token does not complete `</think>\n\n`, the held marker
+    // closes reasoning and content streams normally.
+    let mut p = Output::new(true, tools(), vec!["</think>\n\n".into()], "stop");
+    p.tool_format(ToolFormat::DeepSeekV41);
+    p.token_boundaries();
+    p.push_token("思考", None).unwrap();
+    p.push_token("</think>", Some("</think>")).unwrap();
+    p.push_token("\n正文", None).unwrap();
+    p.finish(false, &json!("auto"), true).unwrap();
+    assert!(!p.stopped);
+    assert!(!p.is_reasoning());
+    assert_eq!(p.reasoning_content, "思考");
+    assert_eq!(p.content, "\n正文");
+
+    // EOF right after a held `</think>` flushes the marker cleanly.
+    let mut p = Output::new(true, tools(), vec!["</think>\n\n".into()], "stop");
+    p.tool_format(ToolFormat::DeepSeekV41);
+    p.token_boundaries();
+    p.push_token("思考", None).unwrap();
+    p.push_token("</think>", Some("</think>")).unwrap();
+    p.finish(false, &json!("auto"), true).unwrap();
+    assert!(!p.stopped);
+    assert!(!p.is_reasoning());
+    assert_eq!(p.reasoning_content, "思考");
+    assert_eq!(p.content, "");
+
+    // Arbitrary character-boundary splits match single-chunk behavior for stops
+    // starting before or at a marker.
+    for (stop, raw) in [
+        ("</think>\n\n", "思考</think>\n\n正文"),
+        ("abc</think>\n", "思考abc</think>\n正文"),
+        ("abc</think>\n", "思考abc</think>正文"),
+        (
+            "\n\n<｜DSML｜ calls>\n",
+            "思考</think>说明\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\"></｜DSML｜ invoke></｜DSML｜ calls>",
+        ),
+    ] {
+        let run = |chunks: &[&str]| {
+            let mut p = Output::new(true, tools(), vec![stop.into()], "split");
+            p.tool_format(ToolFormat::DeepSeekV41);
+            for chunk in chunks {
+                p.push(chunk, false).unwrap();
+            }
+            p.finish(false, &json!("auto"), true).unwrap();
+            (p.stopped, p.reasoning_content, p.content, p.calls)
+        };
+        let whole = run(&[raw]);
+        for split in (0..=raw.len()).filter(|&n| raw.is_char_boundary(n)) {
+            assert_eq!(
+                run(&[&raw[..split], &raw[split..]]),
+                whole,
+                "stop={stop:?} raw={raw:?} split={split}"
+            );
+        }
+    }
+}

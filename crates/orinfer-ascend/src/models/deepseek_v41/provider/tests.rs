@@ -202,6 +202,7 @@ pub(super) fn request(output: Arc<Output>, sampling: crate::sampling::Options) -
         prefix: Default::default(),
         ready_output: Some(output),
         shared_prefix_wanted: false,
+        checkpoints: Default::default(),
     }
 }
 #[test]
@@ -565,6 +566,49 @@ fn impossible_grammar_is_isolated_to_failing_request_in_batch() {
 }
 
 #[test]
+fn nonfinite_processed_sampling_is_isolated_to_failing_request_in_batch() {
+    let mut bad = request(
+        Arc::new(Output {
+            owner: 1,
+            token: 0,
+            value: 1.0,
+            logits: vec![-2.0, 1.0, 0.5, 0.0],
+            ..Default::default()
+        }),
+        crate::sampling::Options {
+            temperature: 0.0,
+            repetition_penalty: f64::MAX,
+            ..Default::default()
+        },
+    );
+    bad.slot = 1;
+    bad.history = vec![0];
+
+    let mut good = request(
+        Arc::new(Output {
+            owner: 2,
+            token: 1,
+            value: 3.0,
+            logits: vec![0.0, 3.0, 1.0, 0.5],
+            ..Default::default()
+        }),
+        crate::sampling::Options {
+            temperature: 0.0,
+            ..Default::default()
+        },
+    );
+    good.slot = 2;
+
+    let steps = cached_outputs(&mut [&mut bad, &mut good]).unwrap();
+    assert_eq!(bad.failure(), Some("Nonfinite processed sampling logits"));
+    assert!(bad.is_finished());
+    assert!(good.failure().is_none());
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].request, 1);
+    assert_eq!(steps[0].tokens, vec![1]);
+}
+
+#[test]
 fn speculative_future_grammar_dead_end_preserves_valid_prefix_when_draft_rejected() {
     #[derive(Clone)]
     struct DeadEndAfterOne(bool);
@@ -693,6 +737,65 @@ fn windows_are_strictly_ascending_and_mixed_budget_prefers_4096_over_3584() {
     assert_eq!(packet::bucket_pure_prefill_rows(6145), 6656);
     assert_eq!(packet::bucket_pure_prefill_rows(7681), 8192);
     let _ = &mut refs;
+}
+
+#[test]
+fn explicit_prefix_hints_split_prefill_chunks_and_trigger_checkpoint_store() {
+    // Admission respects prefix_cache enabled, min_partial, final decoder window,
+    // image span boundaries, and minimum spacing between hints.
+    let admitted = offload::admit_prefix_hints(
+        &[0, 128, 256, 300, 1024, 1500, 1920, 1950, 2048],
+        0,
+        2048,
+        128,
+        &[1400..1600, 1700..1750],
+        true,
+    );
+    assert_eq!(admitted, BTreeSet::from([256, 1024, 1920]));
+    assert!(
+        offload::admit_prefix_hints(&[1024], 0, 2048, 128, &[], false).is_empty(),
+        "disabled prefix cache admits no hints"
+    );
+    assert_eq!(
+        offload::admit_prefix_hints(&[1024], 1024, 2048, 128, &[], true),
+        BTreeSet::new()
+    );
+
+    // Pure prefill with explicit checkpoint at 1024 stops at 1024, triggers store,
+    // and then finishes the remaining 1024 tokens.
+    let mut req = request(output(), Default::default());
+    req.slot = 1;
+    req.input = vec![7; 2048];
+    req.offset = 0;
+    req.prefilling = true;
+    req.ready_output = None;
+    req.cache_prompt = true;
+    req.checkpoints = offload::admit_prefix_hints(&[1024], 0, 2048, 128, &[], true);
+
+    let (_, first) = packet::select_rows(&[&mut req], &[0], None, 8192, 128, 8192);
+    assert_eq!(first, vec![(0, 1024)]);
+    req.offset += 1024;
+    assert!(should_store_prefill_checkpoint(&req, 8192, 32768, 128));
+    let (_, second) = packet::select_rows(&[&mut req], &[0], None, 8192, 128, 8192);
+    assert_eq!(second, vec![(0, 1024)]);
+
+    // Under a smaller mixed budget, chunks still align exactly on the 1024 checkpoint.
+    req.offset = 0;
+    let (_, c1) = packet::select_rows(&[&mut req], &[0], None, 512, 128, 8192);
+    assert_eq!(c1, vec![(0, 512)]);
+    req.offset += 512;
+    assert!(!should_store_prefill_checkpoint(&req, 8192, 32768, 128));
+    let (_, c2) = packet::select_rows(&[&mut req], &[0], None, 512, 128, 8192);
+    assert_eq!(c2, vec![(0, 512)]);
+    req.offset += 512;
+    assert!(should_store_prefill_checkpoint(&req, 8192, 32768, 128));
+
+    // When cache_prompt is disabled, hints do not artificially split the prompt.
+    req.offset = 0;
+    req.cache_prompt = false;
+    let (_, uncached) = packet::select_rows(&[&mut req], &[0], None, 8192, 128, 8192);
+    assert_eq!(uncached, vec![(0, 2048)]);
+    assert!(!should_store_prefill_checkpoint(&req, 8192, 32768, 128));
 }
 
 #[test]

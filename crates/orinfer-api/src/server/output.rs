@@ -119,6 +119,27 @@ fn find_marker(input: &str, controls: Controls<'_>, marker: &str) -> Option<usiz
         .map(|(at, _)| at)
         .find(|&at| marker_at(controls, at, marker))
 }
+fn is_dsml_calls_prefix(text: &str, controls: Controls<'_>) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if !(dsml::CLOSE.starts_with(trimmed) || dsml::INVOKE.starts_with(trimmed)) {
+        return false;
+    }
+    if let Some(offset) = trimmed.find("｜DSML｜") {
+        let Some(controls) = controls else {
+            return true;
+        };
+        let start = text.len() - trimmed.len();
+        let range = start + offset..start + offset + "｜DSML｜".len();
+        controls
+            .binary_search_by_key(&range.start, |r| r.start)
+            .is_ok_and(|i| controls[i] == range)
+    } else {
+        true
+    }
+}
 fn suffix_hold<'a>(input: &str, needles: impl IntoIterator<Item = &'a str>) -> usize {
     needles
         .into_iter()
@@ -411,7 +432,7 @@ impl Output {
             if let Some((at, _)) = stop.filter(|(at, _)| marker.is_none_or(|(m, _)| *at <= m)) {
                 let before = self.pending[..at].to_owned();
                 if self.dsml_calls {
-                    if !before.trim().is_empty() {
+                    if !is_dsml_calls_prefix(&before, self.controls.as_deref()) {
                         return Err("Unexpected text inside DSML calls".into());
                     }
                 } else {
@@ -421,7 +442,7 @@ impl Output {
                 self.stopped = true;
                 break;
             }
-            if let Some((at, tag)) = marker {
+            if let Some((at, tag)) = marker.filter(|(at, _)| *at < stop_limit) {
                 let before = self.pending[..at].to_owned();
                 if self.dsml_calls {
                     if !before.trim().is_empty() {
@@ -466,7 +487,12 @@ impl Output {
             let n = self.pending.len() - hold;
             let text = self.pending[..n].to_owned();
             if self.dsml_calls {
-                if !text.trim().is_empty() {
+                let allowed = if final_chunk {
+                    is_dsml_calls_prefix(&text, self.controls.as_deref())
+                } else {
+                    text.trim().is_empty()
+                };
+                if !allowed {
                     return Err("Unexpected text inside DSML calls".into());
                 }
             } else {
@@ -506,7 +532,29 @@ impl Output {
         self.content_spans.pop_front()
     }
     pub fn is_reasoning(&self) -> bool {
-        self.reasoning
+        let mut reasoning = self.reasoning;
+        if !self.pending.is_empty() && !self.in_tool && !self.dsml_calls && !self.json_started {
+            let mut offset = 0;
+            let controls = self.controls.as_deref();
+            while offset < self.pending.len() {
+                let next = ["<think>", "</think>"]
+                    .into_iter()
+                    .filter_map(|tag| {
+                        self.pending[offset..]
+                            .match_indices(tag)
+                            .map(|(at, _)| offset + at)
+                            .find(|&at| marker_at(controls, at, tag))
+                            .map(|at| (at, tag))
+                    })
+                    .min_by_key(|x| x.0);
+                let Some((at, tag)) = next else {
+                    break;
+                };
+                reasoning = tag == "<think>";
+                offset = at + tag.len();
+            }
+        }
+        reasoning
     }
     pub fn processed_bytes(&self) -> usize {
         self.cursor

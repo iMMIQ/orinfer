@@ -105,8 +105,8 @@ impl Options {
                 return Err(format!("{name}: Invalid sampling value"));
             }
         }
-        if !self.repetition_penalty.is_finite() || self.repetition_penalty <= 0.0 {
-            return Err("repetition_penalty: Expected positive finite value".into());
+        if !(0.01..=100.0).contains(&self.repetition_penalty) {
+            return Err("repetition_penalty: Expected value in 0.01..=100".into());
         }
         for (&id, bias) in &self.logit_bias {
             if !(-100.0..=100.0).contains(bias) {
@@ -121,7 +121,7 @@ impl Options {
     pub fn is_greedy(&self) -> bool {
         self.temperature == 0.0 && !self.processes_scores()
     }
-    fn processes_scores(&self) -> bool {
+    pub fn processes_scores(&self) -> bool {
         self.presence_penalty != 0.0
             || self.frequency_penalty != 0.0
             || self.repetition_penalty != 1.0

@@ -1256,7 +1256,7 @@ impl Runtime {
                 prefill_requests,
             },
         );
-        steps.extend(cached_outputs(requests)?);
+        steps.extend(self.drain_cached_outputs(requests)?);
         Ok(steps)
     }
 }

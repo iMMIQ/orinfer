@@ -2643,7 +2643,17 @@ impl ModelRuntime {
     }
     fn select_request_token(&self, req: &mut RequestState) -> Result<u32> {
         if !req.decoder.constrained() && req.sampling.top_logprobs.is_none() {
-            return self.select_target(&req.history, &req.sampling, req.generated);
+            return self
+                .select_target(&req.history, &req.sampling, req.generated)
+                .inspect_err(|error| {
+                    if error == "Nonfinite processed sampling logits"
+                        || (req.sampling.processes_scores()
+                            && error
+                                == "GPU sampling has invalid logits or empty probability support")
+                    {
+                        req.decoder.fail(error.clone());
+                    }
+                });
         }
         if self.read_control(&self.manifest.status)? != 0 {
             return Err("Model token status failure".into());
@@ -2662,8 +2672,15 @@ impl ModelRuntime {
                 req.decoder.fail("Grammar permits no tokens".into());
                 return Err("Grammar permits no tokens".into());
             }
-            if let Some(token) =
-                self.gpu_sample(&req.history, &req.sampling, req.generated, mask.as_deref())?
+            if let Some(token) = self
+                .gpu_sample(&req.history, &req.sampling, req.generated, mask.as_deref())
+                .inspect_err(|error| {
+                    if error == "Nonfinite processed sampling logits"
+                        || error == "GPU sampling has invalid logits or empty probability support"
+                    {
+                        req.decoder.fail(error.clone());
+                    }
+                })?
             {
                 req.decoder.consume(token)?;
                 return Ok(token);

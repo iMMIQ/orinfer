@@ -422,7 +422,7 @@ mod sampling_tests {
     }
     #[test]
     fn greedy_matches_distribution_processors_and_total_order() {
-        for repeat in [0.5, 1.0, 1.05, 2.0, f64::MAX] {
+        for repeat in [0.01, 0.5, 1.0, 1.05, 2.0, 100.0] {
             for presence in [-2.0, 0.0, 2.0] {
                 for frequency in [-2.0, 0.0, 2.0] {
                     let options = Options {
@@ -468,8 +468,42 @@ mod sampling_tests {
         assert_eq!(p.probability(0), 0.5);
         assert_eq!(p.probability(1), 0.5);
         assert_eq!(p.probability(2), 0.0);
+        for invalid in [
+            -1.0,
+            0.0,
+            f64::MIN_POSITIVE,
+            1e-308,
+            0.009,
+            100.1,
+            1e308,
+            f64::MAX,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            options.repetition_penalty = invalid;
+            assert!(
+                options.validate().is_err(),
+                "expected invalid repetition_penalty={invalid}"
+            );
+        }
         options.repetition_penalty = f64::MAX;
-        assert!(Distribution::from_logits(&[-2.], &[0], &options).is_err());
+        assert_eq!(
+            Distribution::from_validated(&[-2.], &[0], &options, None)
+                .err()
+                .as_deref(),
+            Some("Nonfinite processed sampling logits")
+        );
+        assert_eq!(
+            greedy(&[-2.], &[0], &options).err().as_deref(),
+            Some("Nonfinite processed sampling logits")
+        );
+        options.repetition_penalty = f64::MIN_POSITIVE;
+        assert_eq!(
+            Distribution::from_validated(&[4.], &[0], &options, None)
+                .err()
+                .as_deref(),
+            Some("Nonfinite processed sampling logits")
+        );
     }
     #[test]
     fn greedy_penalty_nucleus_and_seed() {

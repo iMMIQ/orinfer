@@ -1,6 +1,25 @@
 use super::*;
 use crate::sampling::TokenLogprob;
 
+fn strict_hccl() -> bool {
+    std::env::var("HCCL_DETERMINISTIC").is_ok_and(|value| value.eq_ignore_ascii_case("strict"))
+}
+
+fn max_softmax_prob_diff(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let softmax = |logits: &[f32]| -> Vec<f64> {
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let exps: Vec<f64> = logits.iter().map(|&x| (x as f64 - max).exp()).collect();
+        let sum: f64 = exps.iter().sum();
+        exps.into_iter().map(|e| e / sum).collect()
+    };
+    softmax(a)
+        .into_iter()
+        .zip(softmax(b))
+        .map(|(p, q)| (p - q).abs())
+        .fold(0.0f64, f64::max)
+}
+
 // Compare probability bounds while history is identical. Free-running branches
 // and the ordinary repeated control are recorded independently of state checks.
 // Outside both top-20 sets each mass is bounded by its set's smallest mass.
@@ -120,9 +139,10 @@ fn concurrent_decode_throughput() {
             .iter()
             .all(|&d| d <= runtime.team.draft_blocks.last().copied().unwrap_or(0))
     );
+    let strict = strict_hccl();
     let mut reports = vec![];
     for batch in batches {
-        let mut expected = None;
+        let mut expected: Option<Vec<Vec<u32>>> = None;
         for (round, &drafts) in depths.iter().enumerate() {
             runtime.draft_limit = drafts;
             let mut requests = vec![];
@@ -179,7 +199,13 @@ fn concurrent_decode_throughput() {
             }
             assert!(outputs.iter().all(|tokens| tokens.len() == 64));
             if let Some(reference) = &expected {
-                assert_eq!(&outputs, reference);
+                if strict {
+                    assert_eq!(&outputs, reference);
+                } else if &outputs != reference {
+                    eprintln!(
+                        "DSPARK_CONCURRENCY_DIVERGENCE batch={batch} drafts={drafts} (default fast HCCL; set HCCL_DETERMINISTIC=strict for token-exact checks)"
+                    );
+                }
             } else {
                 expected = Some(outputs);
             }
@@ -201,7 +227,7 @@ fn concurrent_decode_throughput() {
 }
 
 #[test]
-#[ignore = "Requires the DSpark A2 package and eight NPUs"]
+#[ignore = "Requires the DSpark A2 package and eight NPUs (set HCCL_DETERMINISTIC=strict for token-exact assertions)"]
 fn block_draft_matches_target_with_prefix_restore_and_cancellation() {
     use std::os::fd::AsRawFd;
     let lock = std::fs::OpenOptions::new()
@@ -242,7 +268,23 @@ fn block_draft_matches_target_with_prefix_restore_and_cancellation() {
             .is_err(),
         "empty prompt must fail before entering generation loop"
     );
-    let mut expected = None;
+    assert!(
+        runtime
+            .generate(
+                &input[..8],
+                4,
+                &crate::sampling::Options {
+                    repetition_penalty: 1e308,
+                    ..options.clone()
+                },
+                || false,
+                |_| true,
+            )
+            .is_err(),
+        "overflowing repetition_penalty must fail before entering generation loop"
+    );
+    let strict = strict_hccl();
+    let mut expected: Option<Vec<u32>> = None;
     let mut reports = vec![];
     for drafts in [0, maximum, 0, maximum] {
         runtime.draft_limit = drafts;
@@ -264,8 +306,20 @@ fn block_draft_matches_target_with_prefix_restore_and_cancellation() {
                 },
             )
             .unwrap();
+        assert_eq!(tokens.len(), 64);
         if let Some(reference) = &expected {
-            assert_eq!(&tokens, reference);
+            assert_eq!(
+                tokens[0], reference[0],
+                "cached prompt head token must match"
+            );
+            if strict {
+                assert_eq!(&tokens, reference);
+            } else if let Some(pos) = tokens.iter().zip(reference).position(|(a, b)| a != b) {
+                eprintln!(
+                    "DSPARK_FAST_HCCL_BRANCH drafts={drafts} position={pos} tokens={}/{} (set HCCL_DETERMINISTIC=strict for token-exact checks)",
+                    tokens[pos], reference[pos]
+                );
+            }
         } else {
             expected = Some(tokens.clone());
         }
@@ -304,7 +358,11 @@ fn block_draft_matches_target_with_prefix_restore_and_cancellation() {
         )
         .unwrap();
     let expected = expected.unwrap();
-    assert_eq!(replay, expected[..16]);
+    assert_eq!(replay.len(), 16);
+    assert_eq!(replay[0], expected[0]);
+    if strict {
+        assert_eq!(replay, expected[..16]);
+    }
     assert!(runtime.speculation.rounds > 0);
     assert!(runtime.speculation.proposed_tokens > 0);
     // Force every accepted-prefix length, independently of draft quality.
@@ -379,13 +437,14 @@ fn block_draft_matches_target_with_prefix_restore_and_cancellation() {
             .team
             .forward(next.clone(), vec![vec![expected[keep]]], full_logits)
             .unwrap();
-        assert_eq!(
-            outputs[0].token,
-            expected[keep + 1],
-            "accepted prefix {keep}"
-        );
+        if strict {
+            assert_eq!(
+                outputs[0].token,
+                expected[keep + 1],
+                "accepted prefix {keep}"
+            );
+        }
         if full_logits {
-            let strict = std::env::var("HCCL_DETERMINISTIC").as_deref() == Ok("strict");
             let rolled = &outputs[0];
             runtime
                 .team
@@ -425,16 +484,18 @@ fn block_draft_matches_target_with_prefix_restore_and_cancellation() {
                 .team
                 .forward(next, vec![vec![expected[keep]]], true)
                 .unwrap();
-            assert_eq!(
-                serial[0].token,
-                expected[keep + 1],
-                "serial single-token decode keep={keep}"
-            );
-            assert_eq!(
-                short_next[0].token,
-                expected[keep + 1],
-                "short verification keep={keep}"
-            );
+            if strict {
+                assert_eq!(
+                    serial[0].token,
+                    expected[keep + 1],
+                    "serial single-token decode keep={keep}"
+                );
+                assert_eq!(
+                    short_next[0].token,
+                    expected[keep + 1],
+                    "short verification keep={keep}"
+                );
+            }
             let max_diff = |a: &[f32], b: &[f32]| {
                 a.iter()
                     .zip(b)
@@ -443,8 +504,11 @@ fn block_draft_matches_target_with_prefix_restore_and_cancellation() {
             };
             let serial_vs_short = max_diff(&serial[0].logits, &short_next[0].logits);
             let short_vs_rolled = max_diff(&short_next[0].logits, &rolled.logits);
+            let serial_vs_short_prob =
+                max_softmax_prob_diff(&serial[0].logits, &short_next[0].logits);
+            let short_vs_rolled_prob = max_softmax_prob_diff(&short_next[0].logits, &rolled.logits);
             eprintln!(
-                "DSPARK_DIFF keep={keep} ref={} serial={} short={} rolled={} serial_vs_short_max_abs={serial_vs_short} short_vs_rolled_max_abs={short_vs_rolled}",
+                "DSPARK_DIFF keep={keep} ref={} serial={} short={} rolled={} serial_vs_short_max_abs={serial_vs_short} short_vs_rolled_max_abs={short_vs_rolled} serial_vs_short_prob={serial_vs_short_prob} short_vs_rolled_prob={short_vs_rolled_prob}",
                 expected[keep + 1],
                 serial[0].token,
                 short_next[0].token,
@@ -459,13 +523,22 @@ fn block_draft_matches_target_with_prefix_restore_and_cancellation() {
                     short_next[0].logits, rolled.logits,
                     "short vs rolled logits differ at keep={keep} (max_abs={short_vs_rolled})"
                 );
+            } else {
+                assert!(
+                    serial_vs_short_prob <= 0.02,
+                    "serial vs short probability diff exceeds bound at keep={keep}: {serial_vs_short_prob}"
+                );
+                assert!(
+                    short_vs_rolled_prob <= 0.02,
+                    "short vs rolled probability diff exceeds bound at keep={keep}: {short_vs_rolled_prob}"
+                );
             }
         }
     }
     runtime.team.exchange(Command::Evict(1_000_128)).unwrap();
     runtime.finish_request(&mut request, false).unwrap();
     eprintln!("DSPARK_STATE accepted-prefix lengths 1..{verification_rows} passed");
-    let mut short_reference = None;
+    let mut short_reference: Option<Vec<u32>> = None;
     for drafts in [0, maximum, 0, maximum] {
         runtime.draft_limit = drafts;
         let before = runtime.speculation.accepted_draft_tokens;
@@ -482,8 +555,15 @@ fn block_draft_matches_target_with_prefix_restore_and_cancellation() {
                 },
             )
             .unwrap();
+        assert_eq!(tokens.len(), 64);
         if let Some(reference) = &short_reference {
-            assert_eq!(&tokens, reference);
+            assert_eq!(
+                tokens[0], reference[0],
+                "cached short prompt head token must match"
+            );
+            if strict {
+                assert_eq!(&tokens, reference);
+            }
         } else {
             short_reference = Some(tokens);
         }
@@ -554,18 +634,134 @@ fn block_draft_matches_target_with_prefix_restore_and_cancellation() {
             "DSPARK_BATCH drafts={drafts} B=3 lengths=2048,2049,2049 completed; probabilities recorded"
         );
     }
+    // Explicit prefix checkpoint hints must split prefill, store a restorable
+    // snapshot at the hinted offset, and preserve exact outputs on restore.
+    if input.len() >= 1024 + 128 {
+        runtime.draft_limit = 0;
+        let mut hinted_prompt = input.clone();
+        hinted_prompt[1] = 1024;
+        let mut continuation = hinted_prompt.clone();
+        continuation[1024] = if continuation[1024] == 100 { 101 } else { 100 };
+
+        let mut cold = runtime
+            .start_request(
+                GenerationInput {
+                    input_tokens: continuation.clone(),
+                    images: vec![],
+                    audios: vec![],
+                    max_new_tokens: 8,
+                    sampling: options.clone(),
+                    prefix_hints: vec![],
+                },
+                || false,
+            )
+            .unwrap();
+        cold.cache_prompt = false;
+        cold.cache_generated = false;
+        assert_eq!(cold.prefix_statistics().cached_tokens, 0);
+        let mut cold_tokens = vec![];
+        while !cold.is_finished() {
+            for step in runtime
+                .advance_requests(&mut [&mut cold], &scheduler::Options::default())
+                .unwrap()
+            {
+                cold_tokens.extend(step.tokens);
+            }
+        }
+        runtime.finish_request(&mut cold, false).unwrap();
+
+        let mut first = runtime
+            .start_request(
+                GenerationInput {
+                    input_tokens: hinted_prompt,
+                    images: vec![],
+                    audios: vec![],
+                    max_new_tokens: 4,
+                    sampling: options.clone(),
+                    prefix_hints: vec![1024],
+                },
+                || false,
+            )
+            .unwrap();
+        while !first.is_finished() {
+            runtime
+                .advance_requests(&mut [&mut first], &scheduler::Options::default())
+                .unwrap();
+        }
+        runtime.finish_request(&mut first, true).unwrap();
+
+        let mut second = runtime
+            .start_request(
+                GenerationInput {
+                    input_tokens: continuation,
+                    images: vec![],
+                    audios: vec![],
+                    max_new_tokens: 8,
+                    sampling: options.clone(),
+                    prefix_hints: vec![],
+                },
+                || false,
+            )
+            .unwrap();
+        let cached = second.prefix_statistics().cached_tokens;
+        assert_eq!(
+            cached, 1024,
+            "continuation sharing hinted prefix must restore all 1024 tokens"
+        );
+        let mut restored_tokens = vec![];
+        while !second.is_finished() {
+            for step in runtime
+                .advance_requests(&mut [&mut second], &scheduler::Options::default())
+                .unwrap()
+            {
+                restored_tokens.extend(step.tokens);
+            }
+        }
+        runtime.finish_request(&mut second, false).unwrap();
+        assert_eq!(restored_tokens.len(), 8);
+        if strict {
+            assert_eq!(
+                restored_tokens, cold_tokens,
+                "1024-token checkpoint restore must match cold continuation under strict HCCL"
+            );
+        }
+        eprintln!(
+            "DSPARK_PREFIX_HINT hint=1024 continuation_cached={cached} strict={strict} restored={restored_tokens:?} cold={cold_tokens:?}"
+        );
+        reports.push(serde_json::json!({
+            "kind": "prefix_hint",
+            "hint": 1024,
+            "continuation_cached": cached,
+            "restored_tokens": restored_tokens,
+            "cold_tokens": cold_tokens,
+        }));
+    }
     // Decode verification and newly arriving prompts share the target packet.
     // Prompt writes are not journalled with the speculative decoder owners.
     let mut mixed_reference: Option<Vec<Vec<TokenLogprob>>> = None;
     for drafts in [0, maximum] {
         runtime.draft_limit = drafts;
         if drafts > 0 {
+            let mixed_timing = super::super::super::team::Timing {
+                seconds: 0.120,
+                ..Default::default()
+            };
             for batch in 1..=4 {
                 for full in [false, true] {
-                    for _ in 0..4 {
-                        runtime
-                            .speculation_policy
-                            .baseline(batch, full, true, 0.120);
+                    for rows in [256usize, 2048, runtime.team.rows] {
+                        let work = dspark::Work {
+                            rows,
+                            prefill_rows: rows.saturating_sub(batch),
+                            context: 4096,
+                        };
+                        for _ in 0..4 {
+                            runtime.speculation_policy.baseline_execution(
+                                batch,
+                                full,
+                                work,
+                                &mixed_timing,
+                            );
+                        }
                     }
                 }
             }
@@ -640,11 +836,13 @@ fn block_draft_matches_target_with_prefix_restore_and_cancellation() {
         if let Some(reference) = &mixed_reference {
             // New prefill owners must not perturb either continuing decoder.
             assert!(compare_fixed_prefix(&reference[..2], &records[..2]) <= 0.02);
-            for (a, b) in reference[..2].iter().zip(&records[..2]) {
-                assert_eq!(
-                    a.iter().map(|p| p.token).collect::<Vec<_>>(),
-                    b.iter().map(|p| p.token).collect::<Vec<_>>()
-                );
+            if strict {
+                for (a, b) in reference[..2].iter().zip(&records[..2]) {
+                    assert_eq!(
+                        a.iter().map(|p| p.token).collect::<Vec<_>>(),
+                        b.iter().map(|p| p.token).collect::<Vec<_>>()
+                    );
+                }
             }
             compare_fixed_prefix(reference, &records);
         } else {

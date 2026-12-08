@@ -482,4 +482,86 @@ mod tests {
             assert_eq!(streamed, expected);
         }
     }
+
+    #[test]
+    fn dsml_outer_closing_and_next_invoke_truncation_finish_as_length() {
+        let completed_call = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"edit\">\n<｜DSML｜ parameter name=\"text\" string=\"true\">ok</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n";
+        let tails: Vec<&str> = (1..super::CLOSE.len())
+            .filter(|&n| super::CLOSE.is_char_boundary(n))
+            .map(|n| &super::CLOSE[..n])
+            .chain(
+                (1..super::INVOKE.len())
+                    .filter(|&n| super::INVOKE.is_char_boundary(n))
+                    .map(|n| &super::INVOKE[..n]),
+            )
+            .collect();
+        for tail in &tails {
+            let raw = format!("{completed_call}{tail}");
+            for constrained in [false, true] {
+                for split in [0, completed_call.len(), raw.len()] {
+                    let mut p = Output::new(false, tools(), vec![], "t");
+                    p.tool_format(ToolFormat::DeepSeekV41);
+                    p.constrained_tools(constrained);
+                    p.push(&raw[..split], false).unwrap();
+                    p.push(&raw[split..], false).unwrap();
+                    p.finish(true, &json!("auto"), true).unwrap();
+                    assert!(p.incomplete_call, "tail={tail} constrained={constrained}");
+                    assert_eq!(p.finish_reason(true), "length");
+                    assert_eq!(p.calls.len(), 1);
+                    assert_eq!(p.calls[0]["function"]["name"], "edit");
+                    assert_eq!(p.calls[0]["function"]["arguments"], "{\"text\":\"ok\"}");
+                }
+            }
+            // Without length exhaustion, constrained mode reports the incomplete envelope.
+            let mut p = Output::new(false, tools(), vec![], "t");
+            p.tool_format(ToolFormat::DeepSeekV41);
+            p.constrained_tools(true);
+            p.push(&raw, false).unwrap();
+            assert_eq!(
+                p.finish(false, &json!("auto"), true).unwrap_err(),
+                "Incomplete DSML calls envelope"
+            );
+        }
+
+        // Token-boundary control mode accepts a truncated real `</｜DSML｜` close tag
+        // on length exhaustion, while rejecting literal non-control `</｜DSML｜` or text.
+        for (special, expect_ok) in [(Some("｜DSML｜"), true), (None, false)] {
+            let mut p = Output::new(false, tools(), vec![], "t");
+            p.tool_format(ToolFormat::DeepSeekV41);
+            p.token_boundaries();
+            for (chunk, ctrl) in [
+                ("<", None),
+                ("｜DSML｜", Some("｜DSML｜")),
+                (" calls>\n<", None),
+                ("｜DSML｜", Some("｜DSML｜")),
+                (" invoke name=\"edit\">\n<", None),
+                ("｜DSML｜", Some("｜DSML｜")),
+                (" parameter name=\"text\" string=\"true\">ok</", None),
+                ("｜DSML｜", Some("｜DSML｜")),
+                (" parameter>\n</", None),
+                ("｜DSML｜", Some("｜DSML｜")),
+                (" invoke>\n</", None),
+                ("｜DSML｜", special),
+            ] {
+                p.push_token(chunk, ctrl).unwrap();
+            }
+            let res = p.finish(true, &json!("auto"), true);
+            if expect_ok {
+                res.unwrap();
+                assert_eq!(p.finish_reason(true), "length");
+                assert_eq!(p.calls.len(), 1);
+            } else {
+                assert_eq!(res.unwrap_err(), "Unexpected text inside DSML calls");
+            }
+        }
+
+        // Genuine unexpected text inside DSML calls still fails.
+        let mut p = Output::new(false, tools(), vec![], "t");
+        p.tool_format(ToolFormat::DeepSeekV41);
+        assert_eq!(
+            p.push(&format!("{completed_call}unexpected"), false)
+                .unwrap_err(),
+            "Unexpected text inside DSML calls"
+        );
+    }
 }

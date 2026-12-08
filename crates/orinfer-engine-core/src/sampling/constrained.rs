@@ -163,7 +163,8 @@ impl Decoder {
             })
         };
         if let Err(error) = &law
-            && error == "Grammar permits no tokens"
+            && (error == "Grammar permits no tokens"
+                || error == "Nonfinite processed sampling logits")
         {
             self.fail(error.clone());
         }
@@ -583,5 +584,22 @@ mod tests {
         let mut decoder = Decoder::default();
         assert!(decoder.law(&[f32::NAN], &[], &Options::default()).is_err());
         assert!(decoder.failure().is_none());
+        let mut decoder = Decoder::default();
+        let overflow = Options {
+            repetition_penalty: f64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(
+            decoder
+                .law_validated(&[-2.0, 1.0], &[0], &overflow)
+                .err()
+                .as_deref(),
+            Some("Nonfinite processed sampling logits")
+        );
+        assert_eq!(
+            decoder.failure(),
+            Some("Nonfinite processed sampling logits")
+        );
+        assert!(decoder.finished());
     }
 }

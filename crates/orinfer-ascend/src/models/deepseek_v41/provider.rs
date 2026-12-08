@@ -196,6 +196,7 @@ pub struct Request {
     draft_feedback: dspark::Feedback,
     ready_output: Option<Arc<Output>>,
     shared_prefix_wanted: bool,
+    checkpoints: BTreeSet<usize>,
 }
 impl std::ops::Deref for Request {
     type Target = RequestCore;
@@ -896,6 +897,20 @@ impl Runtime {
         } else {
             None
         };
+        let image_spans = match self.vision() {
+            Some(spec) if !input.images.is_empty() => {
+                spec.image_spans(&input.input_tokens, &input.images)?
+            }
+            _ => vec![],
+        };
+        let checkpoints = offload::admit_prefix_hints(
+            &input.prefix_hints,
+            offset,
+            input.input_tokens.len(),
+            self.final_decoder_window(),
+            &image_spans,
+            self.prefix_cache_enabled(),
+        );
         let pending_images =
             self.pending_images(&input.input_tokens, input.images, offset, &media)?;
         let mut admit_s = 0.;
@@ -978,6 +993,7 @@ impl Runtime {
             draft_feedback: Default::default(),
             ready_output,
             shared_prefix_wanted: false,
+            checkpoints,
         })
     }
     fn store(&mut self, request: &mut Request, output: Option<&Output>) -> Result<()> {
@@ -1256,6 +1272,7 @@ impl Runtime {
                     cached,
                     self.final_decoder_window(),
                     self.complete_prompt_cache(),
+                    &request.checkpoints,
                 );
             if pending {
                 request.shared_prefix_wanted = true;
@@ -1363,6 +1380,16 @@ impl Runtime {
         };
         result
     }
+    pub(super) fn drain_cached_outputs(
+        &mut self,
+        requests: &mut [&mut Request],
+    ) -> Result<Vec<StepOutput>> {
+        let before = requests.iter().filter(|r| r.failure().is_some()).count();
+        let steps = cached_outputs(requests)?;
+        let after = requests.iter().filter(|r| r.failure().is_some()).count();
+        self.health.sampling_request_failures += after.saturating_sub(before);
+        Ok(steps)
+    }
     fn advance_packet(
         &mut self,
         requests: &mut [&mut Request],
@@ -1382,7 +1409,7 @@ impl Runtime {
         }
         let Some(selection) = self.select_packet(requests, options, None)? else {
             maintenance();
-            return cached_outputs(requests);
+            return self.drain_cached_outputs(requests);
         };
         self.advance_selection(selection, requests, options, false, maintenance)
     }
@@ -1568,7 +1595,7 @@ impl Runtime {
         self.speculation_policy
             .baseline_execution(decoders, full, work, &timing);
         let mut steps = self.commit_packet(requests, selected, &values)?;
-        steps.extend(cached_outputs(requests)?);
+        steps.extend(self.drain_cached_outputs(requests)?);
         Ok(steps)
     }
     fn commit_packet(
@@ -1606,16 +1633,7 @@ impl Runtime {
             }
             let stride = self.team.rows.max(4096);
             let period = if stride > 4096 { stride * 4 } else { 16384 };
-            if request.prefilling
-                && request.cache_prompt
-                && (request.offset == stride
-                    || request.offset.is_multiple_of(period)
-                    || (request.shared_prefix_wanted && request.offset.is_multiple_of(4096))
-                    || keep > 0
-                        && request.offset >= 512
-                        && request.offset.saturating_sub(request.prefix.cached_tokens) >= 512
-                        && request.input.len() - request.offset == keep)
-            {
+            if should_store_prefill_checkpoint(request, stride, period, keep) {
                 self.store(request, None)?;
             }
         }
@@ -1696,6 +1714,24 @@ impl Runtime {
             (Err(e), _) | (_, Err(e)) => Err(e),
         }
     }
+}
+
+fn should_store_prefill_checkpoint(
+    request: &Request,
+    stride: usize,
+    period: usize,
+    keep: usize,
+) -> bool {
+    request.prefilling
+        && request.cache_prompt
+        && (request.checkpoints.contains(&request.offset)
+            || request.offset == stride
+            || request.offset.is_multiple_of(period)
+            || (request.shared_prefix_wanted && request.offset.is_multiple_of(4096))
+            || keep > 0
+                && request.offset >= 512
+                && request.offset.saturating_sub(request.prefix.cached_tokens) >= 512
+                && request.input.len() - request.offset == keep)
 }
 
 fn drive_generation(

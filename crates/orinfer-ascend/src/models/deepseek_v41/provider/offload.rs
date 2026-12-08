@@ -1,8 +1,56 @@
 //! A second radix cache for complete CPU state endpoints, under a global budget.
 use super::*;
 type Hit = (bool, u64);
+pub(super) fn min_partial_prefix(reserve: usize) -> usize {
+    if reserve >= 64 { 256 } else { 2 }
+}
+
+/// Filter caller-supplied prefix hints down to restorable, non-overlapping A2
+/// checkpoints that respect the final decoder window and image span boundaries.
+pub(super) fn admit_prefix_hints(
+    hints: &[usize],
+    offset: usize,
+    prompt_len: usize,
+    keep: usize,
+    image_spans: &[std::ops::Range<usize>],
+    enabled: bool,
+) -> BTreeSet<usize> {
+    let mut checkpoints = BTreeSet::new();
+    if !enabled || hints.is_empty() {
+        return checkpoints;
+    }
+    let min_partial = min_partial_prefix(keep);
+    let max_checkpoint = prompt_len.saturating_sub(keep.max(1));
+    if max_checkpoint < min_partial || max_checkpoint <= offset {
+        return checkpoints;
+    }
+    let mut sorted = hints.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    for hint in sorted {
+        if hint <= offset || hint < min_partial || hint > max_checkpoint {
+            continue;
+        }
+        if image_spans
+            .iter()
+            .any(|span| hint > span.start && hint < span.end)
+        {
+            continue;
+        }
+        if checkpoints
+            .last()
+            .is_some_and(|&prev| hint.saturating_sub(prev) < min_partial)
+        {
+            continue;
+        }
+        checkpoints.insert(hint);
+    }
+    checkpoints
+}
+
 /// Defer only for a future endpoint this owner can actually publish and the
 /// waiting request can restore. A shared BOS alone provides no new work.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn pending_endpoint(
     offset: usize,
     owner: usize,
@@ -11,6 +59,7 @@ pub(super) fn pending_endpoint(
     cached: usize,
     keep: usize,
     complete: bool,
+    checkpoints: &BTreeSet<usize>,
 ) -> bool {
     let next = (offset / 4096 + 1) * 4096;
     [
@@ -19,6 +68,7 @@ pub(super) fn pending_endpoint(
         (owner, complete),
     ]
     .into_iter()
+    .chain(checkpoints.iter().map(|&end| (end, false)))
     .any(|(end, head)| {
         offset >= cached
             && end > offset
@@ -309,7 +359,7 @@ fn matched_tier(
     // Restoring a tiny prefix snapshot on a multi-token prompt costs ~10–40 ms
     // of 8-rank VMM/DMA work; only restore partial prefixes once the saved
     // prefill exceeds restore latency (>= 256 tokens when reserve >= 64).
-    let min_partial = if reserve >= 64 { 256 } else { 2 };
+    let min_partial = min_partial_prefix(reserve);
     let score = |entry: &Entry<Snapshot>| {
         ((entry.tokens.len() >= min_partial || entry.tokens.len() == input.len())
             && (entry.tokens.len() <= input.len().saturating_sub(reserve)
@@ -323,13 +373,26 @@ mod tests {
     use super::*;
     #[test]
     fn pending_prefixes_require_new_restorable_endpoints() {
-        assert!(!pending_endpoint(1, 772, 772, 1, 1, 128, true));
-        assert!(pending_endpoint(1, 7000, 7500, 5000, 1, 128, true));
-        assert!(!pending_endpoint(4096, 7000, 7500, 5000, 4096, 128, true));
-        assert!(pending_endpoint(4096, 6000, 6500, 5900, 4096, 128, true));
-        assert!(!pending_endpoint(4096, 6000, 5900, 5900, 4096, 128, true));
-        assert!(pending_endpoint(1, 1000, 1000, 1000, 1, 128, true));
-        assert!(!pending_endpoint(1, 1000, 1000, 1, 1, 128, true));
+        let none = BTreeSet::new();
+        assert!(!pending_endpoint(1, 772, 772, 1, 1, 128, true, &none));
+        assert!(pending_endpoint(1, 7000, 7500, 5000, 1, 128, true, &none));
+        assert!(!pending_endpoint(
+            4096, 7000, 7500, 5000, 4096, 128, true, &none
+        ));
+        assert!(pending_endpoint(
+            4096, 6000, 6500, 5900, 4096, 128, true, &none
+        ));
+        assert!(!pending_endpoint(
+            4096, 6000, 5900, 5900, 4096, 128, true, &none
+        ));
+        assert!(pending_endpoint(1, 1000, 1000, 1000, 1, 128, true, &none));
+        assert!(!pending_endpoint(1, 1000, 1000, 1, 1, 128, true, &none));
+        let hinted = BTreeSet::from([1024usize]);
+        assert!(!pending_endpoint(0, 2048, 2048, 1024, 0, 128, true, &none));
+        assert!(pending_endpoint(0, 2048, 2048, 1024, 0, 128, true, &hinted));
+        assert!(!pending_endpoint(
+            0, 2048, 1100, 1024, 0, 128, true, &hinted
+        ));
     }
     fn entry(tokens: &[u32], id: u64) -> Entry<Snapshot> {
         Entry::new(
