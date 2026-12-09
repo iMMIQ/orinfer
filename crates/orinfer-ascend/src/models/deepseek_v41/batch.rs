@@ -585,11 +585,20 @@ impl Runtime {
         Ok(self.cache.get(&key).cloned())
     }
     pub fn new(
-        contract: Contract,
+        mut contract: Contract,
         capacity: usize,
         packets: &[super::Packet],
         launches: &BTreeSet<WorkLaunch>,
     ) -> Self {
+        // Normalize unambiguous post-DecoderRows work tables (validated disjoint from
+        // full-domain tables by replay::validate_packet_tables) so published packages
+        // omitting a tail work buffer from decoder_replay.tables stay domain-consistent
+        // across table population, launch sizing, and Graph capture keys.
+        if let Some(replay) = &mut contract.decoder_replay {
+            replay
+                .tables
+                .extend(super::replay::post_decoder_work_tables(packets));
+        }
         let mut tables = BTreeMap::new();
         let mut boundaries = BTreeMap::new();
         for packet in packets {
@@ -3045,6 +3054,7 @@ pub(super) fn validate(model: &super::Model) -> Result<()> {
             .map(|b| (b.name.as_str(), b))
             .collect::<BTreeMap<_, _>>();
         super::replay::validate_contract(c, &buffers, model.ranks.len())?;
+        super::replay::validate_packet_tables(c, &rank.packets)?;
         for column in &c.columns {
             let b = buffers
                 .get(column.buffer.as_str())

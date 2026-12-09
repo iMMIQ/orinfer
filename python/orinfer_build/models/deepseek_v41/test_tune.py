@@ -8,14 +8,16 @@ from safetensors.numpy import save_file
 
 from orinfer_build.models.deepseek_v41.tune import (
     Options,
+    tune,
+    preserve_small_rows,
+    projection_configs,
+    read_prepared_bank,
+)
+from orinfer_build.models.deepseek_v41.tune_auxiliary import (
     baseline_configs,
     canonical_partials,
     head_configs,
     head_row_policy,
-    preserve_small_rows,
-    projection_configs,
-    read_prepared_bank,
-    tune,
 )
 
 

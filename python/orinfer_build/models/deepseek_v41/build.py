@@ -1528,23 +1528,32 @@ def kernel_rebuild_task(spec, placeholder):
     parameters = spec["parameters"]
     private = spec["op"].startswith("private_rows.")
     if private:
-        tail = spec["op"].removeprefix("private_rows.")
-        candidates = []
-        for source in (ROOT / "kernels/ascend").glob("*.py"):
-            if tail.startswith(source.stem + "_"):
-                module = import_module("kernels.ascend." + source.stem)
-                name = tail.removeprefix(source.stem + "_")
-                if callable(getattr(module, name, None)):
-                    candidates.append((module, name))
-        if len(candidates) != 1:
-            raise ValueError("Private operator must identify exactly one factory: " + spec["op"])
-        module, name = candidates[0]
-        capacity = parameters["_owner_token_capacity"]
+        if spec["op"] == "private_rows.copy_words":
+            module = import_module("kernels.ascend.memory")
+            name = "copy_words"
+            capacity = parameters["_row_capacity"]
+        else:
+            tail = spec["op"].removeprefix("private_rows.")
+            candidates = []
+            for source in (ROOT / "kernels/ascend").glob("*.py"):
+                if tail.startswith(source.stem + "_"):
+                    module = import_module("kernels.ascend." + source.stem)
+                    name = tail.removeprefix(source.stem + "_")
+                    if callable(getattr(module, name, None)):
+                        candidates.append((module, name))
+            if len(candidates) != 1:
+                raise ValueError(
+                    "Private operator must identify exactly one factory: " + spec["op"]
+                )
+            module, name = candidates[0]
+            capacity = parameters["_owner_token_capacity"]
     else:
         module_name, name = spec["op"].split(".")
         module = import_module("kernels.ascend." + module_name)
         capacity = parameters.get("_row_capacity")
     args = {k: v for k, v in parameters.items() if not k.startswith("_")}
+    if spec["op"] == "private_rows.copy_words" and "max_spans" in args:
+        args.pop("max_spans")
     if spec["op"] == "sampling_processed.merge" and "vocab" in args:
         # Earlier exports recorded the local sampler's vocabulary instead of
         # this merger's physical partition count. Preserve that exact geometry.
@@ -1587,17 +1596,25 @@ def kernel_rebuild_task(spec, placeholder):
     if private:
         metadata = {k: v for k, v in parameters.items() if k.startswith("_owner_")}
         metadata["_owner_source_sha256"] = file_hash(Path(module.__file__))
+        if "_owner_access" in parameters:
+            columns = {
+                a.removesuffix("_owner"): v["column"]
+                for a, v in zip(
+                    parameters["_owner_aliases"], parameters["_owner_access"], strict=True
+                )
+            }
+        else:
+            columns = {
+                a.removesuffix("_owner"): i for i, a in enumerate(parameters["_owner_aliases"])
+            }
+        if spec["op"] == "private_rows.copy_words" and "max_spans" in parameters:
+            metadata["max_spans"] = parameters["max_spans"]
         task.update(
             private=True,
             key=placeholder,
             capacity=capacity,
             dynamic=dynamic,
-            columns={
-                a.removesuffix("_owner"): v["column"]
-                for a, v in zip(
-                    parameters["_owner_aliases"], parameters["_owner_access"], strict=True
-                )
-            },
+            columns=columns,
             owners=spec["operands"][1]["shape"][0],
             table_columns=spec["operands"][1]["shape"][1] - 1,
             metadata=metadata,
@@ -1608,7 +1625,7 @@ def kernel_rebuild_task(spec, placeholder):
 def compile_task(task_and_output):
     task, output = task_and_output
     if task.get("private"):
-        from orinfer_build.models.deepseek_v41.assembly import compile_task as compile_private
+        from orinfer_build.models.deepseek_v41.batch import compile_task as compile_private
 
         return compile_private((task, output))
     torch.set_num_threads(2)

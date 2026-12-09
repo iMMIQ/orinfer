@@ -8,6 +8,7 @@ native collective candidate, whose floating reduction order needs validation.
 
 from importlib import import_module
 
+import argparse
 from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
 import json
@@ -477,3 +478,26 @@ def build(
                     step["manifest"] = manifests.get(step["manifest"], step["manifest"])
     atomic_json(output, model)
     return output
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plan", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--compile-workers", type=int, default=4)
+    parser.add_argument("--min-rows", type=int, default=512)
+    parser.add_argument("--reduce-scatter", action="store_true")
+    parser.add_argument("--shared-attention", action="store_true")
+    args = parser.parse_args()
+    return build(
+        args.plan,
+        args.output,
+        min_rows=args.min_rows,
+        workers=args.compile_workers,
+        reduce_scatter=args.reduce_scatter,
+        shared_attention=args.shared_attention,
+    )
+
+
+if __name__ == "__main__":
+    main()

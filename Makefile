@@ -62,6 +62,7 @@ check-offline:
 
 check-ascend-offline:
 	bash tools/environments/ascend/run.sh --without-devices python3 -m orinfer_build.common.check_imports --backend ascend
+	bash tools/environments/ascend/run.sh --without-devices python3 -m orinfer_build.common.testing --environment ascend
 
 check-gpu:
 	$(PYTHON) tools/bench/check_gpu.py --model "$(MODEL)" --output "$(OUTPUT)"

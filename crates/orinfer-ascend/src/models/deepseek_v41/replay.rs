@@ -169,6 +169,85 @@ pub(super) fn validate_contract(
     Ok(())
 }
 
+pub(super) fn post_decoder_work_tables(packets: &[Packet]) -> BTreeSet<String> {
+    let mut tables = BTreeSet::new();
+    for packet in packets {
+        if packet.role != super::PacketRole::Target || packet.batch_decode {
+            continue;
+        }
+        let mut in_decoder = false;
+        for step in packet.body.iter().chain(&packet.head) {
+            if matches!(step, Instruction::DecoderRows { .. }) {
+                in_decoder = true;
+                continue;
+            }
+            if in_decoder
+                && let Instruction::Kernel {
+                    owner_work: Some(_),
+                    buffers,
+                    ..
+                } = step
+                && let Some(work) = buffers.first()
+            {
+                tables.insert(work.clone());
+            }
+        }
+    }
+    tables
+}
+
+pub(super) fn validate_packet_tables(c: &batch::Contract, packets: &[Packet]) -> Result<()> {
+    let Some(replay) = &c.decoder_replay else {
+        return Ok(());
+    };
+    let (mut pre_work, mut post_work) = (BTreeSet::new(), BTreeSet::new());
+    let (mut pre_pointers, mut post_pointers) = (BTreeSet::new(), BTreeSet::new());
+    for packet in packets {
+        if packet.role != super::PacketRole::Target || packet.batch_decode {
+            continue;
+        }
+        let mut in_decoder = false;
+        for step in packet.body.iter().chain(&packet.head) {
+            if matches!(step, Instruction::DecoderRows { .. }) {
+                in_decoder = true;
+                continue;
+            }
+            if let Instruction::Kernel {
+                owner_work: Some(_),
+                buffers,
+                ..
+            } = step
+                && buffers.len() >= 2
+            {
+                let (work, pointers) = (buffers[0].as_str(), buffers[1].as_str());
+                if in_decoder {
+                    post_work.insert(work);
+                    post_pointers.insert(pointers);
+                    if !replay.tables.contains(pointers) {
+                        return Err(
+                            "Decoder-domain owner pointer table is missing from decoder_replay.tables"
+                                .into(),
+                        );
+                    }
+                } else {
+                    pre_work.insert(work);
+                    pre_pointers.insert(pointers);
+                    if replay.tables.contains(work) || replay.tables.contains(pointers) {
+                        return Err("Full-domain owner table is marked as decoder-only".into());
+                    }
+                }
+            }
+        }
+    }
+    if !pre_work.is_disjoint(&post_work) {
+        return Err("Owner work table mixes full and decoder row domains".into());
+    }
+    if !pre_pointers.is_disjoint(&post_pointers) {
+        return Err("Owner table mixes full and decoder row domains".into());
+    }
+    Ok(())
+}
+
 pub(super) fn validate_packet(packet: &Packet, contract: Option<&batch::Contract>) -> Result<()> {
     let body = Boundary::find(&packet.body)?;
     let head = Boundary::find(&packet.head)?;
@@ -403,5 +482,175 @@ mod tests {
         assert!(b.skip(0) && b.skip(2) && !b.skip(1));
         assert!(Boundary::find(&program[1..]).is_err());
         assert!(Boundary::find(&program[..2]).is_err());
+    }
+
+    #[test]
+    fn packet_table_validation_rejects_domain_mixing_and_normalizes_tail_work() {
+        let min2 = serde_json::json!({
+            "op": "minimum",
+            "lhs": {"op": "constant", "value": 2},
+            "rhs": {"op": "rows"}
+        });
+        let parse_step = |s: serde_json::Value| serde_json::from_value::<Instruction>(s).unwrap();
+        let make_packet = |pre_work: &str, pre_ptr: &str, post_work: &str, post_ptr: &str| {
+            let mut packet: Packet = serde_json::from_value(serde_json::json!({
+                "role": "target",
+                "min_rows": 13,
+                "max_rows": 127,
+                "rows": 128,
+                "batch_decode": false,
+                "coordinates": {
+                    "base_cos": "bc",
+                    "base_sin": "bs",
+                    "long_cos": "lc",
+                    "long_sin": "ls",
+                    "source_cos": "sc",
+                    "source_sin": "ss",
+                    "slots": "sl",
+                    "c2_slots": "c2s",
+                    "swa_indices": "swa",
+                    "c1_indices": "c1i",
+                    "c2_indices": "c2i",
+                    "c1_lengths": "c1l",
+                    "c2_lengths": "c2l",
+                    "ring": "r",
+                    "premix": "p"
+                },
+                "reset": [],
+                "best_value": "bv",
+                "best_index": "bi",
+                "vocab_first": 0,
+                "body": [],
+                "head": []
+            }))
+            .unwrap();
+            packet.body = vec![
+                parse_step(serde_json::json!({
+                    "op": "kernel",
+                    "manifest": "m0",
+                    "owner_work": min2,
+                    "buffers": [pre_work, pre_ptr, "active"]
+                })),
+                parse_step(serde_json::json!({
+                    "op": "decoder_rows",
+                    "keep": 128,
+                    "prepare": 0,
+                    "select": 0
+                })),
+                parse_step(serde_json::json!({
+                    "op": "kernel",
+                    "manifest": "m1",
+                    "owner_work": min2,
+                    "buffers": [post_work, post_ptr, "active"]
+                })),
+            ];
+            packet
+        };
+        let mut contract: batch::Contract = serde_json::from_value(serde_json::json!({
+            "owners": 8,
+            "active": "active",
+            "endpoints": "endpoints",
+            "private": [],
+            "columns": [
+                {"buffer": "full_col", "decode": false, "row_bytes": 16, "row_alignment": 1},
+                {"buffer": "dec_col", "decode": false, "decoder": true, "row_bytes": 16, "row_alignment": 1}
+            ],
+            "pointers": {
+                "ptr_trunk": [0],
+                "ptr_tail": [1]
+            },
+            "work": {
+                "bal2_trunk": min2,
+                "bal2_tail": min2
+            },
+            "decoder_replay": {
+                "keep": 128,
+                "final_prompt_only": true,
+                "tables": ["ptr_tail"],
+                "maps": []
+            }
+        }))
+        .unwrap();
+
+        // Mixed full+decoder work table is rejected.
+        let mixed = make_packet("bal2_trunk", "ptr_trunk", "bal2_trunk", "ptr_tail");
+        assert!(validate_packet_tables(&contract, &[mixed]).is_err());
+
+        // Post-decoder pointer missing from decoder_replay.tables is rejected.
+        let bad_ptr = make_packet("bal2_trunk", "ptr_trunk", "bal2_tail", "ptr_trunk");
+        assert!(validate_packet_tables(&contract, &[bad_ptr]).is_err());
+
+        // Pre-decoder work table erroneously marked in decoder_replay.tables is rejected.
+        contract
+            .decoder_replay
+            .as_mut()
+            .unwrap()
+            .tables
+            .insert("bal2_trunk".into());
+        let bad_pre = make_packet("bal2_trunk", "ptr_trunk", "bal2_tail", "ptr_tail");
+        assert!(validate_packet_tables(&contract, &[bad_pre]).is_err());
+        contract
+            .decoder_replay
+            .as_mut()
+            .unwrap()
+            .tables
+            .remove("bal2_trunk");
+
+        // Disjoint post-decoder-only work table (bal2_tail omitted from decoder_replay.tables)
+        // passes validation and is normalized into Runtime::contract so clipped mixed steps
+        // populate work_items in the decoder domain (excluding Role::Producer owners).
+        let valid = make_packet("bal2_trunk", "ptr_trunk", "bal2_tail", "ptr_tail");
+        validate_packet_tables(&contract, std::slice::from_ref(&valid)).unwrap();
+        assert_eq!(
+            post_decoder_work_tables(std::slice::from_ref(&valid)),
+            BTreeSet::from(["bal2_tail".to_string()])
+        );
+        let rt = batch::Runtime::new(contract, 16, std::slice::from_ref(&valid), &BTreeSet::new());
+        assert!(
+            rt.contract
+                .decoder_replay
+                .as_ref()
+                .unwrap()
+                .tables
+                .contains("bal2_tail")
+        );
+
+        let mut layout = batch::Layout::new(
+            vec![
+                BatchSegment { slot: 0, tokens: 6 },
+                BatchSegment { slot: 1, tokens: 6 },
+                BatchSegment {
+                    slot: 2,
+                    tokens: 140,
+                },
+                BatchSegment { slot: 3, tokens: 6 },
+            ],
+            vec![0, 1, 3],
+            false,
+            4096,
+            128,
+        )
+        .unwrap();
+        layout.decoder_roles = vec![
+            Role::Continue,
+            Role::Continue,
+            Role::Producer,
+            Role::Continue,
+        ];
+        let decoder = layout.decoder(128, true).unwrap();
+        let grid = &rt.contract.work["bal2_tail"];
+        let from_full = rt
+            .contract
+            .work_items(&layout, grid, "bal2_tail", 0)
+            .unwrap();
+        let from_dec = rt
+            .contract
+            .work_items(&decoder, grid, "bal2_tail", 0)
+            .unwrap();
+        assert_eq!(from_full, from_dec);
+        assert_eq!(from_full.len(), 6);
+        // Owner 2 (Producer) is excluded; Owner 3's second chunk [3, 1] stays inside the 6 slots.
+        assert!(!from_full.iter().any(|item| item[0] == 2));
+        assert!(from_full.contains(&[3, 1]));
     }
 }
