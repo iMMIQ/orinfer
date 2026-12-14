@@ -27,6 +27,7 @@ from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
 import ctypes
+import hashlib
 import json
 import math
 import multiprocessing
@@ -34,6 +35,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import tarfile
+import tempfile
 import threading
 import time
 
@@ -42,6 +45,8 @@ import numpy as np
 from orinfer_build.common.files import atomic_json, file_hash
 from orinfer_build.common.native_c import load_shared_c
 from orinfer_build.common.paths import ROOT
+from orinfer_build.common.shared_json import decode as decode_shared_json
+from orinfer_build.common.shared_json import encode as encode_shared_json
 from orinfer_build.models.deepseek_v41.ep8_balance import (
     load_ep8_placement,
     solve_ep8_placement,
@@ -274,7 +279,8 @@ def rewrite_target_w8_layers(
                         step.pop("expected_expert_rows", None)
                 continue
 
-            # Discover existing 4-step MoE blocks in this packet: [gather, up, act, down]
+            # Discover existing MoE blocks in this packet:
+            # [gather, up, act, down] plus optional trailing [join..., moe.combine/moe.combine_a4].
             ref_w4 = None
             ref_w8 = None
             blocks = []
@@ -291,13 +297,23 @@ def rewrite_target_w8_layers(
                 down = body[i + 2]
                 if not re.search(rf"\.L{layer}\.down$", down.get("name", "")):
                     raise ValueError(f"Expected matching L{layer}.down 2 steps after up")
-                block = (i - 1, layer, op == "w8")
-                blocks.append(block)
+                end_idx = i + 3
+                j = end_idx
+                while j < len(body) and body[j].get("op") == "join":
+                    j += 1
+                if j > end_idx and j < len(body) and body[j].get("op") == "kernel":
+                    bufs = body[j].get("buffers", [])
+                    if any(
+                        "expert.local" in b or "expert.output" in b or "down.partial" in b
+                        for b in bufs
+                    ):
+                        end_idx = j + 1
+                blocks.append((i - 1, end_idx, layer, op == "w8"))
                 if op == "w8":
                     if ref_w8 is None:
-                        ref_w8 = (layer, deepcopy(body[i - 1 : i + 3]))
+                        ref_w8 = (layer, deepcopy(body[i - 1 : end_idx]))
                 elif ref_w4 is None:
-                    ref_w4 = (layer, deepcopy(body[i - 1 : i + 3]))
+                    ref_w4 = (layer, deepcopy(body[i - 1 : end_idx]))
 
             if want_w8 != base_w8:
                 if (want_w8 - base_w8) and ref_w8 is None:
@@ -309,14 +325,23 @@ def rewrite_target_w8_layers(
                         "Cannot switch a W8 layer to W4: base packet contains no W4 MoE template"
                     )
 
-            for start_idx, layer, cur_is_w8 in blocks:
+            for start_idx, end_idx, layer, cur_is_w8 in blocks:
                 want_is_w8 = layer in want_w8
+                span = end_idx - start_idx
                 if want_is_w8 and not cur_is_w8:
                     ref_layer, ref_seq = ref_w8
-                    body[start_idx : start_idx + 4] = _replace_layer_refs(ref_seq, ref_layer, layer)
+                    if len(ref_seq) != span:
+                        raise ValueError(
+                            f"W8 template length {len(ref_seq)} != W4 span {span} at L{layer}"
+                        )
+                    body[start_idx:end_idx] = _replace_layer_refs(ref_seq, ref_layer, layer)
                 elif not want_is_w8 and cur_is_w8:
                     ref_layer, ref_seq = ref_w4
-                    body[start_idx : start_idx + 4] = _replace_layer_refs(ref_seq, ref_layer, layer)
+                    if len(ref_seq) != span:
+                        raise ValueError(
+                            f"W4 template length {len(ref_seq)} != W8 span {span} at L{layer}"
+                        )
+                    body[start_idx:end_idx] = _replace_layer_refs(ref_seq, ref_layer, layer)
 
                 # Enforce target layout metadata on the resulting up/down steps.
                 up_step = body[start_idx + 1]
@@ -331,6 +356,138 @@ def rewrite_target_w8_layers(
                     dn_step["weight_layout"] = "transposed_nz"
 
     return summary
+
+
+def build_draft_package_data(ckpt: Checkpoint) -> dict[str, bytes]:
+    """Build updated DSpark package-embedded data/draft_*.bin payloads from an official checkpoint."""
+    out: dict[str, bytes] = {}
+    for di in range(3):
+        mp = f"mtp.{di}"
+        for kind in ("attn", "ffn"):
+            padded = _pad_hc_fn(ckpt.read(f"{mp}.hc_{kind}_fn"))
+            out[f"data/draft_parts_mtp{di}_hc_{kind}_fn.bin"] = (
+                bf16_parts(padded).astype("<u2").tobytes()
+            )
+        out[f"data/draft_bf16_mtp{di}_ffn_gate.bin"] = to_bf16_u16(
+            ckpt.matrix(f"{mp}.ffn.gate.weight")
+        ).tobytes()
+    return out
+
+
+def apply_package_data_overrides(model: dict, data_overrides: dict[str, bytes]) -> dict[str, str]:
+    """Update SHA256 digests in model rank buffers for any overridden package data/*.bin files."""
+    digests = {rel: hashlib.sha256(raw).hexdigest() for rel, raw in data_overrides.items()}
+    for rank in model["ranks"]:
+        for buf in rank["buffers"]:
+            data = buf.get("data")
+            if data and data.get("file") in digests:
+                rel = data["file"]
+                if buf["bytes"] != len(data_overrides[rel]):
+                    raise ValueError(
+                        f"Overridden package asset {rel} size {len(data_overrides[rel])} != {buf['bytes']}"
+                    )
+                data["sha256"] = digests[rel]
+    return digests
+
+
+def repack_compact_execution_package(
+    source_pkg_dir: Path,
+    updated_model: dict,
+    output_cache_dir: Path,
+    *,
+    data_overrides: dict[str, bytes] | None = None,
+    archive_path: Path | None = None,
+) -> tuple[str, Path]:
+    """Repack an existing compact A2 execution package (preserving generated RoPE) without CANN.
+
+    Updates `model.json` (encoded as `shared-json-v1`), optional `data/*.bin` assets (e.g. DSpark
+    `draft_*.bin` weights) + their SHA256s in rank buffers, and `package.json`'s plan digest while
+    keeping all AOT `.so` libraries and `generated/*.xor.xz` RoPE recipes byte-identical.
+    """
+    src = Path(source_pkg_dir).resolve(strict=True)
+    out_cache = Path(output_cache_dir).resolve()
+    out_cache.mkdir(parents=True, exist_ok=True)
+    package = deepcopy(json.loads((src / "package.json").read_text()))
+    if package.get("schema_version") != 1 or package.get("backend") != "ascend":
+        raise ValueError("Expected schema-1 Ascend execution package")
+    if not package.get("generated_assets"):
+        raise ValueError("Expected a compact execution package containing generated_assets")
+
+    model_copy = deepcopy(updated_model)
+    overrides = data_overrides or {}
+    if overrides:
+        apply_package_data_overrides(model_copy, overrides)
+
+    # Verify declared generated_assets still match model["rope"] exactly.
+    rope_values = list(model_copy.get("rope", {}).values())
+    for asset in package["generated_assets"]:
+        out_id = asset["output"]
+        if not any(
+            r.get("file") == out_id.get("file")
+            and r.get("sha256") == out_id.get("sha256")
+            and r.get("tensor") == out_id.get("tensor")
+            for r in rope_values
+        ):
+            raise ValueError(f"Generated asset {out_id.get('file')} does not match model.rope")
+
+    with tempfile.TemporaryDirectory(prefix=".repack-", dir=out_cache) as tmp:
+        stage = Path(tmp) / "package"
+        stage.mkdir()
+        for path in src.rglob("*"):
+            if path.is_dir():
+                continue
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"Expected regular file in source package: {path}")
+            rel = path.relative_to(src)
+            dst = stage / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, dst)
+
+        for rel, raw in overrides.items():
+            dst = stage / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(raw)
+
+        # Ensure updated licenses are present.
+        lic_dir = stage / "licenses"
+        lic_dir.mkdir(exist_ok=True)
+        for source_rel, dst_name in (
+            ("LICENSE", "orinfer-LICENSE"),
+            ("COPYING", "orinfer-COPYING"),
+            ("kernels/ascend/LICENSE.tilelang", "TileLang-LICENSE"),
+            ("python/orinfer_build/models/deepseek_v41/LICENSE", "DeepSeek-adapter-LICENSE"),
+        ):
+            src_lic = ROOT / source_rel
+            if src_lic.exists():
+                shutil.copyfile(src_lic, lic_dir / dst_name)
+
+        encoded_plan = encode_shared_json(model_copy)
+        if decode_shared_json(encoded_plan) != model_copy:
+            raise ValueError("Shared JSON plan round-trip mismatch")
+        plan_file = stage / package["plan"]["file"]
+        atomic_json(plan_file, encoded_plan, compact=True)
+        package["plan"]["sha256"] = file_hash(plan_file)
+        pkg_json = stage / "package.json"
+        atomic_json(pkg_json, package, compact=True)
+
+        for p in stage.rglob("*.json"):
+            p.chmod(0o644)
+
+        digest = file_hash(pkg_json)
+        dest = out_cache / digest
+        if dest.exists():
+            shutil.rmtree(dest)
+        stage.rename(dest)
+
+    if archive_path is not None:
+        archive = Path(archive_path)
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        partial = archive.with_suffix(archive.suffix + ".partial")
+        with tarfile.open(partial, "w:xz", preset=6) as tar:
+            tar.add(dest, arcname=digest)
+        partial.replace(archive)
+
+    return digest, dest
 
 
 def _stage_layer_experts(
@@ -1030,7 +1187,7 @@ class FullRefreshRelease(TensorRelease):
             )
 
             for kind in ("attn", "ffn"):
-                self._overwrite_shared(
+                self._overwrite_shared_if_present(
                     rank_defs,
                     f"dspark.draft.w.{mp}.hc_{kind}_fn",
                     _pad_hc_fn(ckpt.read(f"{mp}.hc_{kind}_fn")).reshape(-1),
@@ -1082,7 +1239,7 @@ class FullRefreshRelease(TensorRelease):
                     dspark_shared,
                 )
 
-            self._overwrite_shared(
+            self._overwrite_shared_if_present(
                 rank_defs,
                 f"dspark.draft.w.{mp}.ffn.gate.weight.0-128.0-5120.f32",
                 ckpt.matrix(f"{mp}.ffn.gate.weight").astype("<f4"),
@@ -1299,7 +1456,23 @@ class FullRefreshRelease(TensorRelease):
         self.index["weight_map"] = {}
         seen: set[str] = set()
         preserved_constants: list[str] = []
+        dropped_orphans: list[str] = []
         leaked_legacy: list[str] = []
+
+        referenced: set[str] | None = None
+        if getattr(self, "model", None):
+            referenced = {
+                b["prepared_tensor"]["name"]
+                for r in self.model.get("ranks", [])
+                for b in r.get("buffers", [])
+                if "prepared_tensor" in b
+            }
+            if self.model.get("vision"):
+                referenced.update(
+                    b["prepared_tensor"]["name"]
+                    for b in self.model["vision"].get("buffers", [])
+                    if "prepared_tensor" in b
+                )
 
         # 1. Walk existing inventory so constant tensors stay in their exact original groups.
         for old_group, _, _, name, entry in self._iter_old_tensors():
@@ -1344,6 +1517,9 @@ class FullRefreshRelease(TensorRelease):
                 self.groups[tgt].append((name, self._payload_entry(name, self.payloads[name])))
                 self.rewrite_groups.add(old_group)
                 self.rewrite_groups.add(tgt)
+            elif referenced is not None and name not in referenced:
+                dropped_orphans.append(f"{old_group}:{name}")
+                self.rewrite_groups.add(old_group)
             else:
                 if not is_allowed_constant_tensor(name):
                     leaked_legacy.append(f"{old_group}:{name}")
@@ -1479,9 +1655,10 @@ class FullRefreshRelease(TensorRelease):
             ckpt.close()
 
     def finish(self):
-        # Sync config/tokenizer/attribution from the new official checkpoint, while keeping
-        # Orinfer's DeepSeek chat.jinja and generation_config.json.
-        for name in ("config.json", "tokenizer.json", "tokenizer_config.json"):
+        # Preserve the Ascend-quantized config.json (matching data/engram.json config_sha256)
+        # while syncing tokenizer & attribution from the new official checkpoint.
+        shutil.copyfile(self.source / "config.json", self.output / "config.json")
+        for name in ("tokenizer.json", "tokenizer_config.json"):
             src = self.official_dir / name
             if not src.exists():
                 src = self.source / name
@@ -1492,9 +1669,9 @@ class FullRefreshRelease(TensorRelease):
         tpl_src = repo_template if repo_template.exists() else (self.source / "chat_template.jinja")
         shutil.copyfile(tpl_src, self.output / "chat_template.jinja")
 
-        gen_src = self.official_dir / "generation_config.json"
+        gen_src = self.source / "generation_config.json"
         if not gen_src.exists():
-            gen_src = self.source / "generation_config.json"
+            gen_src = self.official_dir / "generation_config.json"
         shutil.copyfile(gen_src, self.output / "generation_config.json")
 
         for src_name, dst_name in (("LICENSE", "LICENSE"), ("README.md", "SOURCE-README.md")):
@@ -1522,6 +1699,14 @@ class FullRefreshRelease(TensorRelease):
             file="config.json", sha256=file_hash(self.output / "config.json")
         )
 
+        # Refresh package-embedded DSpark data/draft_*.bin weights from the official checkpoint.
+        ckpt = Checkpoint(self.official_dir)
+        try:
+            draft_data = build_draft_package_data(ckpt)
+        finally:
+            ckpt.close()
+        apply_package_data_overrides(self.model, draft_data)
+
         missing_rope = [
             v["file"]
             for v in self.model.get("rope", {}).values()
@@ -1539,6 +1724,20 @@ class FullRefreshRelease(TensorRelease):
         from orinfer_build.models.deepseek_v41.publication import prepare_execution
 
         prepare_execution(self.model, self.package, target)
+        for rel, raw in draft_data.items():
+            dst = target / rel
+            if dst.exists():
+                dst.write_bytes(raw)
+        atomic_json(target / "model.json", self.model, compact=True)
+        atomic_json(
+            target / "package.json",
+            dict(
+                schema_version=1,
+                backend="ascend",
+                plan=dict(file="model.json", sha256=file_hash(target / "model.json")),
+            ),
+            compact=True,
+        )
         digest = file_hash(target / "package.json")
         target.rename(target.with_name(digest))
 
