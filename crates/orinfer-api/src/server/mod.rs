@@ -6,7 +6,7 @@ mod deadline;
 pub(crate) mod defaults;
 mod grammar;
 mod image;
-pub(crate) use image::{decode_rgb, fetch_remote_url, load_source};
+pub(crate) use image::{decode_rgb, fetch_remote_url, load_source, resize_rgb8_catmull_rom};
 pub(crate) mod lifecycle;
 pub(crate) mod listener;
 mod metrics;

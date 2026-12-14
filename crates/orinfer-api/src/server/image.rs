@@ -3,10 +3,14 @@ pub(super) mod cache;
 mod deepseek;
 #[cfg(test)]
 mod history;
+mod nvjpg;
+mod resize;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
-use image::{ImageReader, imageops::FilterType};
+use image::ImageReader;
 use orinfer_engine::vision::{ImageInput, ImageLayout, VisionSpec};
+use rayon::prelude::*;
+pub(crate) use resize::resize_rgb8_catmull_rom;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -304,6 +308,9 @@ fn read_bounded(reader: impl Read) -> Result<Vec<u8>> {
     Ok(data)
 }
 pub(crate) fn decode_rgb(data: &[u8], max_side: u32) -> Result<image::RgbImage> {
+    if let Some(rgb) = nvjpg::try_decode_rgb(data, max_side) {
+        return Ok(rgb);
+    }
     let mut reader = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
@@ -372,6 +379,61 @@ pub fn preprocess(
     )?
     .0)
 }
+fn decode_and_resize_image(
+    data: &[u8],
+    resized_dims: (usize, usize),
+    v: &VisionSpec,
+) -> Result<ImageInput> {
+    let decoded = decode_rgb(data, 32768)?;
+    let (height, width) = resized_dims;
+    let (content_height, content_width) = if v.layout == ImageLayout::DeepseekV41 {
+        deepseek::content_dimensions(
+            decoded.height(),
+            decoded.width(),
+            height as u32,
+            width as u32,
+        )
+    } else {
+        (height as u32, width as u32)
+    };
+    if content_height == 0 || content_width == 0 {
+        return Err("Image aspect ratio produces an empty resized image".into());
+    }
+    // Pillow/torchvision's uint8 bicubic path rounds and clips the horizontal
+    // pass before the vertical pass. A single floating-point two-axis resize
+    // produces different values at sharp high-contrast edges.
+    let resized = resize_rgb8_catmull_rom(
+        decoded.as_raw(),
+        decoded.width(),
+        decoded.height(),
+        content_width,
+        content_height,
+    );
+    drop(decoded);
+    let rgb = if content_height != height as u32 || content_width != width as u32 {
+        let mut canvas =
+            image::RgbImage::from_pixel(width as u32, height as u32, image::Rgb([127; 3]));
+        image::imageops::replace(
+            &mut canvas,
+            &resized,
+            ((width as u32 - content_width) as f64 * 0.5).round_ties_even() as i64,
+            ((height as u32 - content_height) as f64 * 0.5).round_ties_even() as i64,
+        );
+        canvas
+    } else {
+        resized
+    };
+    let (gh, gw) = (height / v.patch_size, width / v.patch_size);
+    let input = ImageInput {
+        grid_height: gh,
+        grid_width: gw,
+        pixels: Vec::new(),
+        rgb: rgb.into_raw(),
+    };
+    v.feature_count(&input)?;
+    Ok(input)
+}
+
 fn preprocess_prepared(
     data: &[u8],
     source_dims: (usize, usize),
@@ -411,66 +473,195 @@ fn preprocess_prepared(
     // Decode may hold RGBA/16-bit source, RGB conversion and resized patch FP32 together.
     preparation.checkpoint(data.len() + source_pixels * 12 + rh * rw * 16)?;
     preparation.checkpoint(0)?;
-    let decoded = decode_rgb(data, 32768)?;
-    let (height, width) = (rh, rw);
-    let (content_height, content_width) = if v.layout == ImageLayout::DeepseekV41 {
-        deepseek::content_dimensions(
-            decoded.height(),
-            decoded.width(),
-            height as u32,
-            width as u32,
-        )
-    } else {
-        (height as u32, width as u32)
-    };
-    if content_height == 0 || content_width == 0 {
-        return Err("Image aspect ratio produces an empty resized image".into());
-    }
-    // Pillow/torchvision's uint8 bicubic path rounds and clips the horizontal
-    // pass before the vertical pass. A single floating-point two-axis resize
-    // produces different values at sharp high-contrast edges.
-    let horizontal = image::imageops::resize(
-        &decoded,
-        content_width,
-        decoded.height(),
-        FilterType::CatmullRom,
-    );
-    let resized = image::imageops::resize(
-        &horizontal,
-        content_width,
-        content_height,
-        FilterType::CatmullRom,
-    );
-    drop(horizontal);
-    drop(decoded);
-    let rgb = if content_height != height as u32 || content_width != width as u32 {
-        let mut canvas =
-            image::RgbImage::from_pixel(width as u32, height as u32, image::Rgb([127; 3]));
-        image::imageops::replace(
-            &mut canvas,
-            &resized,
-            ((width as u32 - content_width) as f64 * 0.5).round_ties_even() as i64,
-            ((height as u32 - content_height) as f64 * 0.5).round_ties_even() as i64,
-        );
-        canvas
-    } else {
-        resized
-    };
-    let (gh, gw) = (height / v.patch_size, width / v.patch_size);
-    let rgb = rgb.into_raw();
-    preparation.retain(rgb.len())?;
-    preparation.worker_scratch(gh * gw * v.encoder_patch_values()? * 2)?;
-    let input = ImageInput {
-        grid_height: gh,
-        grid_width: gw,
-        pixels: Vec::new(),
-        rgb,
-    };
-    v.feature_count(&input)?;
+    let input = decode_and_resize_image(data, resized_dims, v)?;
+    preparation.retain(input.rgb.len())?;
+    preparation
+        .worker_scratch(input.grid_height * input.grid_width * v.encoder_patch_values()? * 2)?;
     if let Some((cache, id)) = cache.as_ref().zip(identity) {
         cache.insert_with_dims(id, policy, data, Some(source_dims), &input);
     }
     Ok((input, identity))
+}
+
+struct PendingDecode {
+    index: usize,
+    data: ImageBytes,
+    known_id: Option<cache::Id>,
+    source_dims: (usize, usize),
+    resized_dims: (usize, usize),
+    uuid: Option<String>,
+}
+
+/// Preprocess a list of planned images, decoding up to two uncached images concurrently
+/// when their combined decode scratch fits within the request's memory budget.
+fn preprocess_planned_batch(
+    items: Vec<PendingDecode>,
+    v: &VisionSpec,
+    policy_hasher: &sha2::Sha256,
+    prepared: &mut [Option<ImageInput>],
+    preparation: &mut super::preparation::Context,
+) -> Result<()> {
+    let mut iter = items.into_iter().peekable();
+    while let Some(first) = iter.next() {
+        let mut pair = vec![first];
+        if let Some(second) = iter.peek() {
+            let scratch_of = |item: &PendingDecode| {
+                let (h, w) = item.source_dims;
+                let (rh, rw) = item.resized_dims;
+                item.data
+                    .len()
+                    .saturating_add(h.saturating_mul(w).saturating_mul(12))
+                    .saturating_add(rh.saturating_mul(rw).saturating_mul(16))
+            };
+            let combined = scratch_of(&pair[0]).saturating_add(scratch_of(second));
+            if preparation.checkpoint(combined).is_ok() {
+                pair.push(iter.next().expect("peeked second item"));
+            }
+        }
+        if pair.len() == 2 {
+            // Distinct content identities can decode in parallel without double-counting
+            // cache misses or racing on identical cache gates; duplicates stay sequential
+            // so the second image hits the entry populated by the first.
+            let cache = preparation.images.clone();
+            let id0 = cache.as_ref().map(|_| {
+                pair[0]
+                    .known_id
+                    .unwrap_or_else(|| cache::Cache::identity(pair[0].data.as_slice()))
+            });
+            let id1 = cache.as_ref().map(|_| {
+                pair[1]
+                    .known_id
+                    .unwrap_or_else(|| cache::Cache::identity(pair[1].data.as_slice()))
+            });
+            if cache.is_some() && id0 == id1 {
+                for item in pair {
+                    let (image, id) = preprocess_prepared(
+                        item.data.as_slice(),
+                        item.source_dims,
+                        item.resized_dims,
+                        v,
+                        policy_hasher,
+                        item.known_id,
+                        preparation,
+                    )?;
+                    preparation.release(item.data.len());
+                    prepared[item.index] = Some(image);
+                    if let Some((cache, uuid)) =
+                        preparation.images.as_ref().zip(item.uuid.as_deref())
+                    {
+                        let id = id.unwrap_or_else(|| cache::Cache::identity(item.data.as_slice()));
+                        cache.bind_with_id(uuid, id)?;
+                    }
+                }
+                continue;
+            }
+            // Hold both cache gates in deterministic id order before checking the cache so
+            // concurrent HTTP requests coalesce without double-counting misses or deadlock.
+            let gates: Vec<_> = {
+                let mut ids: Vec<_> = [id0, id1].into_iter().flatten().collect();
+                ids.sort_unstable();
+                ids.dedup();
+                ids.into_iter()
+                    .filter_map(|id| cache.as_ref().map(|c| c.gate(id)))
+                    .collect()
+            };
+            let _guards: Vec<_> = gates
+                .iter()
+                .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()))
+                .collect();
+            let mut misses = Vec::with_capacity(2);
+            let mut hits = Vec::with_capacity(2);
+            for (item, identity) in pair.into_iter().zip([id0, id1]) {
+                let policy = cache::Cache::policy_from_hasher(
+                    policy_hasher,
+                    item.resized_dims.0,
+                    item.resized_dims.1,
+                );
+                if let Some(cached) = cache
+                    .as_ref()
+                    .zip(identity)
+                    .and_then(|(c, id)| c.get(&id, policy))
+                {
+                    hits.push((item, (*cached).clone(), identity));
+                } else {
+                    misses.push((item, identity, policy));
+                }
+            }
+            for (item, image, id) in hits {
+                preparation.retain(image.host_bytes())?;
+                preparation.worker_scratch(
+                    image.grid_height * image.grid_width * v.encoder_patch_values()? * 2,
+                )?;
+                preparation.release(item.data.len());
+                prepared[item.index] = Some(image);
+                if let Some((cache, uuid)) = preparation.images.as_ref().zip(item.uuid.as_deref()) {
+                    let id = id.unwrap_or_else(|| cache::Cache::identity(item.data.as_slice()));
+                    cache.bind_with_id(uuid, id)?;
+                }
+            }
+            if !misses.is_empty() {
+                preparation.checkpoint(0)?;
+                let decoded: Vec<Result<ImageInput>> = if misses.len() == 2 {
+                    misses
+                        .par_iter()
+                        .map(|(item, _, _)| {
+                            decode_and_resize_image(item.data.as_slice(), item.resized_dims, v)
+                        })
+                        .collect()
+                } else {
+                    misses
+                        .iter()
+                        .map(|(item, _, _)| {
+                            decode_and_resize_image(item.data.as_slice(), item.resized_dims, v)
+                        })
+                        .collect()
+                };
+                for ((item, identity, policy), result) in misses.into_iter().zip(decoded) {
+                    let image = result?;
+                    preparation.retain(image.rgb.len())?;
+                    preparation.worker_scratch(
+                        image.grid_height * image.grid_width * v.encoder_patch_values()? * 2,
+                    )?;
+                    if let Some((cache, id)) = cache.as_ref().zip(identity) {
+                        cache.insert_with_dims(
+                            id,
+                            policy,
+                            item.data.as_slice(),
+                            Some(item.source_dims),
+                            &image,
+                        );
+                    }
+                    preparation.release(item.data.len());
+                    prepared[item.index] = Some(image);
+                    if let Some((cache, uuid)) =
+                        preparation.images.as_ref().zip(item.uuid.as_deref())
+                    {
+                        let id = identity
+                            .unwrap_or_else(|| cache::Cache::identity(item.data.as_slice()));
+                        cache.bind_with_id(uuid, id)?;
+                    }
+                }
+            }
+            continue;
+        }
+        let item = pair.pop().expect("single item");
+        let (image, id) = preprocess_prepared(
+            item.data.as_slice(),
+            item.source_dims,
+            item.resized_dims,
+            v,
+            policy_hasher,
+            item.known_id,
+            preparation,
+        )?;
+        preparation.release(item.data.len());
+        prepared[item.index] = Some(image);
+        if let Some((cache, uuid)) = preparation.images.as_ref().zip(item.uuid.as_deref()) {
+            let id = id.unwrap_or_else(|| cache::Cache::identity(item.data.as_slice()));
+            cache.bind_with_id(uuid, id)?;
+        }
+    }
+    Ok(())
 }
 #[cfg(test)]
 pub fn messages(
@@ -565,6 +756,7 @@ pub fn messages_with_options(
         // only the current image has decoder/resize/upload scratch.
         let policy_hasher = cache::Cache::policy_hasher(v)?;
         let mut pending = Vec::with_capacity(count);
+        let mut direct_pair = Vec::with_capacity(2);
         let mut total = 0;
         let mut fixed = 0;
         let mut demand = Vec::new();
@@ -572,6 +764,15 @@ pub fn messages_with_options(
             let (data, known_id, cached_dims) = if let Some(url) = url {
                 (load_bytes(url, preparation)?, None, None)
             } else {
+                if !direct_pair.is_empty() {
+                    preprocess_planned_batch(
+                        std::mem::take(&mut direct_pair),
+                        v,
+                        &policy_hasher,
+                        &mut prepared,
+                        preparation,
+                    )?;
+                }
                 preparation.checkpoint(MAX_BYTES)?;
                 let cache = preparation
                     .images
@@ -629,22 +830,27 @@ pub fn messages_with_options(
                         "Images exceed feature capacity: require at least {total} visual tokens, limit {budget}; lower image_processing.max_pixels/max_tokens_per_image, increase the explicit total budget within the model context, or use fewer images"
                     ));
                 }
-                let (image, id) = preprocess_prepared(
-                    data.as_slice(),
-                    (h, w),
-                    (rh, rw),
-                    v,
-                    &policy_hasher,
+                direct_pair.push(PendingDecode {
+                    index: i,
+                    data,
                     known_id,
-                    preparation,
-                )?;
-                prepared[i] = Some(image);
-                if let Some((cache, uuid)) = preparation.images.as_ref().zip(uuid) {
-                    let id = id.unwrap_or_else(|| cache::Cache::identity(data.as_slice()));
-                    cache.bind_with_id(uuid, id)?;
+                    source_dims: (h, w),
+                    resized_dims: (rh, rw),
+                    uuid: uuid.map(str::to_owned),
+                });
+                if direct_pair.len() == 2 {
+                    preprocess_planned_batch(
+                        std::mem::take(&mut direct_pair),
+                        v,
+                        &policy_hasher,
+                        &mut prepared,
+                        preparation,
+                    )?;
                 }
-                preparation.release(data.len());
             }
+        }
+        if !direct_pair.is_empty() {
+            preprocess_planned_batch(direct_pair, v, &policy_hasher, &mut prepared, preparation)?;
         }
         let limits = if total > budget {
             if !auto_resize || fixed > budget {
@@ -657,6 +863,7 @@ pub fn messages_with_options(
             demand.iter().map(|&(n, _)| n).collect()
         };
         let mut limits = limits.into_iter();
+        let mut planned_batch = Vec::with_capacity(pending.len());
         for (i, (data, known_id, (h, w), initial_resized, detail, features)) in
             pending.into_iter().enumerate()
         {
@@ -670,22 +877,16 @@ pub fn messages_with_options(
             } else {
                 planned_shape(v, h, w, detail, options.max_pixels, Some(limit))?
             };
-            let (image, id) = preprocess_prepared(
-                data.as_slice(),
-                (h, w),
-                resized,
-                v,
-                &policy_hasher,
+            planned_batch.push(PendingDecode {
+                index: i,
+                data,
                 known_id,
-                preparation,
-            )?;
-            preparation.release(data.len());
-            prepared[i] = Some(image);
-            if let Some((cache, uuid)) = preparation.images.as_ref().zip(descriptors[i].2) {
-                let id = id.unwrap_or_else(|| cache::Cache::identity(data.as_slice()));
-                cache.bind_with_id(uuid, id)?;
-            }
+                source_dims: (h, w),
+                resized_dims: resized,
+                uuid: descriptors[i].2.map(str::to_owned),
+            });
         }
+        preprocess_planned_batch(planned_batch, v, &policy_hasher, &mut prepared, preparation)?;
     }
     drop(descriptors);
     let mut images = Vec::with_capacity(count);

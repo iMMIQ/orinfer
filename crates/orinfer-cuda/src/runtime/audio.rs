@@ -1,5 +1,42 @@
 use super::*;
+#[cfg(not(target_arch = "aarch64"))]
 use half::slice::HalfFloatSliceExt;
+
+#[inline]
+fn f32_slice_to_f16(src: &[f32], dst: &mut [half::f16]) {
+    assert_eq!(src.len(), dst.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::vld1q_f32;
+        let n = src.len();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n == src.len() == dst.len()`. `half::f16` has transparent u16
+            // layout; baseline ARMv8.0-A AdvSIMD FCVTN/FCVTN2 converts eight f32s to IEEE-754 RN f16.
+            unsafe {
+                let a = vld1q_f32(src.as_ptr().add(i));
+                let b = vld1q_f32(src.as_ptr().add(i + 4));
+                let out = dst.as_mut_ptr().add(i).cast::<u8>();
+                core::arch::asm!(
+                    "fcvtn {h:v}.4h, {a:v}.4s",
+                    "fcvtn2 {h:v}.8h, {b:v}.4s",
+                    "st1 {{{h:v}.16b}}, [{out}]",
+                    h = out(vreg) _,
+                    a = in(vreg) a,
+                    b = in(vreg) b,
+                    out = in(reg) out,
+                    options(nostack),
+                );
+            }
+            i += 8;
+        }
+        for (&v, slot) in src[i..].iter().zip(&mut dst[i..]) {
+            *slot = half::f16::from_f32(v);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    dst.convert_from_f32_slice(src);
+}
 impl ModelRuntime {
     pub(super) fn prepare_audio_stem(
         &self,
@@ -35,8 +72,10 @@ impl ModelRuntime {
                 for mel in 0..128 {
                     let source = mel * padded + chunk * 100;
                     let destination = (local * 128 + mel) * 100;
-                    raw[destination..destination + 100]
-                        .convert_from_f32_slice(&input.mel[source..source + 100]);
+                    f32_slice_to_f16(
+                        &input.mel[source..source + 100],
+                        &mut raw[destination..destination + 100],
+                    );
                 }
             }
             // SAFETY: f16 is transparent 16-bit storage; the byte view stays
@@ -231,6 +270,15 @@ fn audio_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn f32_to_f16_matches_half_reference_bit_identically() {
+        let src: Vec<f32> = (0..100).map(|i| (i as f32 - 50.0) * 0.137).collect();
+        let mut actual = vec![half::f16::ZERO; src.len()];
+        f32_slice_to_f16(&src, &mut actual);
+        let expected: Vec<half::f16> = src.iter().map(|&v| half::f16::from_f32(v)).collect();
+        assert_eq!(actual, expected);
+    }
+
     #[test]
     fn packed_windows_keep_recording_tails_separate() {
         let first = crate::audio::AudioInput {

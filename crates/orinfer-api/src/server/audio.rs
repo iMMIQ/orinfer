@@ -1,6 +1,7 @@
 //! Bounded audio decoding and input preparation for native ASR models.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use orinfer_engine::audio::{AudioInput, AudioSpec};
+use rayon::prelude::*;
 use rubato::{
     Fft, FixedSync, Resampler, WindowFunction, audioadapter_buffers::direct::InterleavedSlice,
 };
@@ -99,26 +100,106 @@ pub(super) fn decode(
         return Err("Audio contains invalid PCM samples".into());
     }
     if rate != 16000 {
-        // Files have one fixed sample-rate ratio. Rubato's FFT resampler
-        // preserves anti-aliasing and trims its delay in process_all.
-        let mut resampler = Fft::<f32>::new_custom(
-            rate as usize,
-            16000,
-            1024,
-            1,
-            1,
-            WindowFunction::BlackmanHarris2,
-            FixedSync::Both,
-        )
-        .map_err(|e| format!("Audio resampler: {e}"))?;
-        let buffer =
-            InterleavedSlice::new(&samples, 1, samples.len()).map_err(|e| e.to_string())?;
-        samples = resampler
-            .process_all(&buffer, samples.len(), None)
-            .map_err(|e| format!("Audio resampling: {e}"))?
-            .take_data();
+        samples = resample_to_16k(&samples, rate as usize)?;
     }
     Ok(samples)
+}
+
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn resample_single(samples: &[f32], rate: usize) -> Result<Vec<f32>> {
+    // Files have one fixed sample-rate ratio. Rubato's FFT resampler
+    // preserves anti-aliasing and trims its delay in process_all.
+    let mut resampler = Fft::<f32>::new_custom(
+        rate,
+        16000,
+        1024,
+        1,
+        1,
+        WindowFunction::BlackmanHarris2,
+        FixedSync::Both,
+    )
+    .map_err(|e| format!("Audio resampler: {e}"))?;
+    let buffer = InterleavedSlice::new(samples, 1, samples.len()).map_err(|e| e.to_string())?;
+    Ok(resampler
+        .process_all(&buffer, samples.len(), None)
+        .map_err(|e| format!("Audio resampling: {e}"))?
+        .take_data())
+}
+
+/// Resample mono PCM to 16 kHz. Recordings >= 4s at rational rates with bounded
+/// period use overlap-save Rayon parallelism across CPU cores, matching
+/// single-threaded `rubato::Fft::process_all` length and precision.
+fn resample_to_16k(samples: &[f32], rate: usize) -> Result<Vec<f32>> {
+    let g = gcd_usize(rate, 16000);
+    let step_in = rate / g;
+    let step_out = 16000 / g;
+    if samples.len() < rate * 4 || step_in > 4096 {
+        return resample_single(samples, rate);
+    }
+
+    // Overlap >= 0.1s and >= 2048 input samples (~4x the BlackmanHarris2 FFT sinc
+    // kernel support), aligned to an exact integer input/output sample period.
+    let pad_in = 2048usize.max(rate / 10).div_ceil(step_in) * step_in;
+    let workers = rayon::current_num_threads().clamp(2, 12);
+    let num_chunks = (samples.len() / (rate * 2)).clamp(2, workers);
+    let base_chunk = (samples.len() / num_chunks).div_ceil(step_in) * step_in;
+    if base_chunk == 0 || base_chunk >= samples.len() {
+        return resample_single(samples, rate);
+    }
+
+    let mut ranges = Vec::with_capacity(num_chunks);
+    let mut start = 0usize;
+    while start < samples.len() {
+        let end = (start + base_chunk).min(samples.len());
+        // Avoid leaving a tiny final tail shorter than the overlap pad.
+        if samples.len() - end < pad_in {
+            ranges.push((start, samples.len()));
+            break;
+        }
+        ranges.push((start, end));
+        start = end;
+    }
+    if ranges.len() < 2 {
+        return resample_single(samples, rate);
+    }
+
+    let parts: Result<Vec<Vec<f32>>> = ranges
+        .par_iter()
+        .map(|&(start_in, end_in)| {
+            let left_pad_in = start_in.min(pad_in);
+            let left_pad_out = (left_pad_in / step_in) * step_out;
+            let slice_start = start_in - left_pad_in;
+            let slice_end = (end_in + pad_in).min(samples.len());
+            let out = resample_single(&samples[slice_start..slice_end], rate)?;
+            if end_in < samples.len() {
+                let own_out = ((end_in - start_in) / step_in) * step_out;
+                if left_pad_out + own_out > out.len() {
+                    return Err("Audio resampler chunk truncated".into());
+                }
+                Ok(out[left_pad_out..left_pad_out + own_out].to_vec())
+            } else {
+                if left_pad_out > out.len() {
+                    return Err("Audio resampler tail truncated".into());
+                }
+                Ok(out[left_pad_out..].to_vec())
+            }
+        })
+        .collect();
+    let parts = parts?;
+    let total_len: usize = parts.iter().map(Vec::len).sum();
+    let mut merged = Vec::with_capacity(total_len);
+    for part in parts {
+        merged.extend_from_slice(&part);
+    }
+    Ok(merged)
 }
 
 pub(super) fn messages(
@@ -607,5 +688,35 @@ mod tests {
         assert_eq!(part["raw_index"], 0);
         assert!(part.get("data").is_none());
         assert_eq!(part["format"], "wav");
+    }
+
+    #[test]
+    fn parallel_resampling_matches_single_threaded_across_rates() {
+        for (rate, extra) in [
+            (48000usize, 17usize),
+            (44100usize, 137usize),
+            (8000usize, 3usize),
+        ] {
+            let len = rate * 6 + extra;
+            let pcm: Vec<f32> = (0..len)
+                .map(|i| {
+                    let t = i as f32 / rate as f32;
+                    0.35 * (std::f32::consts::TAU * 440.0 * t).sin()
+                        + 0.2 * (std::f32::consts::TAU * 2300.0 * t).cos()
+                })
+                .collect();
+            let reference = resample_single(&pcm, rate).unwrap();
+            let parallel = resample_to_16k(&pcm, rate).unwrap();
+            assert_eq!(parallel.len(), reference.len(), "rate={rate}");
+            let max_err = parallel
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_err < 1e-4,
+                "rate={rate} parallel overlap-save max_err={max_err}"
+            );
+        }
     }
 }

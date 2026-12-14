@@ -142,8 +142,10 @@ def build(b, *, prefix="qwen_rows", embed_buffer="Hidden", quantized=True):
         emit(
             s,
             "attention",
-            f"attention-{h}-{v['num_heads']}",
-            lambda: primitive(e.attention, h, v["num_heads"]),
+            f"attention-{h}-{v['num_heads']}-b64",
+            lambda: primitive(
+                e.attention, h, v["num_heads"], bm=64, bn=64, base2=True, full_row=True
+            ),
             dict(Q="VQ", K="VK", V="VV", Length="VLength", Y="VAttention"),
         )
         dense(s, "projection", h, h, "VAttention", "VProjection", p + ".attn.proj")

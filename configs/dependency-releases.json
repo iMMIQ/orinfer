@@ -3,9 +3,9 @@
   "minimum_age_days": 7,
   "files": {
     ".github/workflows/check.yml": "2393985d35585065a42c0d221f5b3c87d8c7ba4462e740fe97e50ffd52e6aaf6",
-    "Cargo.lock": "825e2d858d73d21220443e3a8f54b0194b52f6d25de5f0187e113c2930192abc",
+    "Cargo.lock": "a48a5e3e721b2f9676bc8b236bb76a5ff40cedad1edc51b0577c946297ff1a47",
     "Cargo.toml": "bbaa5ebd01dd13b539f50562646e6fdcd5f295b8c551e0dbe69ae3b710714f9f",
-    "crates/orinfer-api/Cargo.toml": "54108016dc7424864c37ece062d59decb3ef0fa3cd7d200c156357ab07cbd7f9",
+    "crates/orinfer-api/Cargo.toml": "930cb894a693eee4df15f0b575708fac5916a51194bc3fdaf3c7802c0bea86a0",
     "crates/orinfer-ascend/Cargo.toml": "f54ebffb272a6490138b286b023c5c6e2d7cf8437a5cd6fef1f62e42dd23e5d4",
     "crates/orinfer-cli/Cargo.toml": "9ec462457778adb10c3a67fcf0c3964864b1b1994161e8bfb5ef3d1808461344",
     "crates/orinfer-cuda/Cargo.toml": "51d170e9459b3d8310a4902bb12e5aad81742433140929bf01ab62ca52ec60a6",

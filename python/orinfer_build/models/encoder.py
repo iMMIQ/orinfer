@@ -361,6 +361,8 @@ class Projections:
         if not vision:
             options.update(bn=64, head_group=heads // kv_heads, stages=1, base2=True, full_row=True)
             bindings = dict(bindings, live_k=bindings["K"], live_v=bindings["V"])
+        else:
+            options.update(bm=64, bn=64, base2=True, full_row=True)
         self.emit(
             name,
             f"attention-{hidden}-{heads}-{kv_heads}-{causal}-{vision}-grouped",

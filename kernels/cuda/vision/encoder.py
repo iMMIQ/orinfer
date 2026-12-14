@@ -107,6 +107,7 @@ def layer_norm(
 ):
     padded = padded or 1 << (hidden - 1).bit_length()
     assert hidden <= padded
+    inv_hidden = 1.0 / hidden
     rows = T.dynamic("rows")
 
     @T.prim_func
@@ -121,19 +122,21 @@ def layer_norm(
             square = T.alloc_fragment((padded,), T.float32)
             mean = T.alloc_fragment((1,), T.float32)
             variance = T.alloc_fragment((1,), T.float32)
+            mu = T.alloc_var(T.float32)
+            rstd = T.alloc_var(T.float32)
             for i in T.Parallel(padded):
                 x[i] = T.if_then_else(i < hidden, T.cast(X[row, i], T.float32), 0)
             T.reduce_sum(x, mean, dim=0)
+            mu = mean[0] * inv_hidden
             for i in T.Parallel(padded):
-                square[i] = T.if_then_else(
-                    i < hidden, (x[i] - mean[0] / hidden) * (x[i] - mean[0] / hidden), 0
-                )
+                centered = x[i] - mu
+                x[i] = centered
+                square[i] = T.if_then_else(i < hidden, centered * centered, 0)
             T.reduce_sum(square, variance, dim=0)
+            rstd = T.rsqrt(variance[0] * inv_hidden + epsilon)
             for i in T.Parallel(padded):
                 if i < hidden:
-                    Y[row, i] = (x[i] - mean[0] / hidden) * T.rsqrt(
-                        variance[0] / hidden + epsilon
-                    ) * T.cast(W[i], T.float32) + T.cast(B[i], T.float32)
+                    Y[row, i] = x[i] * rstd * T.cast(W[i], T.float32) + T.cast(B[i], T.float32)
 
     return kernel
 
@@ -168,6 +171,7 @@ def position(
     fp32_interpolation: bool = False,
 ):
     rows = T.dynamic("rows")
+    block_cols = 256
 
     @T.prim_func
     def kernel(
@@ -177,7 +181,7 @@ def position(
         Length: T.Tensor((1,), T.int32),
         Y: T.Tensor((rows, hidden), dtype),
     ):
-        with T.Kernel(rows, threads=128) as row:
+        with T.Kernel(rows, T.ceildiv(hidden, block_cols), threads=128) as (row, block):
             if row < Length[0]:
                 h = (row // (merge * merge) // (Grid[1] // merge)) * merge + (
                     row % (merge * merge)
@@ -191,45 +195,53 @@ def position(
                 w1 = T.min(w0 + 1, grid_side - 1)
                 dh = hf - T.cast(h0, T.float32)
                 dw = wf - T.cast(w0, T.float32)
-                for j in T.Parallel(hidden):
-                    total = T.alloc_var(dtype)
-                    if fp32_interpolation:
-                        # Current Qwen4Exp interpolates the learned table in FP32,
-                        # then rounds once before the residual addition.
-                        total = (
-                            T.cast(W[h0 * grid_side + w0, j], T.float32) * (1 - dh) * (1 - dw)
-                            + T.cast(W[h0 * grid_side + w1, j], T.float32) * (1 - dh) * dw
-                            + T.cast(W[h1 * grid_side + w0, j], T.float32) * dh * (1 - dw)
-                            + T.cast(W[h1 * grid_side + w1, j], T.float32) * dh * dw
-                        )
-                    else:
-                        a = T.cast(
-                            T.cast(W[h0 * grid_side + w0, j], T.float32)
-                            * T.cast(T.cast((1 - dh) * (1 - dw), dtype), T.float32),
-                            dtype,
-                        )
-                        b = T.cast(
-                            T.cast(W[h0 * grid_side + w1, j], T.float32)
-                            * T.cast(T.cast((1 - dh) * dw, dtype), T.float32),
-                            dtype,
-                        )
-                        c = T.cast(
-                            T.cast(W[h1 * grid_side + w0, j], T.float32)
-                            * T.cast(T.cast(dh * (1 - dw), dtype), T.float32),
-                            dtype,
-                        )
-                        d = T.cast(
-                            T.cast(W[h1 * grid_side + w1, j], T.float32)
-                            * T.cast(T.cast(dh * dw, dtype), T.float32),
-                            dtype,
-                        )
-                        ab = T.cast(T.cast(a, T.float32) + T.cast(b, T.float32), dtype)
-                        abc = T.cast(T.cast(ab, T.float32) + T.cast(c, T.float32), dtype)
-                        total = T.cast(T.cast(abc, T.float32) + T.cast(d, T.float32), dtype)
-                    Y[row, j] = T.cast(X[row, j], T.float32) + T.cast(total, T.float32)
+                i00 = h0 * grid_side + w0
+                i01 = h0 * grid_side + w1
+                i10 = h1 * grid_side + w0
+                i11 = h1 * grid_side + w1
+                w00 = (
+                    (1 - dh) * (1 - dw)
+                    if fp32_interpolation
+                    else T.cast(T.cast((1 - dh) * (1 - dw), dtype), T.float32)
+                )
+                w01 = (
+                    (1 - dh) * dw
+                    if fp32_interpolation
+                    else T.cast(T.cast((1 - dh) * dw, dtype), T.float32)
+                )
+                w10 = (
+                    dh * (1 - dw)
+                    if fp32_interpolation
+                    else T.cast(T.cast(dh * (1 - dw), dtype), T.float32)
+                )
+                w11 = dh * dw if fp32_interpolation else T.cast(T.cast(dh * dw, dtype), T.float32)
+                for jj in T.Parallel(block_cols):
+                    j = block * block_cols + jj
+                    if j < hidden:
+                        total = T.alloc_var(dtype)
+                        if fp32_interpolation:
+                            # Current Qwen4Exp interpolates the learned table in FP32,
+                            # then rounds once before the residual addition.
+                            total = (
+                                T.cast(W[i00, j], T.float32) * w00
+                                + T.cast(W[i01, j], T.float32) * w01
+                                + T.cast(W[i10, j], T.float32) * w10
+                                + T.cast(W[i11, j], T.float32) * w11
+                            )
+                        else:
+                            a = T.cast(T.cast(W[i00, j], T.float32) * w00, dtype)
+                            b = T.cast(T.cast(W[i01, j], T.float32) * w01, dtype)
+                            c = T.cast(T.cast(W[i10, j], T.float32) * w10, dtype)
+                            d = T.cast(T.cast(W[i11, j], T.float32) * w11, dtype)
+                            ab = T.cast(T.cast(a, T.float32) + T.cast(b, T.float32), dtype)
+                            abc = T.cast(T.cast(ab, T.float32) + T.cast(c, T.float32), dtype)
+                            total = T.cast(T.cast(abc, T.float32) + T.cast(d, T.float32), dtype)
+                        Y[row, j] = T.cast(X[row, j], T.float32) + T.cast(total, T.float32)
             else:
-                for j in T.Parallel(hidden):
-                    Y[row, j] = 0
+                for jj in T.Parallel(block_cols):
+                    j = block * block_cols + jj
+                    if j < hidden:
+                        Y[row, j] = 0
 
     return kernel
 
@@ -240,6 +252,7 @@ def qkv_rope(hidden: int = 1152, heads: int = 16, merge: int = 2, dtype: str = "
     half = dim // 2
     quarter = dim // 4
     assert dim % 4 == 0
+    log2_base = -math.log2(10000.0) / quarter
     rows = T.dynamic("rows")
 
     @T.prim_func
@@ -251,20 +264,26 @@ def qkv_rope(hidden: int = 1152, heads: int = 16, merge: int = 2, dtype: str = "
         K: T.Tensor((rows, hidden), dtype),
         V: T.Tensor((rows, hidden), dtype),
     ):
-        with T.Kernel(rows, heads, threads=128) as (row, head):
-            h = (row // (merge * merge) // (Grid[1] // merge)) * merge + (
-                row % (merge * merge)
-            ) // merge
-            w = (row // (merge * merge) % (Grid[1] // merge)) * merge + row % merge
-            for j in T.Parallel(dim):
-                if row < Length[0]:
-                    idx = j % half
+        with T.Kernel(rows, threads=128) as row:
+            cos_s = T.alloc_shared((half,), T.float32)
+            sin_s = T.alloc_shared((half,), T.float32)
+            if row < Length[0]:
+                h = (row // (merge * merge) // (Grid[1] // merge)) * merge + (
+                    row % (merge * merge)
+                ) // merge
+                w = (row // (merge * merge) % (Grid[1] // merge)) * merge + row % merge
+                for idx in T.Parallel(half):
                     pos = T.if_then_else(idx < quarter, h, w)
-                    angle = T.cast(pos, T.float32) * T.pow(
-                        10000.0, -T.cast(idx % quarter, T.float32) / quarter
+                    angle = T.cast(pos, T.float32) * T.exp2(
+                        log2_base * T.cast(idx % quarter, T.float32)
                     )
-                    cosine = T.cos(angle)
-                    sine = T.sin(angle)
+                    cos_s[idx] = T.cos(angle)
+                    sin_s[idx] = T.sin(angle)
+                T.sync_threads()
+                for head, j in T.Parallel(heads, dim):
+                    idx = j % half
+                    cosine = cos_s[idx]
+                    sine = sin_s[idx]
                     partner = T.if_then_else(j < half, j + half, j - half)
                     sign = T.if_then_else(j < half, -1.0, 1.0)
                     Q[row, head * dim + j] = (
@@ -276,7 +295,8 @@ def qkv_rope(hidden: int = 1152, heads: int = 16, merge: int = 2, dtype: str = "
                         + sign * T.cast(X[row, hidden + head * dim + partner], T.float32) * sine
                     )
                     V[row, head * dim + j] = X[row, 2 * hidden + head * dim + j]
-                else:
+            else:
+                for head, j in T.Parallel(heads, dim):
                     Q[row, head * dim + j] = 0
                     K[row, head * dim + j] = 0
                     V[row, head * dim + j] = 0
@@ -319,6 +339,7 @@ def attention(
     query_rows = bm * head_stride
     policy = T.GemmWarpPolicy.FullRow if full_row else T.GemmWarpPolicy.Square
     padded = ((dim + 15) // 16) * 16
+    scale = math.sqrt(1.0 / dim) * (1.4426950408889634 if base2 else 1.0)
     rows = T.dynamic("rows")
     length_count = T.ceildiv(rows, window) if windowed_lengths else 1
 
@@ -358,6 +379,7 @@ def attention(
             denom = T.alloc_fragment((query_rows,), T.float32)
             correction = T.alloc_fragment((query_rows,), T.float32)
             rowsum = T.alloc_fragment((query_rows,), T.float32)
+            inv_denom = T.alloc_fragment((query_rows,), T.float32)
             T.fill(maximum, -1e30)
             T.clear(denom)
             T.clear(out)
@@ -416,7 +438,7 @@ def attention(
                     score[i, j] = T.if_then_else(
                         base + kb * bn + j < end
                         and (not causal or base + kb * bn + j <= query + i // head_stride),
-                        score[i, j] * math.sqrt(1.0 / dim),
+                        score[i, j] * scale,
                         -1e30,
                     )
                 T.reduce_max(score, maximum, dim=1, clear=False)
@@ -425,7 +447,7 @@ def attention(
                         base + kb * bn + j < end
                         and (not causal or base + kb * bn + j <= query + i // head_stride),
                         (
-                            T.exp2((score[i, j] - maximum[i]) * 1.4426950408889634)
+                            T.exp2(score[i, j] - maximum[i])
                             if base2
                             else T.exp(score[i, j] - maximum[i])
                         ),
@@ -435,7 +457,7 @@ def attention(
                 T.reduce_sum(score, rowsum, dim=1)
                 for i in T.Parallel(query_rows):
                     correction[i] = (
-                        T.exp2((previous[i] - maximum[i]) * 1.4426950408889634)
+                        T.exp2(previous[i] - maximum[i])
                         if base2
                         else T.exp(previous[i] - maximum[i])
                     )
@@ -443,6 +465,8 @@ def attention(
                 for i, d in T.Parallel(query_rows, padded):
                     out[i, d] *= correction[i]
                 T.gemm(p, v, out, policy=policy)
+            for i in T.Parallel(query_rows):
+                inv_denom[i] = 1.0 / T.max(denom[i], 1e-30)
             for i, d in T.Parallel(query_rows, padded):
                 token = query + i // head_stride
                 head = work_head * head_group + i % head_stride
@@ -453,7 +477,7 @@ def attention(
                     and i % head_stride < head_group
                 ):
                     Y[token, head * dim + d] = T.if_then_else(
-                        token < end, out[i, d] / T.max(denom[i], 1e-30), 0
+                        token < end, out[i, d] * inv_denom[i], 0
                     )
 
     return kernel

@@ -153,8 +153,18 @@ def build(b):
         )
         emit(
             s + "attention",
-            "window-attention-104-packed",
-            lambda: primitive(common.attention, 1024, 16, window=104, windowed_lengths=True),
+            "window-attention-104-packed-b64",
+            lambda: primitive(
+                common.attention,
+                1024,
+                16,
+                bm=64,
+                bn=64,
+                window=104,
+                windowed_lengths=True,
+                base2=True,
+                full_row=True,
+            ),
             dict(Q="AudioQ", K="AudioK", V="AudioV", Length="AudioLength", Y="AudioAttention"),
         )
         dense(s + "out", 1024, 1024, "AudioAttention", "AudioProjection", p + ".self_attn.out_proj")

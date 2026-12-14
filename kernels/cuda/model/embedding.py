@@ -227,6 +227,9 @@ def overlay(capacity, hidden, features, dynamic_rows=True):
 def vision_rope(capacity, hidden=1024, heads=16, dynamic_rows=True):
     m = row_count(capacity, dynamic_rows)
     dim = hidden // heads
+    half = dim // 2
+    quarter = dim // 4
+    log2_base = -13.287712379549449 / dim
 
     @T.prim_func
     def main(
@@ -236,22 +239,29 @@ def vision_rope(capacity, hidden=1024, heads=16, dynamic_rows=True):
         K: T.Tensor((m, hidden), T.float16),
         V: T.Tensor((m, hidden), T.float16),
     ):
-        with T.Kernel(m, heads, threads=128) as (row, head):
-            for d in T.Parallel(dim):
-                freq = d % (dim // 2)
-                axis = T.if_then_else(freq < dim // 4, row // Grid[1], row % Grid[1])
-                exponent = T.if_then_else(freq < dim // 4, 4 * freq, 4 * (freq - dim // 4) + 2)
-                angle = T.cast(axis, T.float32) * T.exp(
-                    -9.210340371976184 * T.cast(exponent, T.float32) / dim
-                )
-                cos = T.cast(T.cos(angle), T.float16)
-                sin = T.cast(T.sin(angle), T.float16)
-                other = (d + dim // 2) % dim
+        with T.Kernel(m, threads=128) as row:
+            cos_s = T.alloc_shared((half,), T.float16)
+            sin_s = T.alloc_shared((half,), T.float16)
+            gw = Grid[1]
+            r_y = row // gw
+            r_x = row % gw
+            for freq in T.Parallel(half):
+                axis = T.if_then_else(freq < quarter, r_y, r_x)
+                exponent = T.if_then_else(freq < quarter, 4 * freq, 4 * (freq - quarter) + 2)
+                angle = T.cast(axis, T.float32) * T.exp2(log2_base * T.cast(exponent, T.float32))
+                cos_s[freq] = T.cast(T.cos(angle), T.float16)
+                sin_s[freq] = T.cast(T.sin(angle), T.float16)
+            T.sync_threads()
+            for head, d in T.Parallel(heads, dim):
+                freq = d % half
+                cos = cos_s[freq]
+                sin = sin_s[freq]
+                other = (d + half) % dim
                 for part in T.unroll(2):
                     a = T.cast(X[row, part * hidden + head * dim + d] * cos, T.float16)
                     b = T.cast(
                         X[row, part * hidden + head * dim + other]
-                        * T.if_then_else(d < dim // 2, -sin, sin),
+                        * T.if_then_else(d < half, -sin, sin),
                         T.float16,
                     )
                     value = T.cast(T.cast(a, T.float32) + T.cast(b, T.float32), T.float16)

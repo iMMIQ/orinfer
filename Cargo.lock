@@ -1756,6 +1756,7 @@ dependencies = [
  "minijinja-contrib",
  "multer",
  "orinfer-engine",
+ "rayon",
  "reqwest",
  "rubato",
  "serde",

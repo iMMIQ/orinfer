@@ -1,7 +1,8 @@
 //! Embeddings protocol, retrieval prefixes, and Pixtral image preparation.
-use crate::server::{decode_rgb, load_source as load_image};
+use crate::server::{decode_rgb, load_source as load_image, resize_rgb8_catmull_rom};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use orinfer_engine::{embedding::Model, execution::LoadOptions, vision::ImageInput};
+use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -191,12 +192,8 @@ fn preprocess(bytes: &[u8], max_patches: usize) -> Result<ImageInput> {
     if gh * gw > max_patches {
         return Err("Image exceeds compiled embedding patch capacity".into());
     }
-    let resized = image::imageops::resize(
-        &rgb,
-        w as u32,
-        h as u32,
-        image::imageops::FilterType::CatmullRom,
-    );
+    let resized =
+        resize_rgb8_catmull_rom(rgb.as_raw(), rgb.width(), rgb.height(), w as u32, h as u32);
     let mean = [0.48145466f32, 0.4578275, 0.40821073];
     let std = [0.26862954f32, 0.261_302_6, 0.275_777_1];
     let inv_scale = [
@@ -207,21 +204,54 @@ fn preprocess(bytes: &[u8], max_patches: usize) -> Result<ImageInput> {
     let bias = [-mean[0] / std[0], -mean[1] / std[1], -mean[2] / std[2]];
     let raw = resized.as_raw();
     let row_stride = w * 3;
-    let mut pixels = Vec::with_capacity(gh * gw * 588);
-    for py in 0..gh {
+    let mut pixels = vec![0.0_f32; gh * gw * 588];
+    let pack_patch_row = |py: usize, row_patches: &mut [f32]| {
         let base_y = py * 14;
-        for px in 0..gw {
+        for (px, patch_out) in row_patches.as_chunks_mut::<588>().0.iter_mut().enumerate() {
             let base_x = px * 14 * 3;
-            for c in 0..3 {
-                let s = inv_scale[c];
-                let b = bias[c];
-                for y in 0..14 {
-                    let row = (base_y + y) * row_stride + base_x + c;
-                    for x in 0..14 {
-                        pixels.push(raw[row + x * 3] as f32 * s + b);
+            let (ch0, rest) = patch_out.split_at_mut(196);
+            let (ch1, ch2) = rest.split_at_mut(196);
+            for y in 0..14 {
+                let row = (base_y + y) * row_stride + base_x;
+                let dst = y * 14;
+                #[cfg(target_arch = "aarch64")]
+                // SAFETY: `row + 8 * 3 <= raw.len()` and `dst + 8 <= 196` for 8 pixels;
+                // remaining 6 pixels are handled in the scalar tail below.
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let rgb8 = vld3_u8(raw.as_ptr().add(row));
+                    for (plane, (c_out, (&s, &b))) in [rgb8.0, rgb8.1, rgb8.2].into_iter().zip([
+                        (&mut ch0[dst..], (&inv_scale[0], &bias[0])),
+                        (&mut ch1[dst..], (&inv_scale[1], &bias[1])),
+                        (&mut ch2[dst..], (&inv_scale[2], &bias[2])),
+                    ]) {
+                        let u16v = vmovl_u8(plane);
+                        let f0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16v)));
+                        let f1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16v)));
+                        let vs = vdupq_n_f32(s);
+                        let vb = vdupq_n_f32(b);
+                        vst1q_f32(c_out.as_mut_ptr(), vfmaq_f32(vb, f0, vs));
+                        vst1q_f32(c_out.as_mut_ptr().add(4), vfmaq_f32(vb, f1, vs));
                     }
                 }
+                let start_x = if cfg!(target_arch = "aarch64") { 8 } else { 0 };
+                for x in start_x..14 {
+                    let p = row + x * 3;
+                    ch0[dst + x] = raw[p] as f32 * inv_scale[0] + bias[0];
+                    ch1[dst + x] = raw[p + 1] as f32 * inv_scale[1] + bias[1];
+                    ch2[dst + x] = raw[p + 2] as f32 * inv_scale[2] + bias[2];
+                }
             }
+        }
+    };
+    if gh * gw >= 256 {
+        pixels
+            .par_chunks_exact_mut(gw * 588)
+            .enumerate()
+            .for_each(|(py, row_patches)| pack_patch_row(py, row_patches));
+    } else {
+        for (py, row_patches) in pixels.chunks_exact_mut(gw * 588).enumerate() {
+            pack_patch_row(py, row_patches);
         }
     }
     Ok(ImageInput {
