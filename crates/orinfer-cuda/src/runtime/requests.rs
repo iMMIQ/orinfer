@@ -533,10 +533,20 @@ impl ModelRuntime {
             // reservations. Keep useful prefixes until active work completes.
             return self.defer_memory_admission(needed, fixed, prospective, future, workspace);
         }
-        while self.admission_free_bytes()? < needed {
-            if !self.evict_prefix(None)? {
-                return self.defer_memory_admission(needed, fixed, prospective, future, workspace);
+        struct PrefixAdmissionPressure<'a>(&'a mut ModelRuntime);
+        impl crate::backend::pressure::Pressure<usize> for PrefixAdmissionPressure<'_> {
+            fn fits(&mut self, requirement: usize) -> Result<bool> {
+                Ok(self.0.admission_free_bytes()? >= requirement)
             }
+            fn evict_prefix(&mut self) -> Result<bool> {
+                self.0.evict_prefix(None)
+            }
+            fn evict_program(&mut self) -> Result<bool> {
+                Ok(false)
+            }
+        }
+        if !crate::backend::pressure::ensure_budget(&mut PrefixAdmissionPressure(self), needed)? {
+            return self.defer_memory_admission(needed, fixed, prospective, future, workspace);
         }
         self.trim_request_cache(options, fixed + prospective, context, sampling)?;
         self.idle_admission_since = None;

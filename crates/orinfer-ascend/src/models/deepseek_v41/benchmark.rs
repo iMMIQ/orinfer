@@ -100,7 +100,9 @@ pub fn run(
     if inputs.cases.is_empty()
         || inputs.cases.iter().any(|c| {
             c.tokens.is_empty()
-                || c.tokens.iter().any(|&t| t >= 129280)
+                || c.tokens
+                    .iter()
+                    .any(|&t| t as usize >= super::CONSTRAINTS.vocab)
                 || c.output_tokens.unwrap_or(output_tokens) < 2
                 || c.repeats.unwrap_or(repeats) == 0
                 || c.prefill_chunk_tokens

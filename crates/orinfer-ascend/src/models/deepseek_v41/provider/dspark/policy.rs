@@ -1,5 +1,8 @@
 //! Shared batch cost and request-local, causal confidence budgets.
-use crate::{artifact::Result, mtp::adaptive};
+use crate::{
+    artifact::Result,
+    mtp::adaptive::{self, ConfidenceCalibration, ForecastError, ema_update as update},
+};
 use std::collections::BTreeMap;
 #[path = "cost.rs"]
 mod cost;
@@ -11,73 +14,12 @@ pub(in crate::models::deepseek_v41::provider) struct Feedback {
     blocks: BTreeMap<usize, History>,
 }
 #[derive(Default)]
-struct ConfidenceCalibration {
-    bias: [f64; crate::execution::MAX_MTP_DRAFTS],
-    errors: [ForecastError; crate::execution::MAX_MTP_DRAFTS],
-    samples: [usize; crate::execution::MAX_MTP_DRAFTS],
-    acceptance: adaptive::Acceptance,
-}
-impl ConfidenceCalibration {
-    fn observe_same_round(&mut self, confidence: &[f64], proposed: usize, accepted: usize) {
-        for (i, &prediction) in confidence
-            .iter()
-            .take(
-                proposed
-                    .min(accepted.saturating_add(1))
-                    .min(self.bias.len()),
-            )
-            .enumerate()
-        {
-            if (0. ..=1.).contains(&prediction) {
-                let label = f64::from(i < accepted);
-                let actual = self.acceptance.rate(i, 0.7);
-                let calibrated = (prediction + self.bias[i]).clamp(0., 1.);
-                self.errors[i].observe(calibrated, actual, label);
-                self.bias[i] = adaptive::ema(self.bias[i], label - prediction);
-                self.samples[i] = self.samples[i].saturating_add(1);
-            }
-        }
-        self.acceptance.observe(proposed, accepted);
-    }
-    fn calibrated(&self, position: usize, prediction: f64, actual: f64) -> Option<f64> {
-        if !(0. ..=1.).contains(&prediction) || position >= self.bias.len() {
-            return None;
-        }
-        let error = self.errors[position];
-        if self.samples[position] < 4 || !error.useful() {
-            return None;
-        }
-        let calibrated = (prediction + self.bias[position]).clamp(0., 1.);
-        if error.head <= error.history * 0.92 {
-            Some(calibrated)
-        } else {
-            Some((0.25 * actual + 0.75 * calibrated).clamp(0., 1.))
-        }
-    }
-}
-#[derive(Default)]
 struct History {
     previous: Vec<f64>,
     bias: [f64; crate::execution::MAX_MTP_DRAFTS],
     errors: [ForecastError; crate::execution::MAX_MTP_DRAFTS],
     acceptance: adaptive::Acceptance,
     current: ConfidenceCalibration,
-}
-#[derive(Clone, Copy, Default)]
-struct ForecastError {
-    head: f64,
-    history: f64,
-    observed: bool,
-}
-impl ForecastError {
-    fn observe(&mut self, head: f64, history: f64, label: f64) {
-        update(&mut self.head, (head - label).powi(2), self.observed);
-        update(&mut self.history, (history - label).powi(2), self.observed);
-        self.observed = true;
-    }
-    fn useful(self) -> bool {
-        self.observed && self.head < self.history
-    }
 }
 impl Feedback {
     pub fn progress(&self, depth: usize, block: usize) -> f64 {
@@ -282,13 +224,6 @@ impl From<[f64; 4]> for Costs {
             wall_s: None,
         }
     }
-}
-fn update(old: &mut f64, sample: f64, initialized: bool) {
-    *old = if initialized {
-        adaptive::ema(*old, sample)
-    } else {
-        sample
-    };
 }
 fn retain_profitable_prefixes(candidates: &mut Vec<adaptive::Candidate>) {
     let mut incumbents = BTreeMap::<usize, f64>::new();

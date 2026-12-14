@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-pub(super) fn start<T: Send + Sync + 'static>(
+pub fn start<T: Send + Sync + 'static>(
     shared: Arc<OnceLock<Result<Arc<T>>>>,
 ) -> Option<JoinHandle<()>> {
     match thread::Builder::new()

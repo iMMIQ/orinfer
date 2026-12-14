@@ -1,5 +1,4 @@
 //! Fail-closed, ordered replies with an owner-thread wakeup and one deadline.
-use super::{Command, Reply};
 use crate::{artifact::Result, error::EngineError};
 use std::{
     cell::{Cell, RefCell},
@@ -8,9 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-type Response = std::result::Result<Reply, EngineError>;
-type Envelope = std::result::Result<(Reply, bool), EngineError>;
-pub(super) fn command_timeout(raw: Option<&str>) -> Result<Duration> {
+pub type Response<R> = std::result::Result<R, EngineError>;
+pub type Envelope<R> = std::result::Result<(R, bool), EngineError>;
+
+pub fn command_timeout(raw: Option<&str>) -> Result<Duration> {
     let millis = raw
         .unwrap_or("30000")
         .parse::<u64>()
@@ -19,7 +19,8 @@ pub(super) fn command_timeout(raw: Option<&str>) -> Result<Duration> {
         .ok_or("ORINFER_A2_COMMAND_TIMEOUT_MS must be within 1..1800000")?;
     Ok(Duration::from_millis(millis))
 }
-pub(super) fn heavy_command_timeout(raw: Option<&str>, base: Duration) -> Result<Duration> {
+
+pub fn heavy_command_timeout(raw: Option<&str>, base: Duration) -> Result<Duration> {
     if let Some(raw) = raw {
         let millis = raw
             .parse::<u64>()
@@ -32,24 +33,30 @@ pub(super) fn heavy_command_timeout(raw: Option<&str>, base: Duration) -> Result
         .saturating_mul(4)
         .clamp(Duration::from_secs(120), Duration::from_secs(1800)))
 }
-pub(super) struct Peer {
-    pub send: mpsc::Sender<Command>,
-    pub receive: mpsc::Receiver<Envelope>,
+
+pub struct Peer<C, R> {
+    pub send: mpsc::Sender<C>,
+    pub receive: mpsc::Receiver<Envelope<R>>,
 }
-pub(super) struct Replies {
-    send: Option<mpsc::Sender<Envelope>>,
+
+pub struct Replies<R> {
+    send: Option<mpsc::Sender<Envelope<R>>>,
     owner: Thread,
 }
-impl Replies {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn send(&self, value: Response) -> std::result::Result<(), mpsc::SendError<Envelope>> {
+
+impl<R> Replies<R> {
+    pub fn send(
+        &self,
+        value: Response<R>,
+    ) -> std::result::Result<(), mpsc::SendError<Envelope<R>>> {
         self.send_evicted(value, false)
     }
+
     pub fn send_evicted(
         &self,
-        value: Response,
+        value: Response<R>,
         programs_evicted: bool,
-    ) -> std::result::Result<(), mpsc::SendError<Envelope>> {
+    ) -> std::result::Result<(), mpsc::SendError<Envelope<R>>> {
         let result = self
             .send
             .as_ref()
@@ -59,7 +66,8 @@ impl Replies {
         result
     }
 }
-impl Drop for Replies {
+
+impl<R> Drop for Replies<R> {
     fn drop(&mut self) {
         // A panic/disconnect must also wake the owner waiting on another rank.
         // Disconnect before waking: otherwise the owner can observe Empty and
@@ -68,7 +76,8 @@ impl Drop for Replies {
         self.owner.unpark();
     }
 }
-pub(super) fn reply_channel() -> (Replies, mpsc::Receiver<Envelope>) {
+
+pub fn reply_channel<R>() -> (Replies<R>, mpsc::Receiver<Envelope<R>>) {
     let (send, receive) = mpsc::channel();
     (
         Replies {
@@ -78,15 +87,16 @@ pub(super) fn reply_channel() -> (Replies, mpsc::Receiver<Envelope>) {
         receive,
     )
 }
-pub(super) struct Transport {
-    peers: Vec<Peer>,
+
+pub struct Transport<C, R> {
+    peers: Vec<Peer<C, R>>,
     failure: RefCell<Option<EngineError>>,
     programs_evicted: Cell<bool>,
     timeout: Duration,
     heavy_timeout: Duration,
 }
-impl Transport {
-    #[cfg(test)]
+
+impl<C: Clone, R> Transport<C, R> {
     pub fn new(timeout: Duration) -> Self {
         Self::with_heavy_timeout(
             timeout,
@@ -95,6 +105,7 @@ impl Transport {
                 .clamp(timeout, Duration::from_secs(1800)),
         )
     }
+
     pub fn with_heavy_timeout(timeout: Duration, heavy_timeout: Duration) -> Self {
         Self {
             peers: vec![],
@@ -104,26 +115,33 @@ impl Transport {
             heavy_timeout: heavy_timeout.max(timeout),
         }
     }
+
     pub fn take_programs_evicted(&self) -> bool {
         self.programs_evicted.replace(false)
     }
+
     pub fn has_failed(&self) -> bool {
         self.failure.borrow().is_some()
     }
-    pub fn push(&mut self, peer: Peer) {
+
+    pub fn push(&mut self, peer: Peer<C, R>) {
         self.peers.push(peer);
     }
-    pub fn iter(&self) -> std::slice::Iter<'_, Peer> {
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Peer<C, R>> {
         self.peers.iter()
     }
+
     fn fail(&self, error: EngineError) -> String {
         let mut failure = self.failure.borrow_mut();
         crate::error::forward(failure.get_or_insert(error).clone())
     }
+
     fn broken(&self, message: String) -> String {
         self.fail(EngineError::take(message, true))
     }
-    pub fn send(&self, command: Command) -> Result<()> {
+
+    pub fn send(&self, command: C) -> Result<()> {
         if let Some(error) = self.failure.borrow().as_ref() {
             return Err(crate::error::forward(error.clone()));
         }
@@ -134,18 +152,22 @@ impl Transport {
         }
         Ok(())
     }
-    pub fn exchange(&self, command: Command) -> Result<Vec<Reply>> {
+
+    pub fn exchange(&self, command: C) -> Result<Vec<R>> {
         self.send(command)?;
         self.receive(self.timeout)
     }
-    pub fn exchange_heavy(&self, command: Command) -> Result<Vec<Reply>> {
+
+    pub fn exchange_heavy(&self, command: C) -> Result<Vec<R>> {
         self.send(command)?;
         self.receive(self.heavy_timeout)
     }
-    pub fn collect(&self) -> Result<Vec<Reply>> {
+
+    pub fn collect(&self) -> Result<Vec<R>> {
         self.receive(self.timeout)
     }
-    pub fn receive(&self, timeout: Duration) -> Result<Vec<Reply>> {
+
+    pub fn receive(&self, timeout: Duration) -> Result<Vec<R>> {
         if let Some(error) = self.failure.borrow().as_ref() {
             return Err(crate::error::forward(error.clone()));
         }
@@ -194,6 +216,18 @@ mod tests {
     use super::*;
     use crate::error::ErrorKind;
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum TestCmd {
+        Reclaim,
+        Reset,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum TestReply {
+        Capacity(bool),
+        Ready,
+    }
+
     #[test]
     fn command_deadline_is_bounded_and_configurable() {
         assert_eq!(command_timeout(None).unwrap(), Duration::from_secs(30));
@@ -223,20 +257,15 @@ mod tests {
     fn later_rank_failure_wakes_owner_preserves_device_code_and_retires_team() {
         for code in [507015, 207001] {
             thread::scope(|scope| {
-                let mut transport = Transport::new(Duration::from_secs(2));
+                let mut transport = Transport::<TestCmd, TestReply>::new(Duration::from_secs(2));
                 let (release, gate) = mpsc::channel();
                 let (send, commands) = mpsc::channel();
                 let (reply, receive) = reply_channel();
                 transport.push(Peer { send, receive });
                 let delayed = scope.spawn(move || {
-                    assert!(matches!(
-                        commands.recv().unwrap(),
-                        Command::Reclaim {
-                            for_admission: false
-                        }
-                    ));
+                    assert_eq!(commands.recv().unwrap(), TestCmd::Reclaim);
                     gate.recv_timeout(Duration::from_secs(5)).unwrap();
-                    reply.send(Ok(Reply::Capacity(true))).unwrap();
+                    reply.send(Ok(TestReply::Capacity(true))).unwrap();
                     assert!(matches!(
                         commands.try_recv(),
                         Err(mpsc::TryRecvError::Empty)
@@ -246,27 +275,17 @@ mod tests {
                 let (reply, receive) = reply_channel();
                 transport.push(Peer { send, receive });
                 scope.spawn(move || {
-                    assert!(matches!(
-                        commands.recv().unwrap(),
-                        Command::Reclaim {
-                            for_admission: false
-                        }
-                    ));
+                    assert_eq!(commands.recv().unwrap(), TestCmd::Reclaim);
                     crate::error::record_ascend(code);
                     reply
                         .send(Err(EngineError::take("rank failure".into(), true)))
                         .unwrap();
                 });
-                let message = transport
-                    .exchange(Command::Reclaim {
-                        for_admission: false,
-                    })
-                    .err()
-                    .unwrap();
+                let message = transport.exchange(TestCmd::Reclaim).err().unwrap();
                 let error = EngineError::take(message, false);
                 assert_eq!(error.ascend_code, Some(code));
                 assert!(error.is_fatal());
-                assert!(transport.exchange(Command::Reset(vec![0])).is_err());
+                assert!(transport.exchange(TestCmd::Reset).is_err());
                 assert!(EngineError::take("retired".into(), false).is_fatal());
                 release.send(()).unwrap();
                 delayed.join().unwrap();
@@ -276,32 +295,16 @@ mod tests {
 
     #[test]
     fn expired_reply_deadline_discards_late_replies_and_never_resends() {
-        let mut transport = Transport::new(Duration::from_millis(2));
+        let mut transport = Transport::<TestCmd, TestReply>::new(Duration::from_millis(2));
         let (send, commands) = mpsc::channel();
         let (reply, receive) = reply_channel();
         transport.push(Peer { send, receive });
-        let error = transport
-            .exchange(Command::Reclaim {
-                for_admission: false,
-            })
-            .err()
-            .unwrap();
+        let error = transport.exchange(TestCmd::Reclaim).err().unwrap();
         assert_eq!(EngineError::take(error, false).kind, ErrorKind::Invariant);
-        reply.send(Ok(Reply::Capacity(true))).unwrap();
-        assert!(
-            transport
-                .exchange(Command::Reclaim {
-                    for_admission: false
-                })
-                .is_err()
-        );
+        reply.send(Ok(TestReply::Capacity(true))).unwrap();
+        assert!(transport.exchange(TestCmd::Reclaim).is_err());
         assert!(EngineError::take("retired".into(), false).is_fatal());
-        assert!(matches!(
-            commands.try_recv().unwrap(),
-            Command::Reclaim {
-                for_admission: false
-            }
-        ));
+        assert_eq!(commands.try_recv().unwrap(), TestCmd::Reclaim);
         assert!(matches!(
             commands.try_recv(),
             Err(mpsc::TryRecvError::Empty)
@@ -311,7 +314,7 @@ mod tests {
     #[test]
     fn panic_on_a_later_rank_is_fatal_even_while_an_earlier_rank_is_pending() {
         thread::scope(|scope| {
-            let mut transport = Transport::new(Duration::from_secs(2));
+            let mut transport = Transport::<TestCmd, TestReply>::new(Duration::from_secs(2));
             let (send, _commands) = mpsc::channel();
             let (_reply, receive) = reply_channel();
             transport.push(Peer { send, receive });
@@ -323,12 +326,7 @@ mod tests {
                 commands.recv().unwrap();
                 panic!("rank panic");
             });
-            let error = transport
-                .exchange(Command::Reclaim {
-                    for_admission: false,
-                })
-                .err()
-                .unwrap();
+            let error = transport.exchange(TestCmd::Reclaim).err().unwrap();
             assert!(error.contains("rank 1"));
             assert!(EngineError::take(error, false).is_fatal());
             assert!(worker.join().is_err());
@@ -338,22 +336,22 @@ mod tests {
     #[test]
     fn worker_program_eviction_flag_propagates_across_ranks_until_consumed() {
         std::thread::scope(|scope| {
-            let mut transport = Transport::new(Duration::from_secs(2));
+            let mut transport = Transport::<TestCmd, TestReply>::new(Duration::from_secs(2));
             for evicted in [false, true] {
                 let (send, commands) = mpsc::channel();
                 let (reply, receive) = reply_channel();
                 transport.push(Peer { send, receive });
                 scope.spawn(move || {
-                    assert!(matches!(commands.recv().unwrap(), Command::Reset(_)));
-                    reply.send_evicted(Ok(Reply::Ready), evicted).unwrap();
-                    assert!(matches!(commands.recv().unwrap(), Command::Reset(_)));
-                    reply.send_evicted(Ok(Reply::Ready), false).unwrap();
+                    assert_eq!(commands.recv().unwrap(), TestCmd::Reset);
+                    reply.send_evicted(Ok(TestReply::Ready), evicted).unwrap();
+                    assert_eq!(commands.recv().unwrap(), TestCmd::Reset);
+                    reply.send_evicted(Ok(TestReply::Ready), false).unwrap();
                 });
             }
             assert!(!transport.take_programs_evicted());
-            transport.exchange(Command::Reset(vec![])).unwrap();
+            transport.exchange(TestCmd::Reset).unwrap();
             // Flag stays sticky across subsequent clean replies until consumed.
-            transport.exchange(Command::Reset(vec![])).unwrap();
+            transport.exchange(TestCmd::Reset).unwrap();
             assert!(transport.take_programs_evicted());
             assert!(!transport.take_programs_evicted());
         });

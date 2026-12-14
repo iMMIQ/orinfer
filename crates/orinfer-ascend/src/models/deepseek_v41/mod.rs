@@ -1,5 +1,4 @@
 //! Shared native A2 contracts and execution for serving and diagnostic requests.
-mod affinity;
 mod batch;
 mod batch_benchmark;
 mod benchmark;
@@ -21,6 +20,10 @@ mod team;
 pub mod validation;
 pub mod vision;
 mod weights;
+
+use crate::team::affinity;
+pub(super) const CONSTRAINTS: crate::executor::constraints::ModelConstraints =
+    crate::executor::constraints::DSV41;
 
 use crate::backend::ascend::{
     hccl::{Communicator, Counts, Element, Exchange, RootInfo},

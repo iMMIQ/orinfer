@@ -1,63 +1,21 @@
 """Exact E8P arithmetic shared by row-major, K-major and cached-input schedules."""
 
+from pathlib import Path
+
 import tilelang.language as T
 from kernels.cuda.model.integer_core import rescale
 
-SOURCE = r"""
-// Parity toggles every nibble's low bit and the first coordinate's sign.
-// Fold both into one final XOR; PRMT then uses a constant source and does
-// not depend on the population count. Selector nibbles contain only 0..3.
-__device__ __forceinline__ unsigned nib_fast(unsigned c,unsigned b){unsigned pp=__popc(c&255u)&1u;unsigned sel=(c&0x33u)|((c&0xccu)<<6),r;asm("prmt.b32 %0, %1, 0, %2;":"=r"(r):"r"(0xeee00e00u),"r"(sel));return b^r^(pp*0x1111111fu);}
+COMPONENT_HEADERS = (
+    "kernels/cuda/include/sm87/e8p_mma.cuh",
+    "kernels/cuda/include/sm87/e8p_dense.cuh",
+)
 
-__device__ __forceinline__ unsigned nib_pair(const unsigned short* p){return *reinterpret_cast<const unsigned*>(p);}
-__device__ __forceinline__ void nib_store2(signed char* p,unsigned a,unsigned b){*reinterpret_cast<uint2*>(p)=make_uint2(a,b);}
+_INCLUDE_DIR = Path(__file__).resolve().parents[1] / "include" / "sm87"
 
-__device__ __forceinline__ void nib_mma_low(int* d,unsigned a0,unsigned a1,unsigned a2,unsigned a3,unsigned b0,unsigned b1) {
- asm volatile("mma.sync.aligned.m16n8k64.row.col.s32.s4.u4.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};" : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]) : "r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1));
-}
-__device__ __forceinline__ void nib_mma_high(int* d,unsigned a0,unsigned a1,unsigned a2,unsigned a3,unsigned b0,unsigned b1) {
- asm volatile("mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};" : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3]) : "r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1));
-}
-__device__ __forceinline__ void nib_ldm4(const signed char* p,unsigned* out) {unsigned a=__cvta_generic_to_shared(p);asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(out[0]),"=r"(out[1]),"=r"(out[2]),"=r"(out[3]) : "r"(a));}
-__device__ __forceinline__ void nib_ldm2(const signed char* p,unsigned* out) {unsigned a=__cvta_generic_to_shared(p);asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(out[0]),"=r"(out[1]) : "r"(a));}
-__device__ __forceinline__ void nib_store(signed char* p,unsigned x){*reinterpret_cast<unsigned*>(p)=x;}
-__device__ __forceinline__ int nib_sum(unsigned a,unsigned b){return __dp4a((int)a,0x01010101,__dp4a((int)b,0x01010101,0));}
-
-// Produce one K64 partial at a time. The caller folds it into the final
-// INT32 accumulator before reusing these four output registers.
-__device__ __forceinline__ void e8p_fold_low(int* d,unsigned a0,unsigned a1,unsigned a2,unsigned a3,unsigned b0,unsigned b1) {
- asm volatile("mma.sync.aligned.m16n8k64.row.col.s32.s4.u4.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};" : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]) : "r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1),"r"(0));
-}
-__device__ __forceinline__ void e8p_fold_high(int* d,unsigned a0,unsigned a1,unsigned a2,unsigned a3,unsigned b0,unsigned b1) {
- asm volatile("mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};" : "=r"(d[0]),"=r"(d[1]),"=r"(d[2]),"=r"(d[3]) : "r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1),"r"(0));
-}
-"""
-
+SOURCE = "\n" + (_INCLUDE_DIR / "e8p_mma.cuh").read_text()
 
 # Exact row sums and selector-to-nibble conversion for dense direct operands.
-DENSE_SOURCE = r"""
-__device__ __forceinline__ int direct_reduce4(int s) {
- s += __shfl_xor_sync(0xffffffff,s,1);
- return s + __shfl_xor_sync(0xffffffff,s,2);
-}
-__device__ __forceinline__ int direct_row_sum(int s,int row) {
- int v;
- asm volatile("shfl.sync.idx.b32 %0, %1, %2, 31, 0xffffffff;" : "=r"(v) : "r"(s), "r"(row*4));
- return v;
-}
-__device__ __forceinline__ unsigned direct_nibble_basis(unsigned s) {
- unsigned r=0;
- #pragma unroll
- for(unsigned i=0;i<8;i++) {
-  unsigned j=(i&4)|((i&1)<<1)|((i&2)>>1);
-  unsigned c=(s>>(4*j))&7;
-  int v=2*(c&3)+1;
-  if(c&4)v=-v;
-  r|=(unsigned(v)&15)<<(4*i);
- }
- return r;
-}
-"""
+DENSE_SOURCE = "\n" + (_INCLUDE_DIR / "e8p_dense.cuh").read_text()
 
 
 def low_plane(x, y):

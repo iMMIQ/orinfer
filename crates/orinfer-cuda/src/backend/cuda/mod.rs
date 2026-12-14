@@ -64,7 +64,7 @@ pub fn inspect() -> Result<super::Inventory> {
         check(sys::cuDeviceGetCount(&mut count), "CUDA device count")?;
     }
     let mut compatible = false;
-    if count > 0 && std::env::consts::ARCH == "aarch64" {
+    if count > 0 {
         let (mut device, mut major, mut minor) = (0, 0, 0);
         // SAFETY: Device zero is the current model provider's selected device.
         // These calls only query attributes into live scalar outputs.
@@ -87,7 +87,8 @@ pub fn inspect() -> Result<super::Inventory> {
                 "CUDA discovery SM minor",
             )?;
         }
-        compatible = [major, minor] == [8, 7];
+        compatible =
+            orinfer_model_sdk::device::Target::cuda_supported(std::env::consts::ARCH, major, minor);
     }
     Ok(super::Inventory {
         backend: orinfer_model_sdk::device::Backend::Cuda,

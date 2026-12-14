@@ -10,7 +10,7 @@ impl ModelRuntime {
         limit: usize,
         options: &crate::sampling::Options,
         cancelled: impl Fn() -> bool,
-        mut emit: impl FnMut(u32) -> bool,
+        emit: impl FnMut(u32) -> bool,
     ) -> Result<usize> {
         self.reap_abandoned()?;
         if !self.reserved_requests.is_empty() {
@@ -32,36 +32,13 @@ impl ModelRuntime {
             max_active: 1,
             ..Default::default()
         };
-        let mut delivered = 0;
-        let mut stopped = false;
-        let result = (|| {
-            while !request.is_finished() && !stopped {
-                if cancelled() {
-                    return Err("Request cancelled during generation".into());
-                }
-                let output = self.advance_requests(&mut [&mut request], &schedule)?;
-                for step in output {
-                    for token in step.tokens {
-                        delivered += 1;
-                        if !emit(token) {
-                            stopped = true;
-                            break;
-                        }
-                    }
-                }
-                if let Some(error) = request.failure() {
-                    return Err(error.to_owned());
-                }
-            }
-            if let Some(error) = request.failure() {
-                return Err(error.to_owned());
-            }
-            Ok(delivered)
-        })();
-        let cache = result.is_ok()
-            && request.failure().is_none()
-            && delivered == request.generated_tokens()
-            && !cancelled();
+        let result = crate::model::drive_generation(
+            &mut request,
+            &cancelled,
+            |request| self.advance_requests(&mut [request], &schedule),
+            emit,
+        );
+        let cache = result.as_ref().is_ok_and(|&(_, cache)| cache);
         let cleanup = self.finish_request(&mut request, cache);
         self.prefix_statistics = request.prefix_statistics().clone();
         self.speculation_statistics = self
@@ -70,7 +47,7 @@ impl ModelRuntime {
             .as_ref()
             .map(|_| request.speculation_statistics().clone());
         match (result, cleanup) {
-            (Ok(count), Ok(())) => Ok(count),
+            (Ok((count, _)), Ok(())) => Ok(count),
             (Err(e), _) | (_, Err(e)) => Err(e),
         }
     }

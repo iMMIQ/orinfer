@@ -4,21 +4,15 @@ Grouping and operand conversion are compile-time choices. Sequential group
 sums preserve HC's numerical boundary; no split-K or parallel sum is introduced.
 """
 
+from pathlib import Path
+
 import tilelang.language as T
 
+COMPONENT_HEADERS = ("kernels/cuda/include/sm87/bf16_round.cuh",)
 
-BF16_SOURCE = r"""
-__device__ __forceinline__ float orinfer_round_bf16(float x) {
-    unsigned short h;
-    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(h) : "f"(x));
-    return __uint_as_float(static_cast<unsigned>(h) << 16);
-}
-__device__ __forceinline__ void orinfer_store_bf16(void* p, float x) {
-    unsigned short h;
-    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(h) : "f"(x));
-    *static_cast<unsigned short*>(p) = h;
-}
-"""
+BF16_SOURCE = (
+    "\n" + (Path(__file__).resolve().parents[1] / "include" / "sm87" / "bf16_round.cuh").read_text()
+)
 
 
 def rounded_float(value, dtype):

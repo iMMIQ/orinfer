@@ -1,9 +1,13 @@
 //! Shared backend-neutral device accounting, KV cache, and inventory contracts.
 pub mod arena;
+pub mod execution_group;
 pub mod growth;
 pub mod kv;
+pub mod pressure;
+pub mod program_cache;
 pub mod report;
 pub mod snapshot;
+pub mod transfers;
 pub mod values;
 
 pub use orinfer_model_sdk::device::{Backend, DeviceInfo, GraphMode, Target};

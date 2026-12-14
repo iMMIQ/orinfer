@@ -2,7 +2,7 @@
 
 pub use orinfer_engine_core::{
     architecture, audio, error, execution, host_rows, logging, mtp, prefix, sampling, scheduler,
-    vision,
+    state, unified, vision,
 };
 
 pub mod artifact;
@@ -22,3 +22,6 @@ pub const STATUS: &str = "Rust/TileLang resident image/text inference with OpenA
 
 /// Authoritative benchmark plan, embedded without duplicating its thresholds.
 pub const BENCHMARK_PLAN: &str = include_str!("../../../configs/benchmark.json");
+
+/// Authoritative JSON Schema for unified Schema-3 execution plans.
+pub const UNIFIED_PLAN_SCHEMA: &str = include_str!("../../../configs/unified-plan-schema.json");

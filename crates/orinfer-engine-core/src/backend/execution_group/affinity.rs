@@ -1,4 +1,4 @@
-//! Optional CPU placement for the model's owned NPU worker threads.
+//! Optional CPU placement for owned accelerator worker threads.
 use crate::artifact::Result;
 
 const ENV: &str = "ORINFER_A2_WORKER_CPUS";
@@ -6,7 +6,7 @@ const HOST_ENV: &str = "ORINFER_A2_HOST_CPUS";
 const CPU_LIMIT: usize = 1024;
 const MAX_HOST_RAYON_THREADS: usize = 16;
 
-pub(super) fn from_env(ranks: usize) -> Result<Option<Vec<Vec<usize>>>> {
+pub fn from_env(ranks: usize) -> Result<Option<Vec<Vec<usize>>>> {
     let value = match std::env::var(ENV) {
         Ok(value) => value,
         Err(std::env::VarError::NotPresent) => return Ok(None),
@@ -15,7 +15,7 @@ pub(super) fn from_env(ranks: usize) -> Result<Option<Vec<Vec<usize>>>> {
     parse(&value, ranks, &current()?).map(Some)
 }
 
-pub(super) fn host_cpus(worker_cpus: Option<&[Vec<usize>]>) -> Result<Option<Vec<usize>>> {
+pub fn host_cpus(worker_cpus: Option<&[Vec<usize>]>) -> Result<Option<Vec<usize>>> {
     let allowed = current()?;
     match std::env::var(HOST_ENV) {
         Ok(value) => {
@@ -38,7 +38,7 @@ pub(super) fn host_cpus(worker_cpus: Option<&[Vec<usize>]>) -> Result<Option<Vec
 
 /// Bound Rayon's global pool before host-table loading initializes it across all
 /// logical CPUs (e.g. 192 cores across NPU-attached NUMA nodes).
-pub(super) fn configure_host_pool(host_cpus: Option<&[usize]>) {
+pub fn configure_host_pool(host_cpus: Option<&[usize]>) {
     let env_threads = std::env::var("RAYON_NUM_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -140,7 +140,7 @@ fn current() -> Result<Vec<usize>> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn apply(cpus: &[usize]) -> Result<()> {
+pub fn apply(cpus: &[usize]) -> Result<()> {
     if cpus.is_empty() || cpus.iter().any(|&cpu| cpu >= libc::CPU_SETSIZE as usize) {
         return Err("Invalid worker CPU affinity".into());
     }
@@ -161,7 +161,7 @@ pub(super) fn apply(cpus: &[usize]) -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn apply(_: &[usize]) -> Result<()> {
+pub fn apply(_: &[usize]) -> Result<()> {
     Err("A2 worker CPU affinity requires Linux".into())
 }
 

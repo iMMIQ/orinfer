@@ -1,32 +1,97 @@
 //! Bounded host storage for stream-ordered inputs and small control readbacks.
 //! Caller-owned slices can be released immediately after an upload is queued.
 use super::{Result, check, ptr, sys};
+use crate::backend::transfers::{UploadOps, UploadRing};
 use std::ffi::c_void;
 
 pub(super) const UPLOAD_BYTES: usize = 1024 << 10;
 const UPLOAD_SLOTS: usize = 24;
 pub(super) const READBACK_BYTES: usize = 4096;
 
-#[derive(Default)]
-enum Pending {
-    #[default]
-    None,
-    Event,
-    Stream,
+struct CudaUploadOps {
+    stream: sys::CUstream,
 }
-struct Slot {
-    pointer: *mut c_void,
-    event: sys::CUevent,
-    pending: Pending,
-    used: usize,
+
+impl UploadOps<*mut c_void, sys::CUevent> for CudaUploadOps {
+    fn alloc_slab(&mut self, bytes: usize) -> Result<*mut c_void> {
+        let mut pointer = ptr::null_mut();
+        // SAFETY: Current session owns this allocation until synchronized cleanup.
+        unsafe {
+            check(
+                sys::cuMemHostAlloc(&mut pointer, bytes, 0),
+                "allocate input staging",
+            )?;
+        }
+        Ok(pointer)
+    }
+    fn create_event(&mut self) -> Result<sys::CUevent> {
+        let mut event = ptr::null_mut();
+        // SAFETY: The newly registered slot owns the timing-disabled event.
+        unsafe {
+            check(
+                sys::cuEventCreate(&mut event, 2),
+                "allocate input completion",
+            )?;
+        }
+        Ok(event)
+    }
+    fn record_event(&mut self, event: &sys::CUevent) -> Result<()> {
+        // SAFETY: The event covers all queued reads from this live slab.
+        unsafe {
+            check(
+                sys::cuEventRecord(*event, self.stream),
+                "seal input staging",
+            )
+        }
+    }
+    fn wait_event(&mut self, event: &sys::CUevent) -> Result<()> {
+        // SAFETY: A slot is overwritten only after its preceding DMA completed.
+        unsafe { check(sys::cuEventSynchronize(*event), "reuse input staging") }
+    }
+    fn sync_stream(&mut self) -> Result<()> {
+        // SAFETY: Recover stronger stream dependency on prior failed event record.
+        unsafe {
+            check(
+                sys::cuStreamSynchronize(self.stream),
+                "recover input staging",
+            )
+        }
+    }
+    fn stage_and_copy(
+        &mut self,
+        slab: &mut *mut c_void,
+        slab_offset: usize,
+        destination: u64,
+        bytes: &[u8],
+    ) -> Result<()> {
+        // SAFETY: UploadRing guarantees `slab_offset + bytes.len() <= UPLOAD_BYTES`
+        // and prior DMA completion before reusing the slab.
+        unsafe {
+            let source = slab.add(slab_offset);
+            ptr::copy_nonoverlapping(bytes.as_ptr(), source.cast(), bytes.len());
+            check(
+                sys::cuMemcpyHtoDAsync_v2(destination, source, bytes.len(), self.stream),
+                "enqueue model input",
+            )
+        }
+    }
 }
-#[derive(Default)]
+
 pub(super) struct Transfers {
-    uploads: Vec<Slot>,
-    next: usize,
+    uploads: UploadRing<*mut c_void, sys::CUevent>,
     readback: *mut c_void,
     readback_pending: bool,
     readback_capacity: usize,
+}
+impl Default for Transfers {
+    fn default() -> Self {
+        Self {
+            uploads: UploadRing::new(UPLOAD_BYTES, UPLOAD_SLOTS),
+            readback: ptr::null_mut(),
+            readback_pending: false,
+            readback_capacity: 0,
+        }
+    }
 }
 impl Transfers {
     pub(super) fn upload(
@@ -35,89 +100,18 @@ impl Transfers {
         destination: u64,
         bytes: &[u8],
     ) -> Result<()> {
-        destination
-            .checked_add(bytes.len() as u64)
-            .ok_or("Input address overflow")?;
-        for (i, chunk) in bytes.chunks(UPLOAD_BYTES).enumerate() {
-            self.upload_chunk(stream, destination + (i * UPLOAD_BYTES) as u64, chunk)?;
-        }
-        Ok(())
+        let mut ops = CudaUploadOps { stream };
+        self.uploads.upload(&mut ops, destination, bytes)
     }
+    #[cfg(test)]
     fn upload_chunk(
         &mut self,
         stream: sys::CUstream,
         destination: u64,
         bytes: &[u8],
     ) -> Result<()> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        if bytes.len() > UPLOAD_BYTES {
-            return Err("Input exceeds pinned upload slot".into());
-        }
-        if let Some(slot) = self.uploads.get_mut(self.next)
-            && bytes.len() > UPLOAD_BYTES - slot.used
-        {
-            // Seal an append-only slab, rather than synchronizing each scalar.
-            slot.pending = Pending::Stream;
-            // SAFETY: The event covers all queued reads from this live slab.
-            unsafe {
-                check(sys::cuEventRecord(slot.event, stream), "seal input staging")?;
-            }
-            slot.pending = Pending::Event;
-            self.next = (self.next + 1) % UPLOAD_SLOTS;
-        }
-        if self.next == self.uploads.len() {
-            let mut pointer = ptr::null_mut();
-            // SAFETY: Current session owns this allocation until synchronized cleanup.
-            unsafe {
-                check(
-                    sys::cuMemHostAlloc(&mut pointer, UPLOAD_BYTES, 0),
-                    "allocate input staging",
-                )?;
-            }
-            // Register the allocation before the next fallible CUDA operation.
-            self.uploads.push(Slot {
-                pointer,
-                event: ptr::null_mut(),
-                pending: Pending::None,
-                used: 0,
-            });
-            // SAFETY: The newly registered slot owns the timing-disabled event.
-            unsafe {
-                check(
-                    sys::cuEventCreate(&mut self.uploads[self.next].event, 2),
-                    "allocate input completion",
-                )?;
-            }
-        }
-        let slot = &mut self.uploads[self.next];
-        // SAFETY: A slot is overwritten only after its preceding DMA completed.
-        // A failed event record retains the stronger stream dependency.
-        unsafe {
-            if matches!(slot.pending, Pending::Event) || slot.used + bytes.len() > UPLOAD_BYTES {
-                match slot.pending {
-                    Pending::None => (),
-                    Pending::Event => {
-                        check(sys::cuEventSynchronize(slot.event), "reuse input staging")?
-                    }
-                    Pending::Stream => {
-                        check(sys::cuStreamSynchronize(stream), "recover input staging")?
-                    }
-                }
-                slot.used = 0;
-                slot.pending = Pending::None;
-            }
-            let source = slot.pointer.add(slot.used);
-            ptr::copy_nonoverlapping(bytes.as_ptr(), source.cast(), bytes.len());
-            slot.used += bytes.len();
-            slot.pending = Pending::Stream;
-            check(
-                sys::cuMemcpyHtoDAsync_v2(destination, source, bytes.len(), stream),
-                "enqueue model input",
-            )?;
-        }
-        Ok(())
+        let mut ops = CudaUploadOps { stream };
+        self.uploads.upload_chunk(&mut ops, destination, bytes)
     }
 
     /// Each region is copied into the next contiguous part of the host output.
@@ -196,11 +190,13 @@ impl Transfers {
         let mut results = Vec::new();
         // SAFETY: Called only by session cleanup after all DMA has completed.
         unsafe {
-            for slot in self.uploads.drain(..) {
-                if !slot.event.is_null() {
-                    results.push((sys::cuEventDestroy_v2(slot.event), "destroy input event"));
+            for slot in self.uploads.drain() {
+                if let Some(event) = slot.event
+                    && !event.is_null()
+                {
+                    results.push((sys::cuEventDestroy_v2(event), "destroy input event"));
                 }
-                results.push((sys::cuMemFreeHost(slot.pointer), "free input staging"));
+                results.push((sys::cuMemFreeHost(slot.slab), "free input staging"));
             }
             if !self.readback.is_null() {
                 results.push((sys::cuMemFreeHost(self.readback), "free control readback"));

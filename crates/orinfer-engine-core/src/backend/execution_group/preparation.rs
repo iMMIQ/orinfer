@@ -1,23 +1,19 @@
 //! One all-rank decision after workspace growth, shared by every packet role.
-use super::*;
+use super::CacheState;
+use crate::artifact::Result;
 
-pub(in crate::models::deepseek_v41) fn capture_credit(
-    previous: f64,
-    target: f64,
-    elapsed: f64,
-    committed: usize,
-) -> f64 {
+pub fn capture_credit(previous: f64, target: f64, elapsed: f64, committed: usize) -> f64 {
     (previous + target * committed as f64 - elapsed).clamp(0., target)
 }
 
-pub(in crate::models::deepseek_v41) fn capture_interval(target: f64, progress: f64) -> f64 {
+pub fn capture_interval(target: f64, progress: f64) -> f64 {
     // Account for a speculative burst without allowing its entire depth to
     // become an unbounded pause for another owner.
     target * progress.clamp(1., 2.)
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
-pub(in crate::models::deepseek_v41) struct CaptureBudget {
+pub struct CaptureBudget {
     pub uses: f64,
     /// A temporary calibration path cannot spend forecast cross-cohort reuse.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -28,6 +24,7 @@ pub(in crate::models::deepseek_v41) struct CaptureBudget {
     pub slack_s: f64,
     pub trace: bool,
 }
+
 impl CaptureBudget {
     pub fn profitable(self, warmup_uses: usize) -> bool {
         let uses = self
@@ -61,33 +58,30 @@ impl CaptureBudget {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Mode {
+pub enum Mode {
     BuildDirect,
     Direct,
     CaptureReplay,
     Replay,
 }
-pub(super) struct Plan {
+
+pub struct Plan {
     pub invalidate: bool,
     pub mode: Mode,
     pub reason: &'static str,
 }
+
 impl Plan {
     pub fn capture(&self) -> bool {
         matches!(self.mode, Mode::CaptureReplay | Mode::Replay)
     }
 }
 
-#[cfg(test)]
-pub(super) fn plan(
-    states: &[CacheState],
-    repeated: bool,
-    budget: Option<CaptureBudget>,
-) -> Result<Plan> {
+pub fn plan(states: &[CacheState], repeated: bool, budget: Option<CaptureBudget>) -> Result<Plan> {
     plan_with_warmup(states, repeated, budget, if repeated { 2 } else { 8 })
 }
 
-pub(super) fn plan_with_warmup(
+pub fn plan_with_warmup(
     states: &[CacheState],
     repeated: bool,
     budget: Option<CaptureBudget>,
@@ -159,7 +153,7 @@ pub(super) fn plan_with_warmup(
     })
 }
 
-pub(super) fn direct_plan(states: &[CacheState]) -> Result<Plan> {
+pub fn direct_plan(states: &[CacheState]) -> Result<Plan> {
     if states.is_empty() {
         return Err("Missing A2 TP cache states".into());
     }

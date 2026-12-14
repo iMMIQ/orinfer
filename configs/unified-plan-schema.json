@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://orinfer.local/schemas/unified-plan-v3.schema.json",
+  "title": "Orinfer Unified Execution Plan (Schema 3)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "target",
+    "architecture",
+    "compute_policy",
+    "topology",
+    "max_context",
+    "vocab",
+    "states",
+    "programs"
+  ],
+  "properties": {
+    "schema_version": { "const": 3 },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host_arch", "backend", "device_arch"],
+      "properties": {
+        "host_arch": { "enum": ["aarch64", "x86_64"] },
+        "backend": { "enum": ["cuda", "ascend"] },
+        "device_arch": { "enum": ["sm_87", "ascend910b"] }
+      }
+    },
+    "architecture": { "type": "string", "minLength": 1 },
+    "compute_policy": { "type": "string", "minLength": 1 },
+    "topology": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ranks", "rank_ids"],
+      "properties": {
+        "ranks": { "type": "integer", "minimum": 1 },
+        "rank_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "max_context": { "type": "integer", "minimum": 1 },
+    "vocab": { "type": "integer", "minimum": 1 },
+    "states": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/state_descriptor" }
+    },
+    "host_tables": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/host_table_binding" }
+    },
+    "programs": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 1,
+        "items": { "$ref": "#/$defs/unified_op" }
+      }
+    },
+    "packet_table": { "type": "object" },
+    "row_execution": { "type": "object" }
+  },
+  "$defs": {
+    "file_identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "sha256"],
+      "properties": {
+        "file": { "type": "string", "minLength": 1 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "tensor": { "type": "string", "minLength": 1 }
+      }
+    },
+    "host_table_binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "asset"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "asset": { "$ref": "#/$defs/file_identity" }
+      }
+    },
+    "state_descriptor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["buffer", "kind", "bytes", "circular", "rollback_supported"],
+      "properties": {
+        "buffer": { "type": "string", "minLength": 1 },
+        "kind": { "enum": ["growable_shared", "fixed_snapshot", "host_indexed"] },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "row_bytes": { "type": "integer", "minimum": 1 },
+        "tokens_per_row": { "type": "integer", "minimum": 1 },
+        "circular": { "type": "boolean" },
+        "rollback_supported": { "type": "boolean" },
+        "address_table_column": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "unified_op": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "name"],
+          "properties": {
+            "kind": { "const": "kernel" },
+            "name": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "source", "destination", "bytes"],
+          "properties": {
+            "kind": { "const": "copy" },
+            "source": { "type": "string", "minLength": 1 },
+            "destination": { "type": "string", "minLength": 1 },
+            "bytes": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "destination", "bytes"],
+          "properties": {
+            "kind": { "const": "zero" },
+            "destination": { "type": "string", "minLength": 1 },
+            "bytes": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "collective", "input", "output", "count", "dtype"],
+          "properties": {
+            "kind": { "const": "collective" },
+            "collective": {
+              "enum": ["all_reduce", "all_gather", "reduce_scatter", "all_to_all_v"]
+            },
+            "input": { "type": "string", "minLength": 1 },
+            "output": { "type": "string", "minLength": 1 },
+            "count": { "type": "integer", "minimum": 1 },
+            "dtype": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "op", "inputs", "outputs"],
+          "properties": {
+            "kind": { "const": "vendor_op" },
+            "op": { "type": "string", "minLength": 1 },
+            "inputs": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "outputs": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "action"],
+          "properties": {
+            "kind": { "const": "branch" },
+            "action": { "enum": ["fork", "switch", "join"] }
+          }
+        }
+      ]
+    }
+  }
+}

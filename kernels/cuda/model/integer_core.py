@@ -5,15 +5,16 @@ tails; the epilogue owns scale order and the FP16 gate/up rounding boundary.
 Macros inline into the caller, preserving its ABI and runtime row parameter.
 """
 
+from pathlib import Path
+
 import tilelang
 import tilelang.language as T
 
+COMPONENT_HEADERS = ("kernels/cuda/include/sm87/dp4a.cuh",)
 
-DP4A_SOURCE = """
-__device__ __forceinline__ int orinfer_dp4a(int a, int b, int c) {
-    return __dp4a(a, b, c);
-}
-"""
+DP4A_SOURCE = (
+    "\n" + (Path(__file__).resolve().parents[1] / "include" / "sm87" / "dp4a.cuh").read_text()
+)
 
 
 def rescale(value, weight_scale, token_scale):

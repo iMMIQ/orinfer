@@ -128,23 +128,7 @@ impl Requirement {
     }
 }
 
-pub(super) trait Pressure {
-    fn fits(&mut self, requirement: Requirement) -> Result<bool>;
-    fn evict_prefix(&mut self) -> Result<bool>;
-    fn evict_program(&mut self) -> Result<bool>;
-}
-pub(super) fn reclaim_one(cache: &mut impl Pressure) -> Result<bool> {
-    Ok(cache.evict_prefix()? || cache.evict_program()?)
-}
-pub(super) fn ensure_budget(cache: &mut impl Pressure, requirement: Requirement) -> Result<bool> {
-    while !cache.fits(requirement)? {
-        if !reclaim_one(cache)? {
-            // A reclaim attempt can also fence and release completed tickets.
-            return cache.fits(requirement);
-        }
-    }
-    Ok(true)
-}
+pub(super) use crate::backend::pressure::{Pressure, ensure_budget, reclaim_one};
 
 #[cfg(test)]
 mod tests {
@@ -154,7 +138,7 @@ mod tests {
         program: usize,
         reclaimed: usize,
     }
-    impl Pressure for CachedPrograms {
+    impl Pressure<Requirement> for CachedPrograms {
         fn fits(&mut self, r: Requirement) -> Result<bool> {
             Ok(r.fits(self.free, self.free))
         }

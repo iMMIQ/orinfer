@@ -119,6 +119,18 @@ impl Target {
         }
         Ok(())
     }
+    /// Check whether a discovered host + CUDA SM pair is supported by this build contract.
+    pub fn cuda_supported(host_arch: &str, major: i32, minor: i32) -> bool {
+        let device_arch = format!("sm_{major}{minor}");
+        Self {
+            host_arch: host_arch.into(),
+            backend: Backend::Cuda,
+            device_arch,
+        }
+        .validate()
+        .is_ok()
+            && host_arch == "aarch64"
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -234,6 +246,9 @@ mod tests {
             .is_err()
         );
         assert!(Target::from_package("ascend950").is_err());
+        assert!(Target::cuda_supported("aarch64", 8, 7));
+        assert!(!Target::cuda_supported("x86_64", 8, 7));
+        assert!(!Target::cuda_supported("aarch64", 9, 0));
     }
     #[test]
     fn extents_detect_overflow_and_out_of_bounds() {

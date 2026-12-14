@@ -1,9 +1,11 @@
 //! Owner-private state and shared token rows for native A2 packets.
-mod cache;
 mod memory;
 use super::{Buffer, Execution, Instruction, SubProgram, Worker, get};
-use crate::artifact::Result;
-use cache::{FamilyKey, ProgramCache};
+pub(super) use crate::team::CacheState;
+use crate::{
+    artifact::Result,
+    executor::cache::{FamilyKey, ProgramCache},
+};
 use orinfer_model_sdk::{
     architecture::BatchSegment, operators::dynamic::RowExpression, packet::Rows,
 };
@@ -190,12 +192,6 @@ pub(super) struct IdleOwner {
     pub snapshot_id: Option<u64>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CacheState {
-    Missing,
-    Direct { uses: u8, consecutive: u8 },
-    Graph,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SplitStates {
     pub trunk: CacheState,
     pub tail: Option<CacheState>,
@@ -271,22 +267,26 @@ pub(super) struct HeadKey {
     outputs: usize,
 }
 impl FamilyKey for Key {
-    fn family(&self) -> (super::PacketRole, bool, usize) {
+    type Family = (super::PacketRole, bool, usize);
+    fn family(&self) -> Self::Family {
         self.family
     }
 }
 impl FamilyKey for TrunkKey {
-    fn family(&self) -> (super::PacketRole, bool, usize) {
+    type Family = (super::PacketRole, bool, usize);
+    fn family(&self) -> Self::Family {
         self.family
     }
 }
 impl FamilyKey for TailKey {
-    fn family(&self) -> (super::PacketRole, bool, usize) {
+    type Family = (super::PacketRole, bool, usize);
+    fn family(&self) -> Self::Family {
         self.family
     }
 }
 impl FamilyKey for HeadKey {
-    fn family(&self) -> (super::PacketRole, bool, usize) {
+    type Family = (super::PacketRole, bool, usize);
+    fn family(&self) -> Self::Family {
         self.family
     }
 }
@@ -2833,9 +2833,9 @@ impl Worker {
                     )
                 };
                 let vocabulary = if execution.packet.replicated_output {
-                    129280
+                    super::CONSTRAINTS.vocab as i32
                 } else {
-                    16160
+                    super::CONSTRAINTS.shard_vocab() as i32
                 };
                 if !(value.is_finite() || (sampled.is_some() && value == f32::NEG_INFINITY))
                     || !(0..vocabulary).contains(&index)

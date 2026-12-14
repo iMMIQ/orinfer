@@ -16,9 +16,9 @@ use std::{
     rc::Rc,
 };
 
-const VOCAB: usize = 129280;
+const VOCAB: usize = super::CONSTRAINTS.vocab;
 const DRAFTS: usize = 16;
-const WIDTH: usize = 5120;
+const WIDTH: usize = super::CONSTRAINTS.hidden_size;
 const DRAFT_EMBEDDING: &str = "mtp.0.embed.weight";
 
 #[derive(Clone, Deserialize)]
@@ -133,7 +133,7 @@ impl Contract {
             .as_ref()
             .ok_or("Device inputs require batch owners")?;
         if model.sampling.is_none()
-            || model.ranks.len() != 8
+            || model.ranks.len() != super::CONSTRAINTS.ranks
             || self.capacity
                 != model
                     .ranks

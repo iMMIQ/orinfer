@@ -10,7 +10,9 @@ pub mod backend {
     pub mod ascend;
 }
 
+pub(crate) mod executor;
 pub mod models;
+pub(crate) mod team;
 
 /// Validate and materialize an Ascend schema-1 execution package during `package install`.
 pub fn validate_installed_package(

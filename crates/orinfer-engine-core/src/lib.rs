@@ -1,6 +1,6 @@
 //! Backend-agnostic engine primitives shared by CUDA and Ascend runtimes.
 
-pub use orinfer_model_sdk::architecture;
+pub use orinfer_model_sdk::{architecture, state, unified};
 pub mod artifact;
 pub mod audio;
 pub mod backend;

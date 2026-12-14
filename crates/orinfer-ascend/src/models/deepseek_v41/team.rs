@@ -8,11 +8,14 @@ use crate::backend::ascend::{
     hccl::RootInfo,
     runtime::{Limits, Session},
 };
-use crate::{artifact::Result, error::EngineError};
-mod channel;
-mod host_release;
-mod preparation;
-use channel::{Peer, Transport, reply_channel};
+use crate::{
+    artifact::Result,
+    error::EngineError,
+    team::{channel, host_release, preparation},
+};
+use channel::reply_channel;
+type Peer = channel::Peer<Command, Reply>;
+type Transport = channel::Transport<Command, Reply>;
 pub(super) use preparation::{CaptureBudget, capture_credit, capture_interval};
 use std::{
     collections::{BTreeMap, BTreeSet},

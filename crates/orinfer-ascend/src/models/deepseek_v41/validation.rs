@@ -158,15 +158,13 @@ pub fn validate_package(root: &Path, package: &provider::Package) -> Result<()> 
         return Err("Invalid native A2 execution package".into());
     }
     let model: Model = crate::operators::shared_json::decode(&read_identity(root, &package.plan)?)?;
-    if model.schema_version != 1
-        || model.layers != 40
-        || model.ranks.len() != 8
-        || !(128..=524288).contains(&model.capacity)
-        || !model.capacity.is_multiple_of(32)
-        || !(4..=4096).contains(&model.packet_cache_capacity)
-    {
-        return Err("Expected complete 40-layer TP8 A2 plan".into());
-    }
+    super::CONSTRAINTS.validate_plan_header(
+        model.schema_version,
+        model.layers,
+        model.ranks.len(),
+        model.capacity,
+        model.packet_cache_capacity,
+    )?;
     super::plan::preflight(&model, root)?;
     verify_generated(&model, root, package)?;
     verify_assets(&model, root)

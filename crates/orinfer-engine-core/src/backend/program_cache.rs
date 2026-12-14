@@ -1,21 +1,17 @@
 //! Generic LRU program cache with per-family consecutive-use tracking.
-
 use std::{
     collections::{BTreeMap, VecDeque},
     rc::Rc,
 };
 
-pub(in crate::models::deepseek_v41) type Family = (super::super::PacketRole, bool, usize);
-
-pub(in crate::models::deepseek_v41) trait FamilyKey:
-    Ord + Clone
-{
-    fn family(&self) -> Family;
+pub trait FamilyKey: Ord + Clone {
+    type Family: Ord;
+    fn family(&self) -> Self::Family;
 }
 
-pub(in crate::models::deepseek_v41) struct ProgramCache<K, V> {
+pub struct ProgramCache<K: FamilyKey, V> {
     entries: BTreeMap<K, Rc<V>>,
-    recent: BTreeMap<Family, (K, u8)>,
+    recent: BTreeMap<K::Family, (K, u8)>,
     lru: VecDeque<K>,
 }
 
@@ -26,7 +22,7 @@ impl<K: FamilyKey, V> Default for ProgramCache<K, V> {
 }
 
 impl<K: FamilyKey, V> ProgramCache<K, V> {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
             recent: BTreeMap::new(),
@@ -34,32 +30,32 @@ impl<K: FamilyKey, V> ProgramCache<K, V> {
         }
     }
 
-    pub(super) fn get(&self, key: &K) -> Option<&Rc<V>> {
+    pub fn get(&self, key: &K) -> Option<&Rc<V>> {
         self.entries.get(key)
     }
 
-    pub(super) fn insert(&mut self, key: K, value: Rc<V>) {
+    pub fn insert(&mut self, key: K, value: Rc<V>) {
         self.entries.insert(key, value);
     }
 
-    pub(super) fn touch(&mut self, key: K) {
+    pub fn touch(&mut self, key: K) {
         self.lru.retain(|k| k != &key);
         self.lru.push_back(key);
     }
 
-    pub(super) fn consecutive_uses(&self, key: &K) -> u8 {
+    pub fn consecutive_uses(&self, key: &K) -> u8 {
         self.recent
             .get(&key.family())
             .filter(|(previous, _)| previous == key)
             .map_or(0, |(_, uses)| *uses)
     }
 
-    pub(super) fn record_use(&mut self, key: K) {
+    pub fn record_use(&mut self, key: K) {
         let uses = self.consecutive_uses(&key).saturating_add(1);
         self.recent.insert(key.family(), (key, uses));
     }
 
-    pub(super) fn remove(&mut self, key: &K) -> bool {
+    pub fn remove(&mut self, key: &K) -> bool {
         let removed = self.entries.remove(key).is_some();
         let family = key.family();
         if self
@@ -72,13 +68,13 @@ impl<K: FamilyKey, V> ProgramCache<K, V> {
         removed
     }
 
-    pub(super) fn remove_with_lru(&mut self, key: &K) -> bool {
+    pub fn remove_with_lru(&mut self, key: &K) -> bool {
         let removed = self.remove(key);
         self.lru.retain(|k| k != key);
         removed
     }
 
-    pub(super) fn trim_to(&mut self, capacity: usize) -> bool {
+    pub fn trim_to(&mut self, capacity: usize) -> bool {
         let mut evicted = false;
         while self.entries.len() > capacity {
             let Some(old) = self.lru.pop_front() else {
@@ -89,7 +85,7 @@ impl<K: FamilyKey, V> ProgramCache<K, V> {
         evicted
     }
 
-    pub(super) fn evict_oldest_unprotected(&mut self, protected: Option<&K>) -> bool {
+    pub fn evict_oldest_unprotected(&mut self, protected: Option<&K>) -> bool {
         while let Some(pos) = self.lru.iter().position(|k| Some(k) != protected) {
             let Some(key) = self.lru.remove(pos) else {
                 break;
@@ -101,17 +97,15 @@ impl<K: FamilyKey, V> ProgramCache<K, V> {
         false
     }
 
-    pub(super) fn count_where(&self, mut pred: impl FnMut(&V) -> bool) -> usize {
+    pub fn count_where(&self, mut pred: impl FnMut(&V) -> bool) -> usize {
         self.entries.values().filter(|v| pred(v)).count()
     }
 
-    #[cfg(test)]
-    pub(super) fn contains_key(&self, key: &K) -> bool {
+    pub fn contains_key(&self, key: &K) -> bool {
         self.entries.contains_key(key)
     }
 
-    #[cfg(test)]
-    pub(super) fn recent_len(&self) -> usize {
+    pub fn recent_len(&self) -> usize {
         self.recent.len()
     }
 }
@@ -119,22 +113,22 @@ impl<K: FamilyKey, V> ProgramCache<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::deepseek_v41::PacketRole;
 
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     struct TestKey {
-        family: Family,
+        family: (u8, bool, usize),
         id: usize,
     }
     impl FamilyKey for TestKey {
-        fn family(&self) -> Family {
+        type Family = (u8, bool, usize);
+        fn family(&self) -> Self::Family {
             self.family
         }
     }
 
     #[test]
     fn program_cache_tracks_lru_consecutive_uses_and_protected_eviction() {
-        let fam = (PacketRole::Target, false, 1);
+        let fam = (0, false, 1);
         let k1 = TestKey { family: fam, id: 1 };
         let k2 = TestKey { family: fam, id: 2 };
         let k3 = TestKey { family: fam, id: 3 };

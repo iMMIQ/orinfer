@@ -15,6 +15,11 @@ pub use orinfer_model_sdk::model::{
     KvCache, KvGrowth, Manifest, Operation, PrefillPlan, Request, Requests,
 };
 
+pub mod provider;
+pub use provider::{
+    ModelProvider, ProviderRequest, RequestHandle, RuntimeCapabilities, drive_generation,
+};
+
 pub mod request {
     pub use super::RequestCore;
 }

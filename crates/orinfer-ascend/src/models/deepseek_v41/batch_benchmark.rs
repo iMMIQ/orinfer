@@ -517,7 +517,7 @@ fn compare(batch: &[Vec<Output>], serial: &[Vec<Output>]) -> Result<Comparison> 
                 .iter()
                 .find(|v| v.owner == b.owner && v.position == b.position)
                 .ok_or("Serial output missing")?;
-            if b.logits.len() != 129280 || s.logits.len() != b.logits.len() {
+            if b.logits.len() != super::CONSTRAINTS.vocab || s.logits.len() != b.logits.len() {
                 return Err("Missing complete validation logits".into());
             }
             if b.logits.iter().chain(&s.logits).any(|x| !x.is_finite()) {
@@ -617,7 +617,10 @@ pub fn run(plan: &Path, model_dir: &Path, inputs: &Path) -> Result<Report> {
                 return Err("Draft diagnostic requires a supported strided block".into());
             }
             for r in &frame.requests {
-                if r.tokens.iter().any(|&t| t >= 129280) {
+                if r.tokens
+                    .iter()
+                    .any(|&t| t as usize >= super::CONSTRAINTS.vocab)
+                {
                     return Err("Invalid token ID".into());
                 }
                 let count = lengths.entry(r.owner).or_default();

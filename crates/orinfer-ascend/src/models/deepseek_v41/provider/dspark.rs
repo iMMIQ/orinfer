@@ -313,7 +313,10 @@ impl Runtime {
                 .map(|&token| {
                     Ok(crate::mtp::Proposal {
                         token,
-                        distribution: crate::sampling::Distribution::point_mass(token, 129280)?,
+                        distribution: crate::sampling::Distribution::point_mass(
+                            token,
+                            super::super::CONSTRAINTS.vocab,
+                        )?,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -329,7 +332,7 @@ impl Runtime {
                 &core.sampling,
                 &mut core.decoder,
                 core.generated,
-                129280,
+                super::super::CONSTRAINTS.vocab,
             ) {
                 Ok(tokens) => Ok(Some(tokens)),
                 Err(error)

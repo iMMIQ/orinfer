@@ -12,12 +12,22 @@ from orinfer_build.common.files import source_hash
 
 
 @lru_cache(maxsize=2048)
-def _parsed_imports(content_digest, text, name, is_package):
-    results = []
+def _parsed_dependencies(content_digest, text, name, is_package):
+    imports = []
+    headers = []
     tree = ast.parse(text)
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "COMPONENT_HEADERS"
+            for target in node.targets
+        ):
+            value = ast.literal_eval(node.value)
+            if not isinstance(value, (tuple, list)) or not all(isinstance(p, str) for p in value):
+                raise ValueError(f"{name}: COMPONENT_HEADERS must be a sequence of relative paths")
+            headers.extend(value)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            results.extend(a.name for a in node.names)
+            imports.extend(a.name for a in node.names)
         elif isinstance(node, ast.ImportFrom):
             if node.level:
                 package = name.split(".") if is_package else name.split(".")[:-1]
@@ -29,9 +39,9 @@ def _parsed_imports(content_digest, text, name, is_package):
                 )
             else:
                 base = node.module or ""
-            results.append(base)
-            results.extend(base + "." + a.name for a in node.names)
-    return tuple(results)
+            imports.append(base)
+            imports.extend(base + "." + a.name for a in node.names)
+    return tuple(imports), tuple(headers)
 
 
 def module_path(name, root=ROOT):
@@ -44,6 +54,7 @@ def module_path(name, root=ROOT):
 
 
 def source_closure(modules, root=ROOT):
+    root_path = Path(root).resolve()
     pending, seen, paths = list(modules), set(), set()
     while pending:
         name = pending.pop()
@@ -56,7 +67,15 @@ def source_closure(modules, root=ROOT):
         paths.add(path)
         raw = path.read_bytes()
         digest = hashlib.blake2b(raw, digest_size=16).digest()
-        pending.extend(_parsed_imports(digest, raw.decode(), name, path.name == "__init__.py"))
+        imports, headers = _parsed_dependencies(
+            digest, raw.decode(), name, path.name == "__init__.py"
+        )
+        pending.extend(imports)
+        for rel in headers:
+            header = (Path(root) / rel).resolve(strict=True)
+            if not header.is_relative_to(root_path):
+                raise ValueError(f"{name}: COMPONENT_HEADERS escapes repository root: {rel}")
+            paths.add(Path(root) / rel)
     return sorted(paths)
 
 

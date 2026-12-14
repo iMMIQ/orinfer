@@ -6,15 +6,13 @@ pub(super) fn load_spec(path: &Path, model_dir: &Path) -> Result<(Model, PathBuf
     let base = path.parent().ok_or("Model plan has no parent")?.to_owned();
     let mut model: Model =
         crate::operators::shared_json::decode(&std::fs::read(&path).map_err(|e| e.to_string())?)?;
-    if model.schema_version != 1
-        || model.layers != 40
-        || model.ranks.len() != 8
-        || !(128..=524288).contains(&model.capacity)
-        || !model.capacity.is_multiple_of(32)
-        || !(4..=4096).contains(&model.packet_cache_capacity)
-    {
-        return Err("Expected complete 40-layer TP8 A2 plan with capacity <=524288".into());
-    }
+    super::CONSTRAINTS.validate_plan_header(
+        model.schema_version,
+        model.layers,
+        model.ranks.len(),
+        model.capacity,
+        model.packet_cache_capacity,
+    )?;
     let layout: HashLayout =
         serde_json::from_slice(&read_asset(&base, &model.engram)?).map_err(|e| e.to_string())?;
     if layout.config_sha256 != model.config.sha256 {
@@ -53,7 +51,7 @@ pub(super) fn preflight(model: &Model, base: &Path) -> Result<()> {
     }
     if let Some(sampling) = &model.sampling {
         sampling.preflight(base)?;
-        if sampling.vocab * model.ranks.len() != 129280
+        if sampling.vocab * model.ranks.len() != super::CONSTRAINTS.vocab
             || model
                 .batch
                 .as_ref()

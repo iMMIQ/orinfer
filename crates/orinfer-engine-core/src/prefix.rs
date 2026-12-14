@@ -26,6 +26,22 @@ pub struct Statistics {
     pub host_evictions: usize,
 }
 
+/// Shared-cache reclamation counters accumulated by a runtime and drained once
+/// into the next completing request's telemetry without double-counting overlaps.
+#[derive(Default, Debug, Clone)]
+pub struct CacheReclamation {
+    pub device: usize,
+    pub demotions: usize,
+    pub host: usize,
+}
+impl CacheReclamation {
+    pub fn drain_into(&mut self, statistics: &mut Statistics) {
+        statistics.evictions += std::mem::take(&mut self.device);
+        statistics.host_stores += std::mem::take(&mut self.demotions);
+        statistics.host_evictions += std::mem::take(&mut self.host);
+    }
+}
+
 /// Image identities are scoped to the first affected token, not the request.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct Media(pub Vec<(usize, [u8; 32])>);

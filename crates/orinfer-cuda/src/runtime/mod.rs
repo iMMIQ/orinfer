@@ -283,6 +283,193 @@ impl ModelRuntime {
         self.execution.read_controls(name, count)
     }
 }
+
+impl crate::model::RequestHandle for requests::RequestState {
+    fn core(&self) -> &crate::model::RequestCore {
+        &self.core
+    }
+    fn core_mut(&mut self) -> &mut crate::model::RequestCore {
+        &mut self.core
+    }
+    fn prefix_statistics(&self) -> &crate::prefix::Statistics {
+        requests::RequestState::prefix_statistics(self)
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+impl crate::model::ModelProvider for ModelRuntime {
+    fn capabilities(&self) -> crate::model::RuntimeCapabilities {
+        let prefill_packet_capacity = self
+            .manifest
+            .batch_layout
+            .as_ref()
+            .map_or(1, |layout| layout.segment_tokens.max(1));
+        let latency_prefill_capacity = self
+            .manifest
+            .prefill_plans
+            .iter()
+            .filter(|plan| !plan.stages.is_empty() && plan.min_tokens > 0)
+            .map(|plan| plan.chunk_tokens)
+            .max()
+            .unwrap_or(prefill_packet_capacity);
+        crate::model::RuntimeCapabilities {
+            backend: crate::backend::Backend::Cuda,
+            max_context: self.manifest.max_context,
+            vocab: self.manifest.vocab,
+            mtp_drafts: self
+                .manifest
+                .mtp
+                .as_ref()
+                .map_or(0, |s| s.default_verification_tokens - 1),
+            batching_supported: !self.manifest.batch_profiles.is_empty(),
+            prefill_packet_capacity,
+            latency_prefill_capacity,
+            deferred_image_parallelism: 0,
+            prefix_cache_enabled: self.prefix_enabled(),
+        }
+    }
+    fn expert_cache_statistics(&self) -> Option<crate::execution::ExpertCacheStatistics> {
+        ModelRuntime::expert_cache_statistics(self)
+    }
+    fn frontend_assets(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.frontend_assets
+    }
+    fn scheduler_statistics(&self) -> crate::scheduler::Statistics {
+        self.scheduling_statistics()
+    }
+    fn vision(&self) -> Option<&crate::vision::VisionSpec> {
+        self.manifest.vision.as_ref()
+    }
+    fn speculation_statistics(&self) -> Option<&crate::mtp::Statistics> {
+        self.speculation_statistics.as_ref()
+    }
+    fn prefix_statistics(&self) -> &crate::prefix::Statistics {
+        &self.prefix_statistics
+    }
+    fn estimated_request_cost(
+        &self,
+        input: &[u32],
+        images: &[crate::vision::ImageInput],
+    ) -> Result<crate::scheduler::Waiting> {
+        self.waiting_cost(input, images)
+    }
+    fn request_hint(
+        &self,
+        input: &[u32],
+        images: &[crate::vision::ImageInput],
+        audios: &[crate::audio::AudioInput],
+    ) -> Result<crate::scheduler::RequestHint> {
+        ModelRuntime::request_hint(self, input, images, audios)
+    }
+    fn estimated_hint_cost(
+        &self,
+        hint: &crate::scheduler::RequestHint,
+    ) -> Result<crate::scheduler::Waiting> {
+        self.hint_cost(hint)
+    }
+    fn share_prefill_checkpoint(
+        &mut self,
+        request: &mut crate::model::ProviderRequest,
+        hint: &crate::scheduler::RequestHint,
+    ) -> Result<bool> {
+        ModelRuntime::share_prefill_checkpoint(self, request.downcast_mut()?, hint)
+    }
+    fn decode_admission_allowed(
+        &self,
+        active: &[&crate::model::ProviderRequest],
+        prompt_tokens: usize,
+        options: &crate::scheduler::Options,
+    ) -> bool {
+        let active: Vec<_> = active
+            .iter()
+            .filter_map(|r| r.downcast_ref::<requests::RequestState>())
+            .collect();
+        ModelRuntime::decode_admission_allowed(self, &active, prompt_tokens, options)
+    }
+    fn can_admit_borrowed(
+        &mut self,
+        input: &crate::model::AdmissionInput<'_>,
+        options: &crate::scheduler::Options,
+    ) -> Result<bool> {
+        ModelRuntime::can_admit_borrowed(self, input, options)
+    }
+    fn start_request(
+        &mut self,
+        input: crate::model::GenerationInput,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<crate::model::ProviderRequest> {
+        ModelRuntime::start_request(self, input, &cancelled).map(crate::model::ProviderRequest::new)
+    }
+    fn advance_requests(
+        &mut self,
+        requests: &mut [&mut crate::model::ProviderRequest],
+        options: &crate::scheduler::Options,
+    ) -> Result<Vec<crate::model::StepOutput>> {
+        let mut reqs = requests
+            .iter_mut()
+            .map(|r| r.downcast_mut::<requests::RequestState>())
+            .collect::<Result<Vec<_>>>()?;
+        ModelRuntime::advance_requests(self, &mut reqs, options)
+    }
+    fn advance_requests_with(
+        &mut self,
+        requests: &mut [&mut crate::model::ProviderRequest],
+        options: &crate::scheduler::Options,
+        maintenance: &mut dyn FnMut(),
+    ) -> Result<Vec<crate::model::StepOutput>> {
+        let mut reqs = requests
+            .iter_mut()
+            .map(|r| r.downcast_mut::<requests::RequestState>())
+            .collect::<Result<Vec<_>>>()?;
+        ModelRuntime::advance_requests_with(self, &mut reqs, options, maintenance)
+    }
+    fn finish_request(
+        &mut self,
+        request: &mut crate::model::ProviderRequest,
+        cache: bool,
+    ) -> Result<()> {
+        ModelRuntime::finish_request(self, request.downcast_mut()?, cache)
+    }
+    fn cached_prefix_tokens(
+        &self,
+        input: &[u32],
+        images: &[crate::vision::ImageInput],
+    ) -> Result<usize> {
+        self.prefix_match_tokens(input, images)
+    }
+    fn set_prefix_cache_hints(&mut self, positions: Vec<usize>) {
+        self.prefix_hints = positions;
+    }
+    fn warmup_serving(&mut self, max_active: usize) -> Result<()> {
+        ModelRuntime::warmup_serving(self, max_active)
+    }
+    fn generate(
+        &mut self,
+        input: &[u32],
+        limit: usize,
+        options: &crate::sampling::Options,
+        cancelled: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<usize> {
+        ModelRuntime::generate(self, input, None, limit, options, cancelled, emit)
+    }
+    fn generate_visual(
+        &mut self,
+        input: &[u32],
+        images: &[crate::vision::ImageInput],
+        limit: usize,
+        options: &crate::sampling::Options,
+        cancelled: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<usize> {
+        ModelRuntime::generate(self, input, Some(images), limit, options, cancelled, emit)
+    }
+}
 pub fn run_model(
     manifest_path: &std::path::Path,
     requests_path: &std::path::Path,

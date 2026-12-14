@@ -969,12 +969,15 @@ impl Worker {
     ) -> Result<Vec<u8>> {
         let span = embedding_span(first, columns)?;
         let embedding = self.checkpoint.read(tensor)?;
-        if embedding.dtype != Dtype::BF16 || embedding.shape != [129280, 5120] {
+        if embedding.dtype != Dtype::BF16
+            || embedding.shape != [super::CONSTRAINTS.vocab, super::CONSTRAINTS.hidden_size]
+        {
             return Err("Embedding checkpoint layout differs".into());
         }
         let mut values = Vec::with_capacity(tokens.len() * span.len());
+        let row_bytes = super::CONSTRAINTS.embedding_row_bytes();
         for &token in tokens {
-            let start = token as usize * 10240;
+            let start = token as usize * row_bytes;
             values.extend_from_slice(
                 embedding
                     .data

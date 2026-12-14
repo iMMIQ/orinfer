@@ -75,6 +75,81 @@ pub fn ema(old: f64, sample: f64) -> f64 {
     old * 0.8 + sample * 0.2
 }
 
+pub fn ema_update(old: &mut f64, sample: f64, initialized: bool) {
+    *old = if initialized {
+        ema(*old, sample)
+    } else {
+        sample
+    };
+}
+
+/// Online squared-error comparison between a draft confidence predictor and
+/// empirical acceptance history at a single speculative depth.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ForecastError {
+    pub head: f64,
+    pub history: f64,
+    pub observed: bool,
+}
+impl ForecastError {
+    pub fn observe(&mut self, head: f64, history: f64, label: f64) {
+        ema_update(&mut self.head, (head - label).powi(2), self.observed);
+        ema_update(&mut self.history, (history - label).powi(2), self.observed);
+        self.observed = true;
+    }
+    pub fn useful(self) -> bool {
+        self.observed && self.head < self.history
+    }
+}
+
+/// Bias-corrected draft acceptance predictor calibrated online against tested
+/// verification positions.
+#[derive(Default, Debug)]
+pub struct ConfidenceCalibration {
+    bias: [f64; MAX_MTP_DRAFTS],
+    pub errors: [ForecastError; MAX_MTP_DRAFTS],
+    samples: [usize; MAX_MTP_DRAFTS],
+    pub acceptance: Acceptance,
+}
+impl ConfidenceCalibration {
+    pub fn observe_same_round(&mut self, confidence: &[f64], proposed: usize, accepted: usize) {
+        for (i, &prediction) in confidence
+            .iter()
+            .take(
+                proposed
+                    .min(accepted.saturating_add(1))
+                    .min(self.bias.len()),
+            )
+            .enumerate()
+        {
+            if (0. ..=1.).contains(&prediction) {
+                let label = f64::from(i < accepted);
+                let actual = self.acceptance.rate(i, 0.7);
+                let calibrated = (prediction + self.bias[i]).clamp(0., 1.);
+                self.errors[i].observe(calibrated, actual, label);
+                self.bias[i] = ema(self.bias[i], label - prediction);
+                self.samples[i] = self.samples[i].saturating_add(1);
+            }
+        }
+        self.acceptance.observe(proposed, accepted);
+    }
+    pub fn calibrated(&self, position: usize, prediction: f64, actual: f64) -> Option<f64> {
+        if !(0. ..=1.).contains(&prediction) || position >= self.bias.len() {
+            return None;
+        }
+        let error = self.errors[position];
+        if self.samples[position] < 4 || !error.useful() {
+            return None;
+        }
+        let calibrated = (prediction + self.bias[position]).clamp(0., 1.);
+        if error.head <= error.history * 0.92 {
+            Some(calibrated)
+        } else {
+            Some((0.25 * actual + 0.75 * calibrated).clamp(0., 1.))
+        }
+    }
+}
+
 pub fn evict_oldest<K: Copy + Ord, V>(
     entries: &mut BTreeMap<K, V>,
     incoming: K,

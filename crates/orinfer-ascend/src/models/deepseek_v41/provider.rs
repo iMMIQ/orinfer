@@ -10,7 +10,7 @@ mod packet;
 mod prefill;
 mod vision;
 
-impl memory::Pressure for Runtime {
+impl memory::Pressure<memory::Requirement> for Runtime {
     fn fits(&mut self, requirement: memory::Requirement) -> Result<bool> {
         self.team.has_budget(requirement)
     }
@@ -32,7 +32,7 @@ struct AdmissionPressure<'a> {
     runtime: &'a mut Runtime,
     protected: Option<u64>,
 }
-impl memory::Pressure for AdmissionPressure<'_> {
+impl memory::Pressure<memory::Requirement> for AdmissionPressure<'_> {
     fn fits(&mut self, requirement: memory::Requirement) -> Result<bool> {
         self.runtime.team.has_budget(requirement)
     }
@@ -52,8 +52,8 @@ use crate::prefix::Cache;
 use crate::{
     artifact::{FileIdentity, Result, resolve_file},
     model::request::RequestCore,
-    model::{GenerationInput, StepOutput},
-    prefix::{Admission, Entry, Media, Resident, Tiered},
+    model::{GenerationInput, StepOutput, drive_generation},
+    prefix::{Admission, CacheReclamation, Entry, Media, Resident, Tiered},
     scheduler,
 };
 use orinfer_model_sdk::architecture::BatchSegment;
@@ -86,20 +86,14 @@ pub(super) struct Metadata {
 }
 impl Descriptor {
     pub(super) fn validate(&self) -> Result<()> {
-        if self.schema_version != 1
-            || self.architecture != "deepseek_v41"
-            || self.compute_policy != "w4a8"
-            || self.metadata.target != "ascend910b"
-            || self.metadata.vocab != 129280
-            || self
-                .metadata
-                .chat_format
-                .as_deref()
-                .is_some_and(|f| f != "deepseek_v41")
-        {
-            return Err("Unsupported native A2 model descriptor".into());
-        }
-        Ok(())
+        super::CONSTRAINTS.validate_descriptor(
+            self.schema_version,
+            &self.architecture,
+            &self.compute_policy,
+            &self.metadata.target,
+            self.metadata.vocab,
+            self.metadata.chat_format.as_deref(),
+        )
     }
 }
 
@@ -188,21 +182,6 @@ struct HealthCounters {
     prefix_save_skips: usize,
     program_reclaims: usize,
     sampling_request_failures: usize,
-}
-/// Shared-cache events belong to the runtime. Charge them once to the next
-/// completion so request-log aggregation survives overlapping request lifetimes.
-#[derive(Default)]
-struct CacheReclamation {
-    device: usize,
-    demotions: usize,
-    host: usize,
-}
-impl CacheReclamation {
-    fn drain_into(&mut self, statistics: &mut crate::prefix::Statistics) {
-        statistics.evictions += std::mem::take(&mut self.device);
-        statistics.host_stores += std::mem::take(&mut self.demotions);
-        statistics.host_evictions += std::mem::take(&mut self.host);
-    }
 }
 pub struct Request {
     pub core: RequestCore,
@@ -495,7 +474,7 @@ impl Runtime {
         self.draft_limit
     }
     pub fn vocab(&self) -> usize {
-        129280
+        super::CONSTRAINTS.vocab
     }
     pub fn vision(&self) -> Option<&crate::vision::VisionSpec> {
         self.vision_spec.as_ref()
@@ -1692,6 +1671,181 @@ impl Runtime {
     }
 }
 
+impl crate::model::RequestHandle for Request {
+    fn core(&self) -> &RequestCore {
+        &self.core
+    }
+    fn core_mut(&mut self) -> &mut RequestCore {
+        &mut self.core
+    }
+    fn prefix_statistics(&self) -> &crate::prefix::Statistics {
+        Request::prefix_statistics(self)
+    }
+    fn has_pending_host_images(&self) -> bool {
+        Request::has_pending_host_images(self)
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+impl crate::model::ModelProvider for Runtime {
+    fn capabilities(&self) -> crate::model::RuntimeCapabilities {
+        let prefill_packet_capacity = self.prefill_packet_capacity();
+        crate::model::RuntimeCapabilities {
+            backend: crate::backend::Backend::Ascend,
+            max_context: self.max_context(),
+            vocab: self.vocab(),
+            mtp_drafts: self.mtp_drafts(),
+            batching_supported: self.batching_supported(),
+            prefill_packet_capacity,
+            latency_prefill_capacity: prefill_packet_capacity,
+            deferred_image_parallelism: self.vision_parallelism(),
+            prefix_cache_enabled: self.prefix_cache_enabled(),
+        }
+    }
+    fn expert_cache_statistics(&self) -> Option<crate::execution::ExpertCacheStatistics> {
+        Runtime::expert_cache_statistics(self)
+    }
+    fn frontend_assets(&self) -> &BTreeMap<String, String> {
+        Runtime::frontend_assets(self)
+    }
+    fn scheduler_statistics(&self) -> scheduler::Statistics {
+        Runtime::scheduler_statistics(self)
+    }
+    fn vision(&self) -> Option<&crate::vision::VisionSpec> {
+        Runtime::vision(self)
+    }
+    fn speculation_statistics(&self) -> Option<&crate::mtp::Statistics> {
+        Runtime::speculation_statistics(self)
+    }
+    fn prefix_statistics(&self) -> &crate::prefix::Statistics {
+        Runtime::prefix_statistics(self)
+    }
+    fn estimated_request_cost(
+        &self,
+        input: &[u32],
+        images: &[crate::vision::ImageInput],
+    ) -> Result<scheduler::Waiting> {
+        Runtime::estimated_request_cost(self, input, images)
+    }
+    fn request_hint(
+        &self,
+        input: &[u32],
+        images: &[crate::vision::ImageInput],
+        audios: &[crate::audio::AudioInput],
+    ) -> Result<scheduler::RequestHint> {
+        Runtime::request_hint(self, input, images, audios)
+    }
+    fn estimated_hint_cost(&self, hint: &scheduler::RequestHint) -> Result<scheduler::Waiting> {
+        Runtime::estimated_hint_cost(self, hint)
+    }
+    fn share_prefill_checkpoint(
+        &mut self,
+        request: &mut crate::model::ProviderRequest,
+        hint: &scheduler::RequestHint,
+    ) -> Result<bool> {
+        Runtime::share_prefill_checkpoint(self, request.downcast_mut()?, hint)
+    }
+    fn decode_admission_allowed(
+        &self,
+        active: &[&crate::model::ProviderRequest],
+        prompt_tokens: usize,
+        options: &scheduler::Options,
+    ) -> bool {
+        let active: Vec<_> = active
+            .iter()
+            .filter_map(|r| r.downcast_ref::<Request>())
+            .collect();
+        Runtime::decode_admission_allowed(self, &active, prompt_tokens, options)
+    }
+    fn can_admit_borrowed(
+        &mut self,
+        input: &crate::model::AdmissionInput<'_>,
+        options: &scheduler::Options,
+    ) -> Result<bool> {
+        Runtime::can_admit_borrowed(self, input, options)
+    }
+    fn start_request(
+        &mut self,
+        input: GenerationInput,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<crate::model::ProviderRequest> {
+        Runtime::start_request(self, input, cancelled).map(crate::model::ProviderRequest::new)
+    }
+    fn advance_requests(
+        &mut self,
+        requests: &mut [&mut crate::model::ProviderRequest],
+        options: &scheduler::Options,
+    ) -> Result<Vec<StepOutput>> {
+        let mut reqs = requests
+            .iter_mut()
+            .map(|r| r.downcast_mut::<Request>())
+            .collect::<Result<Vec<_>>>()?;
+        Runtime::advance_requests(self, &mut reqs, options)
+    }
+    fn advance_requests_with(
+        &mut self,
+        requests: &mut [&mut crate::model::ProviderRequest],
+        options: &scheduler::Options,
+        maintenance: &mut dyn FnMut(),
+    ) -> Result<Vec<StepOutput>> {
+        let mut reqs = requests
+            .iter_mut()
+            .map(|r| r.downcast_mut::<Request>())
+            .collect::<Result<Vec<_>>>()?;
+        Runtime::advance_requests_with(self, &mut reqs, options, maintenance)
+    }
+    fn finish_request(
+        &mut self,
+        request: &mut crate::model::ProviderRequest,
+        cache: bool,
+    ) -> Result<()> {
+        Runtime::finish_request(self, request.downcast_mut()?, cache)
+    }
+    fn cached_prefix_tokens(
+        &self,
+        input: &[u32],
+        images: &[crate::vision::ImageInput],
+    ) -> Result<usize> {
+        Runtime::cached_prefix_tokens(self, input, images)
+    }
+    fn set_prefix_cache_hints(&mut self, positions: Vec<usize>) {
+        Runtime::set_prefix_cache_hints(self, positions)
+    }
+    fn warmup_serving(&mut self, _max_active: usize) -> Result<()> {
+        let greedy = crate::sampling::Options {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        Runtime::generate(self, &[0], 1, &greedy, || false, |_| true).map(|_| ())
+    }
+    fn generate(
+        &mut self,
+        input: &[u32],
+        limit: usize,
+        options: &crate::sampling::Options,
+        cancelled: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<usize> {
+        Runtime::generate(self, input, limit, options, cancelled, emit)
+    }
+    fn generate_visual(
+        &mut self,
+        input: &[u32],
+        images: &[crate::vision::ImageInput],
+        limit: usize,
+        options: &crate::sampling::Options,
+        cancelled: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<usize> {
+        Runtime::generate_visual(self, input, images, limit, options, cancelled, emit)
+    }
+}
+
 fn should_store_prefill_checkpoint(
     request: &Request,
     stride: usize,
@@ -1708,39 +1862,6 @@ fn should_store_prefill_checkpoint(
                 && request.offset >= 512
                 && request.offset.saturating_sub(request.prefix.cached_tokens) >= 512
                 && request.input.len() - request.offset == keep)
-}
-
-fn drive_generation(
-    request: &mut Request,
-    cancelled: &impl Fn() -> bool,
-    mut advance: impl FnMut(&mut Request) -> Result<Vec<StepOutput>>,
-    mut emit: impl FnMut(u32) -> bool,
-) -> Result<(usize, bool)> {
-    let mut delivered = 0;
-    let mut stopped = false;
-    while !request.is_finished() && !stopped {
-        if cancelled() {
-            return Err("Request cancelled".into());
-        }
-        for step in advance(request)? {
-            for token in step.tokens {
-                delivered += 1;
-                if !emit(token) {
-                    stopped = true;
-                    break;
-                }
-            }
-        }
-        if let Some(error) = request.failure() {
-            return Err(error.to_owned());
-        }
-    }
-    if let Some(error) = request.failure() {
-        return Err(error.to_owned());
-    }
-    let cache =
-        request.failure().is_none() && delivered == request.generated_tokens() && !cancelled();
-    Ok((delivered, cache))
 }
 
 #[allow(clippy::too_many_arguments)]
