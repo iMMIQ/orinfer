@@ -305,6 +305,53 @@ def _cd_pass_torch(q_t, r_t, h_damped, perm, s_t):
     return q_f.to(dtype=torch.int8)
 
 
+_TILELANG_MOD = None
+_TILELANG_CHECKED = False
+
+
+def _get_tilelang_quant(device: str):
+    """Lazily load TileLang CUDA quantization kernels when running on a CUDA device."""
+    global _TILELANG_MOD, _TILELANG_CHECKED
+    if not str(device).startswith("cuda"):
+        return None
+    if not _TILELANG_CHECKED:
+        _TILELANG_CHECKED = True
+        try:
+            from kernels.cuda.operators import quant_gptq as tl_q
+
+            _TILELANG_MOD = tl_q
+        except Exception as exc:
+            print(
+                f"Note: TileLang CUDA kernels unavailable ({exc}); using PyTorch fallback",
+                flush=True,
+            )
+            _TILELANG_MOD = None
+    return _TILELANG_MOD
+
+
+def _read_expert_matrix_dev(ckpt: Checkpoint, name: str, dev: str, tl_mod=None):
+    """Read an official expert weight matrix onto device, using TileLang MXFP4 decode on CUDA."""
+    import torch
+
+    if tl_mod is not None and str(dev).startswith("cuda"):
+        meta = ckpt.metadata(name)
+        if meta["dtype"] == "I8":
+            scale_name = name.removesuffix("weight") + "scale"
+            s_meta = ckpt.metadata(scale_name)
+            if s_meta["dtype"] == "F8_E8M0":
+                n, k_packed = int(meta["shape"][0]), int(meta["shape"][1])
+                p_raw = np.frombuffer(ckpt.read_rows(name, 0, n), dtype=np.uint8).reshape(
+                    n, k_packed
+                )
+                s_raw = np.frombuffer(ckpt.read_rows(scale_name, 0, n), dtype=np.uint8).reshape(
+                    n, k_packed // 16
+                )
+                p_t = torch.from_numpy(p_raw.copy()).to(dev, non_blocking=True)
+                s_t = torch.from_numpy(s_raw.copy()).to(dev, non_blocking=True)
+                return tl_mod.decode_mxfp4_tilelang(p_t, s_t)
+    return torch.from_numpy(ckpt.matrix(name)).to(dev)
+
+
 def gptq_quantize_torch(
     w_t,
     h_t,
@@ -314,15 +361,22 @@ def gptq_quantize_torch(
     cd_pass_fn=None,
     cd_iters: int = 0,
     cd_threads: int = 8,
+    use_tilelang: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Act-Order Blocked Hessian-GPTQ + exact closed-form H-optimal scale (+ optional CD)."""
     import torch
 
     w = w_t.to(dtype=torch.float32).contiguous()
     n, k = w.shape
+    tl_mod = _get_tilelang_quant(str(w.device)) if use_tilelang else None
     perm, invperm, hinv_ch, h_damped, _ = factor_hessian_torch(h_t, damp_frac=damp_frac)
     hd_p = torch.diagonal(h_damped).index_select(0, perm).contiguous()
-    q_t, _ = blocked_gptq_torch(w, hinv_ch, perm, invperm, hd_p, block_size=block_size)
+    if tl_mod is not None:
+        q_t, _ = tl_mod.blocked_gptq_tilelang(
+            w, hinv_ch, perm, invperm, hd_p, block_size=block_size
+        )
+    else:
+        q_t, _ = blocked_gptq_torch(w, hinv_ch, perm, invperm, hd_p, block_size=block_size)
 
     wh = w @ h_damped
     qf = q_t.to(dtype=torch.float32)
@@ -332,7 +386,16 @@ def gptq_quantize_torch(
     s_t = (num / den).clamp_min(1e-30)
 
     if cd_iters > 0:
-        if cd_pass_fn is not None:
+        if tl_mod is not None:
+            for _ in range(cd_iters):
+                r_t = wh - s_t[:, None] * qh
+                tl_mod.gptq_cd_pass_tilelang(h_damped, perm, s_t, q_t, r_t)
+                qf = q_t.to(dtype=torch.float32)
+                qh = qf @ h_damped
+                num = (wh * qf).sum(dim=1)
+                den = (qh * qf).sum(dim=1).clamp_min(1e-30)
+                s_t = (num / den).clamp_min(1e-30)
+        elif cd_pass_fn is not None:
             h_np = np.ascontiguousarray(h_damped.cpu().numpy(), dtype=np.float32)
             hd_full = np.ascontiguousarray(np.diag(h_np), dtype=np.float32)
             perm_np = np.ascontiguousarray(perm.cpu().numpy(), dtype=np.int32)
@@ -839,6 +902,7 @@ def bootstrap_environment(
         "inference/config.json",
         "inference/model.py",
         "inference/engram.py",
+        "inference/image_processor.py",
         "inference/vision.py",
         "inference/kernel.py",
     ]
@@ -1782,25 +1846,27 @@ def run_phase2_audit(
                 y_w4 = torch.zeros((n_tot, cfg.dim), dtype=torch.float32, device=dev)
                 nmse_u_list, nmse_d_list = [], []
 
+                tl_mod = _get_tilelang_quant(dev)
+                ssz_fn = tl_mod.ssz_w4_tilelang if tl_mod is not None else ssz_w4_torch
                 for e in range(cfg.n_routed_experts):
                     p0, p1 = int(bounds[e]), int(bounds[e + 1])
                     n_e = p1 - p0
                     if n_e == 0:
                         continue
                     ep = f"{prefix}.ffn.experts.{e}"
-                    w1_t = torch.from_numpy(ckpt.matrix(f"{ep}.w1.weight")).to(dev)
-                    w3_t = torch.from_numpy(ckpt.matrix(f"{ep}.w3.weight")).to(dev)
-                    w2_t = torch.from_numpy(ckpt.matrix(f"{ep}.w2.weight")).to(dev)
+                    w1_t = _read_expert_matrix_dev(ckpt, f"{ep}.w1.weight", dev, tl_mod)
+                    w3_t = _read_expert_matrix_dev(ckpt, f"{ep}.w3.weight", dev, tl_mod)
+                    w2_t = _read_expert_matrix_dev(ckpt, f"{ep}.w2.weight", dev, tl_mod)
                     w1_bf, w3_bf, w2_bf = (
                         w1_t.to(torch.bfloat16),
                         w3_t.to(torch.bfloat16),
                         w2_t.to(torch.bfloat16),
                     )
 
-                    # GPU SSZ W4 quantization for this active expert.
+                    # GPU SSZ W4 quantization (TileLang-accelerated on CUDA) for this active expert.
                     w_up_t = torch.cat([w1_t, w3_t], dim=0)
-                    q_u, s_u, nm_u = ssz_w4_torch(w_up_t)
-                    q_d, s_d, nm_d = ssz_w4_torch(w2_t)
+                    q_u, s_u, nm_u = ssz_fn(w_up_t)
+                    q_d, s_d, nm_d = ssz_fn(w2_t)
                     nmse_u_list.append(nm_u)
                     nmse_d_list.append(nm_d)
                     w_up_hat = (q_u.float() * s_u[:, None]).to(torch.bfloat16)
@@ -2558,6 +2624,8 @@ def run_phase3_calibrate_and_stream(
                 swsq_cnt = 0
                 cd_iters_up = 1 if (layer_id in cd_set and not is_w8) else 0
 
+                tl_mod = _get_tilelang_quant(dev)
+                ssz_fn = tl_mod.ssz_w4_tilelang if tl_mod is not None else ssz_w4_torch
                 for e in range(cfg.n_routed_experts):
                     ep = f"{prefix}.ffn.experts.{e}"
                     p0, p1 = int(bounds[e]), int(bounds[e + 1])
@@ -2565,12 +2633,9 @@ def run_phase3_calibrate_and_stream(
                     if group_already_done and n_e == 0:
                         continue
 
-                    w1_np = ckpt.matrix(f"{ep}.w1.weight")
-                    w3_np = ckpt.matrix(f"{ep}.w3.weight")
-                    w2_np = ckpt.matrix(f"{ep}.w2.weight")
-                    w1_f = torch.from_numpy(w1_np).to(dev)
-                    w3_f = torch.from_numpy(w3_np).to(dev)
-                    w2_f = torch.from_numpy(w2_np).to(dev)
+                    w1_f = _read_expert_matrix_dev(ckpt, f"{ep}.w1.weight", dev, tl_mod)
+                    w3_f = _read_expert_matrix_dev(ckpt, f"{ep}.w3.weight", dev, tl_mod)
+                    w2_f = _read_expert_matrix_dev(ckpt, f"{ep}.w2.weight", dev, tl_mod)
                     w1_bf, w3_bf, w2_bf = (
                         w1_f.to(torch.bfloat16),
                         w3_f.to(torch.bfloat16),
@@ -2693,7 +2758,7 @@ def run_phase3_calibrate_and_stream(
                                     w2_q, H_dn_use, damp_frac=damp_dn, block_size=128, cd_iters=0
                                 )
                             else:
-                                q_d_t, s_d_t, nm_d = ssz_w4_torch(w2_q)
+                                q_d_t, s_d_t, nm_d = ssz_fn(w2_q)
                                 q_d = q_d_t.cpu().numpy().astype(np.int8)
                                 s_d = s_d_t.cpu().numpy().astype(np.float32)
 
@@ -3751,14 +3816,19 @@ def main() -> None:
         torch.backends.cudnn.allow_tf32 = False
         gpu_name = torch.cuda.get_device_name(dev)
         vram_gb = torch.cuda.get_device_properties(dev).total_memory / (1 << 30)
-        print(f"Running on {dev}: {gpu_name} ({vram_gb:.1f} GiB VRAM, TF32=False)", flush=True)
+        tl_mod = _get_tilelang_quant(dev)
+        tl_tag = "TileLang=ON" if tl_mod is not None else "TileLang=OFF (PyTorch fallback)"
+        print(
+            f"Running on {dev}: {gpu_name} ({vram_gb:.1f} GiB VRAM, TF32=False, {tl_tag})",
+            flush=True,
+        )
     else:
         print("Running on CPU", flush=True)
 
     work_dir = args.work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     os.environ["HF_HUB_CACHE"] = str(work_dir / "hf_cache")
-    os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
 
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     if not token:
