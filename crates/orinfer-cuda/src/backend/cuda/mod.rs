@@ -123,6 +123,29 @@ pub struct RunReport {
     pub scope: &'static str,
 }
 
+pub(crate) const HOT_FIXED_L2_THRESHOLD: usize = 256 * 1024;
+
+/// Computes `(persisting_bytes, window_bytes, hit_ratio)` for the SM80+ L2
+/// access-policy window over the contiguous hot fixed-arena prefix.
+///
+/// Caps persisting L2 set-aside at half the hardware maximum (1.375 MiB on
+/// Orin's 4 MiB L2) so at least half of L2 stays available for streaming
+/// weights and KV tiles.
+pub(crate) fn l2_persistence_window(
+    hot_bytes: usize,
+    max_persisting: usize,
+    max_window: usize,
+) -> Option<(usize, usize, f32)> {
+    let cap = max_persisting / 2;
+    if hot_bytes == 0 || cap == 0 || max_window == 0 {
+        return None;
+    }
+    let window_bytes = hot_bytes.min(max_window);
+    let persisting_bytes = window_bytes.min(cap);
+    let hit_ratio = (persisting_bytes as f32 / window_bytes as f32).clamp(0.0, 1.0);
+    Some((persisting_bytes, window_bytes, hit_ratio))
+}
+
 // Raw handles make this private owner !Send/!Sync. No CUDA context or allocation
 // is borrowed by outside code, and all resources belong to the retained context.
 pub(crate) struct Session {
@@ -131,6 +154,7 @@ pub(crate) struct Session {
     pub(crate) device: i32,
     pub(crate) previous: sys::CUcontext,
     pub(crate) retained: bool,
+    pub(crate) l2_persisting: bool,
     pub(crate) stream: sys::CUstream,
     pub(crate) buffers: Vec<u64>,
     pub(crate) virtual_buffers: std::cell::RefCell<virtual_memory::Reservations>,
@@ -160,6 +184,7 @@ impl Session {
             device: 0,
             previous: ptr::null_mut(),
             retained: false,
+            l2_persisting: false,
             stream: ptr::null_mut(),
             buffers: vec![],
             virtual_buffers: Default::default(),
@@ -176,6 +201,67 @@ impl Session {
             parallel_handles: Default::default(),
             transfers: Default::default(),
         }
+    }
+    pub(crate) fn configure_l2_persistence(&mut self, base: u64, hot_bytes: usize) -> Result<()> {
+        if base == 0 || hot_bytes == 0 || self.stream.is_null() {
+            return Ok(());
+        }
+        let (mut max_persisting, mut max_window) = (0, 0);
+        // SAFETY: Active device and stream are owned by this session. Querying
+        // attributes writes scalar locals; unsupported GPUs return 0 or
+        // CUDA_ERROR_NOT_SUPPORTED and leave the default L2 policy untouched.
+        unsafe {
+            let status_p = sys::cuDeviceGetAttribute(
+                &mut max_persisting,
+                sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE,
+                self.device,
+            );
+            let status_w = sys::cuDeviceGetAttribute(
+                &mut max_window,
+                sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE,
+                self.device,
+            );
+            if status_p != sys::CUresult::CUDA_SUCCESS
+                || status_w != sys::CUresult::CUDA_SUCCESS
+                || max_persisting <= 0
+                || max_window <= 0
+            {
+                return Ok(());
+            }
+            let Some((persisting_bytes, window_bytes, hit_ratio)) =
+                l2_persistence_window(hot_bytes, max_persisting as usize, max_window as usize)
+            else {
+                return Ok(());
+            };
+            let limit_status = sys::cuCtxSetLimit(
+                sys::CUlimit::CU_LIMIT_PERSISTING_L2_CACHE_SIZE,
+                persisting_bytes,
+            );
+            if limit_status == sys::CUresult::CUDA_ERROR_NOT_SUPPORTED {
+                return Ok(());
+            }
+            check(limit_status, "configure persisting L2 cache size")?;
+            let attr = sys::CUstreamAttrValue {
+                accessPolicyWindow: sys::CUaccessPolicyWindow {
+                    base_ptr: base as *mut c_void,
+                    num_bytes: window_bytes,
+                    hitRatio: hit_ratio,
+                    hitProp: sys::CUaccessProperty::CU_ACCESS_PROPERTY_PERSISTING,
+                    missProp: sys::CUaccessProperty::CU_ACCESS_PROPERTY_NORMAL,
+                },
+            };
+            let attr_status = sys::cuStreamSetAttribute(
+                self.stream,
+                sys::CUstreamAttrID::CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+                &attr,
+            );
+            if attr_status != sys::CUresult::CUDA_SUCCESS {
+                let _ = sys::cuCtxSetLimit(sys::CUlimit::CU_LIMIT_PERSISTING_L2_CACHE_SIZE, 0);
+                check(attr_status, "configure L2 access policy window")?;
+            }
+            self.l2_persisting = true;
+        }
+        Ok(())
     }
     pub(crate) fn cleanup(&mut self) -> Result<()> {
         let mut errors = vec![];
@@ -250,6 +336,36 @@ impl Session {
             }
             for module in self.modules.get_mut().drain(..) {
                 record(sys::cuModuleUnload(module), "unload module");
+            }
+            if self.l2_persisting {
+                if !self.stream.is_null() {
+                    let reset = sys::CUstreamAttrValue {
+                        accessPolicyWindow: sys::CUaccessPolicyWindow {
+                            base_ptr: ptr::null_mut(),
+                            num_bytes: 0,
+                            hitRatio: 0.0,
+                            hitProp: sys::CUaccessProperty::CU_ACCESS_PROPERTY_NORMAL,
+                            missProp: sys::CUaccessProperty::CU_ACCESS_PROPERTY_NORMAL,
+                        },
+                    };
+                    record(
+                        sys::cuStreamSetAttribute(
+                            self.stream,
+                            sys::CUstreamAttrID::CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+                            &reset,
+                        ),
+                        "reset L2 access policy window",
+                    );
+                }
+                record(
+                    sys::cuCtxResetPersistingL2Cache(),
+                    "reset persisting L2 cache",
+                );
+                record(
+                    sys::cuCtxSetLimit(sys::CUlimit::CU_LIMIT_PERSISTING_L2_CACHE_SIZE, 0),
+                    "reset persisting L2 cache limit",
+                );
+                self.l2_persisting = false;
             }
             if !self.stream.is_null() {
                 record(sys::cuStreamDestroy_v2(self.stream), "destroy stream");
@@ -537,7 +653,16 @@ pub fn run(x: Loaded) -> Result<RunReport> {
                 ),
                 "default shared memory limit",
             )?;
-            if u64::from(k.shared_memory_bytes) + staticsmem as u64 > default_shared as u64 {
+            if k.shared_memory_bytes == 0 && staticsmem == 0 {
+                check(
+                    sys::cuFuncSetAttribute(
+                        function,
+                        sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                        sys::CUshared_carveout::CU_SHAREDMEM_CARVEOUT_MAX_L1 as i32,
+                    ),
+                    "prefer max L1 cache carveout",
+                )?;
+            } else if u64::from(k.shared_memory_bytes) + staticsmem as u64 > default_shared as u64 {
                 check(
                     sys::cuFuncSetAttribute(
                         function,
@@ -778,5 +903,85 @@ mod tests {
     fn rejects_nonfinite_numerical_validation() {
         assert!(errors(&[f32::NAN], &[1.0]).is_err());
         assert_eq!(errors(&[1.0, 2.0], &[1.0, 2.0]).unwrap(), (0.0, 0.0));
+    }
+    #[test]
+    fn l2_persistence_window_caps_set_aside_and_computes_hit_ratio() {
+        // Orin SM87: 2,883,584 B max persisting L2 -> cap at half (1,441,792 B).
+        let max_p = 2_883_584;
+        let max_w = 134_217_728;
+        assert_eq!(l2_persistence_window(0, max_p, max_w), None);
+        assert_eq!(l2_persistence_window(65536, 0, max_w), None);
+        assert_eq!(l2_persistence_window(65536, max_p, 0), None);
+        assert_eq!(
+            l2_persistence_window(512 * 1024, max_p, max_w),
+            Some((512 * 1024, 512 * 1024, 1.0))
+        );
+        let (p, w, ratio) = l2_persistence_window(4 * 1024 * 1024, max_p, max_w).unwrap();
+        assert_eq!(p, max_p / 2);
+        assert_eq!(w, 4 * 1024 * 1024);
+        assert!((ratio - (p as f32 / w as f32)).abs() < 1e-6);
+    }
+    #[test]
+    #[ignore = "requires exclusive GPU experiment lock"]
+    fn l2_persistence_window_and_graph_capture_work_on_sm87() {
+        let mut s = Session::new(Driver::load().unwrap());
+        let mut base = 0u64;
+        let bytes = 512 * 1024usize;
+        // SAFETY: Session retains context, stream, buffer, and graph for synchronized cleanup.
+        unsafe {
+            check(sys::cuInit(0), "l2 test init").unwrap();
+            check(sys::cuDeviceGet(&mut s.device, 0), "l2 test device").unwrap();
+            check(sys::cuCtxGetCurrent(&mut s.previous), "l2 test previous").unwrap();
+            let mut context = ptr::null_mut();
+            check(
+                sys::cuDevicePrimaryCtxRetain(&mut context, s.device),
+                "l2 test context",
+            )
+            .unwrap();
+            s.retained = true;
+            check(sys::cuCtxSetCurrent(context), "l2 test current").unwrap();
+            check(sys::cuStreamCreate(&mut s.stream, 1), "l2 test stream").unwrap();
+            check(sys::cuMemAlloc_v2(&mut base, bytes), "l2 test alloc").unwrap();
+            s.buffers.push(base);
+        }
+        s.configure_l2_persistence(base, bytes).unwrap();
+        assert!(s.l2_persisting);
+        // Verify stream with L2 persistence window cleanly captures & replays a CUDA Graph.
+        // SAFETY: Session owns the live stream, allocation, and captured graph handles.
+        unsafe {
+            check(
+                sys::cuStreamBeginCapture_v2(
+                    s.stream,
+                    sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+                ),
+                "l2 test begin capture",
+            )
+            .unwrap();
+            s.capturing = true;
+            check(
+                sys::cuMemsetD8Async(base, 0x5a, bytes, s.stream),
+                "l2 test memset in graph",
+            )
+            .unwrap();
+            let code = sys::cuStreamEndCapture(s.stream, &mut s.graph);
+            s.capturing = false;
+            check(code, "l2 test end capture").unwrap();
+            check(
+                sys::cuGraphInstantiateWithFlags(&mut s.exec, s.graph, 0),
+                "l2 test instantiate",
+            )
+            .unwrap();
+            check(sys::cuGraphLaunch(s.exec, s.stream), "l2 test replay").unwrap();
+            check(sys::cuStreamSynchronize(s.stream), "l2 test sync").unwrap();
+            let mut out = vec![0u8; 64];
+            check(
+                sys::cuMemcpyDtoH_v2(out.as_mut_ptr().cast(), base, out.len()),
+                "l2 test readback",
+            )
+            .unwrap();
+            assert!(out.iter().all(|&b| b == 0x5a));
+        }
+        s.cleanup().unwrap();
+        assert!(!s.l2_persisting);
     }
 }

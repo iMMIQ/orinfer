@@ -22,15 +22,7 @@ from kernels.cuda.model.e8p_core import (
 )
 from kernels.shared.rows import row_count
 
-SOURCE = (
-    EXACT_SOURCE
-    + DENSE_SOURCE
-    + r"""
-// Move parity out of the selector: flipping its first bit changes the low
-// nibble by 0xe, while parity changes every decoded nibble by 0x1.
-__device__ __forceinline__ unsigned nib_prefill(unsigned c,unsigned b){unsigned pp=__popc(c&255u)&1u;unsigned sel=(c&0x33u)|((c&0xccu)<<6);return b^__byte_perm(0xeee00e00u,0u,sel)^(pp*0x1111111fu);}
-"""
-)
+SOURCE = EXACT_SOURCE + DENSE_SOURCE
 
 
 def _split_a8_block(K):
@@ -440,7 +432,7 @@ def e8p_prefill_grouped(
                                 else:
                                     code = T.cast(packed[slot, n, col], T.uint32)
                                     v[rr] = T.call_pure_extern(
-                                        "uint32", "nib_prefill", code, book[code >> 8]
+                                        "uint32", "nib_fast", code, book[code >> 8]
                                     )
                             for stripe in T.unroll(stripes):
                                 if not sparse_rows or stripe * 8 < count:

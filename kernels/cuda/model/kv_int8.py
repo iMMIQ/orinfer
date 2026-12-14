@@ -9,16 +9,31 @@ from orinfer_build.compiler.cuda.common import orin_jit
 HALF2_SOURCE = r"""
 #include <cuda_fp16.h>
 union KvHalf2Bits { unsigned int bits; __half2 value; };
+__device__ __forceinline__ unsigned int kv_scale_clamped_pair(
+    unsigned int packed, __half2 scale, __half2 bias, __half2 lower, __half2 upper) {
+    KvHalf2Bits values{packed ^ 0x00800080u};
+    values.value = __hmul2(__hsub2(values.value, bias), scale);
+    values.value = __hmin2(__hmax2(values.value, lower), upper);
+    return values.bits;
+}
 __device__ __forceinline__ unsigned int kv_dequant_pair(unsigned int code, unsigned short scale_bits) {
-    KvHalf2Bits values{0}, bias{0}, scale{0}, result{0}, lower{0}, upper{0};
-    // Encode unsigned bytes xor 128 as exact FP16 integers 1024..1279.
-    values.bits = (((code & 0xffu) | ((code & 0xff00u) << 8)) ^ 0x00800080u) | 0x64006400u;
-    bias.bits = 0x64806480u; // 1152 in both lanes
-    scale.bits = static_cast<unsigned int>(scale_bits) | (static_cast<unsigned int>(scale_bits) << 16);
-    result.value = __hmul2(__hsub2(values.value, bias.value), scale.value);
-    lower.bits = 0xfbfffbffu; upper.bits = 0x7bff7bffu;
-    result.value = __hmin2(__hmax2(result.value, lower.value), upper.value);
-    return result.bits;
+    unsigned int packed;
+    // Place signed bytes in FP16 mantissa with 0x64 exponent (1024..1279 after XOR 0x80).
+    asm("prmt.b32 %0, %1, %2, 0x5150;" : "=r"(packed) : "r"(code), "r"(0x64006400u));
+    KvHalf2Bits bias{0x64806480u}, scale{static_cast<unsigned int>(scale_bits) * 0x00010001u};
+    KvHalf2Bits lower{0xfbfffbffu}, upper{0x7bff7bffu};
+    return kv_scale_clamped_pair(packed, scale.value, bias.value, lower.value, upper.value);
+}
+__device__ __forceinline__ void kv_dequant_store4(
+    void* dst, unsigned int word, unsigned short scale_bits) {
+    unsigned int p0, p1;
+    asm("prmt.b32 %0, %1, %2, 0x5150;" : "=r"(p0) : "r"(word), "r"(0x64006400u));
+    asm("prmt.b32 %0, %1, %2, 0x5352;" : "=r"(p1) : "r"(word), "r"(0x64006400u));
+    KvHalf2Bits bias{0x64806480u}, scale{static_cast<unsigned int>(scale_bits) * 0x00010001u};
+    KvHalf2Bits lower{0xfbfffbffu}, upper{0x7bff7bffu};
+    *reinterpret_cast<uint2*>(dst) = make_uint2(
+        kv_scale_clamped_pair(p0, scale.value, bias.value, lower.value, upper.value),
+        kv_scale_clamped_pair(p1, scale.value, bias.value, lower.value, upper.value));
 }
 """
 
@@ -39,18 +54,24 @@ def int8_kv_tile(block_n, dimension=256, threads=128):
                 vw = V[batch, token, head * (dimension // 4) + d]
                 sk = T.reinterpret(T.uint16, KS[batch, token, head * (dimension // 64) + d // 16])
                 sv = T.reinterpret(T.uint16, VS[batch, token, head * (dimension // 64) + d // 16])
-                k0 = T.call_extern("uint32", "kv_dequant_pair", kw, sk)
-                k1 = T.call_extern("uint32", "kv_dequant_pair", kw >> 16, sk)
-                v0 = T.call_extern("uint32", "kv_dequant_pair", vw, sv)
-                v1 = T.call_extern("uint32", "kv_dequant_pair", vw >> 16, sv)
-                k[j, d * 4] = T.reinterpret(T.float16, T.cast(k0 & 65535, T.uint16))
-                k[j, d * 4 + 1] = T.reinterpret(T.float16, T.cast(k0 >> 16, T.uint16))
-                k[j, d * 4 + 2] = T.reinterpret(T.float16, T.cast(k1 & 65535, T.uint16))
-                k[j, d * 4 + 3] = T.reinterpret(T.float16, T.cast(k1 >> 16, T.uint16))
-                v[j, d * 4] = T.reinterpret(T.float16, T.cast(v0 & 65535, T.uint16))
-                v[j, d * 4 + 1] = T.reinterpret(T.float16, T.cast(v0 >> 16, T.uint16))
-                v[j, d * 4 + 2] = T.reinterpret(T.float16, T.cast(v1 & 65535, T.uint16))
-                v[j, d * 4 + 3] = T.reinterpret(T.float16, T.cast(v1 >> 16, T.uint16))
+                T.evaluate(
+                    T.call_extern(
+                        "void",
+                        "kv_dequant_store4",
+                        T.access_ptr(k[j, d * 4], "w", 4),
+                        kw,
+                        sk,
+                    )
+                )
+                T.evaluate(
+                    T.call_extern(
+                        "void",
+                        "kv_dequant_store4",
+                        T.access_ptr(v[j, d * 4], "w", 4),
+                        vw,
+                        sv,
+                    )
+                )
             else:
                 for lane in T.unroll(4):
                     k[j, d * 4 + lane] = 0.0

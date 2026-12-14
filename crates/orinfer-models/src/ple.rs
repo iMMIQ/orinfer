@@ -8,6 +8,7 @@ use crate::{
     artifact::{FileIdentity, Result},
     cpu_lookup::{WorkerPool, build_e8p_grid, history_tail, lock_unpoisoned, sha256_file},
 };
+#[cfg(any(test, not(target_arch = "aarch64")))]
 use half::f16;
 use memmap2::{Advice, Mmap, MmapOptions};
 use serde::Deserialize;
@@ -132,7 +133,17 @@ fn decode_row_fast_into(
     // any u16 index is in bounds, `signed_inv` has 128 f32 elements, and
     // `dst_bytes` has `ROW_OUT_BYTES` (256) writable bytes.
     unsafe {
-        let scale = f16::from_bits(u16::from_le_bytes([raw[0], raw[1]])).to_f32();
+        let scale_bits = u16::from_le_bytes([raw[0], raw[1]]);
+        let scale: f32;
+        // SAFETY: Baseline ARMv8.0-A scalar FCVT converts IEEE-754 binary16 to binary32 exactly.
+        core::arch::asm!(
+            "fmov {tmp:s}, {bits:w}",
+            "fcvt {out:s}, {tmp:h}",
+            bits = in(reg) u32::from(scale_bits),
+            tmp = lateout(vreg) _,
+            out = lateout(vreg) scale,
+            options(pure, nomem, nostack),
+        );
         // Exact integer 128-point Walsh-Hadamard Transform in int16x8_t:
         // |q0|, |q1| <= 11 => |4*q0 + q1| <= 55 => max after 7 stages is 55*128 = 7040 << i16::MAX,
         // and all integers in [-7040, 7040] are exact in IEEE-754 f32.
@@ -142,7 +153,8 @@ fn decode_row_fast_into(
             let word = u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
             let q0 = vld1_s8(grid[(word & 0xFFFF) as usize].as_ptr());
             let q1 = vld1_s8(grid[(word >> 16) as usize].as_ptr());
-            let sum_16 = vaddq_s16(vshlq_n_s16::<2>(vmovl_s8(q0)), vmovl_s8(q1));
+            // SSHLL #2 + SADDW fuses widen-shift and widen-add into 2 NEON instructions.
+            let sum_16 = vaddw_s8(vshll_n_s8::<2>(q0), q1);
             // Stage 0 (stride 1): [a0,a1,a2,a3,a4,a5,a6,a7] -> [a0+a1,a0-a1,...]
             let even0 = vuzp1q_s16(sum_16, sum_16);
             let odd0 = vuzp2q_s16(sum_16, sum_16);

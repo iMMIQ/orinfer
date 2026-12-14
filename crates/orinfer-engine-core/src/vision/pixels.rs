@@ -14,6 +14,44 @@ pub fn encode(image: &ImageInput, spec: &VisionSpec) -> Result<Vec<u8>> {
         .ok_or("Image upload extent overflow")?;
     let mut output = vec![0u8; bytes];
     if image.rgb.is_empty() {
+        #[cfg(target_arch = "aarch64")]
+        if matches!(spec.dtype, Precision::F16) {
+            use std::arch::aarch64::vld1q_f32;
+            for (source, destination) in image
+                .pixels
+                .chunks_exact(logical)
+                .zip(output.chunks_exact_mut(stride))
+            {
+                let mut i = 0usize;
+                while i + 8 <= logical {
+                    // SAFETY: `i + 8 <= logical == source.len()` and `2 * (i + 8) <= stride == destination.len()`.
+                    // Baseline ARMv8.0-A AdvSIMD FCVTN/FCVTN2 converts eight f32 pixels to IEEE-754 RN f16.
+                    unsafe {
+                        let a = vld1q_f32(source.as_ptr().add(i));
+                        let b = vld1q_f32(source.as_ptr().add(i + 4));
+                        let dst = destination.as_mut_ptr().add(i * 2);
+                        core::arch::asm!(
+                            "fcvtn {h:v}.4h, {a:v}.4s",
+                            "fcvtn2 {h:v}.8h, {b:v}.4s",
+                            "st1 {{{h:v}.16b}}, [{dst}]",
+                            h = out(vreg) _,
+                            a = in(vreg) a,
+                            b = in(vreg) b,
+                            dst = in(reg) dst,
+                            options(nostack),
+                        );
+                    }
+                    i += 8;
+                }
+                for (&value, target) in source[i..]
+                    .iter()
+                    .zip(destination[i * 2..logical * 2].as_chunks_mut::<2>().0)
+                {
+                    target.copy_from_slice(&half::f16::from_f32(value).to_le_bytes());
+                }
+            }
+            return Ok(output);
+        }
         let write = |output: &mut [u8], convert: fn(f32) -> [u8; 2]| {
             for (source, destination) in image
                 .pixels

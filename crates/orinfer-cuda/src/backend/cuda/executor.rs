@@ -411,7 +411,8 @@ impl Executor {
             Fixed(u64),
         }
         let mut planned = Vec::with_capacity(manifest.buffers.len());
-        let mut direct_cursor: u64 = 0;
+        let mut hot_fixed_indices = Vec::new();
+        let mut cold_fixed_indices = Vec::new();
         for b in &manifest.buffers {
             if b.data.is_some()
                 && b.access == crate::artifact::Access::Read
@@ -436,16 +437,42 @@ impl Executor {
             } else if deferred_workspace(b, scopes[&b.name])? {
                 BufferKind::Deferred
             } else {
-                direct_cursor = direct_cursor
-                    .checked_next_multiple_of(b.alignment)
-                    .ok_or("Fixed arena alignment overflow")?;
-                let offset = direct_cursor;
-                direct_cursor = direct_cursor
-                    .checked_add(bytes as u64)
-                    .ok_or("Fixed arena size overflow")?;
-                BufferKind::Fixed(offset)
+                let idx = planned.len();
+                if bytes <= super::HOT_FIXED_L2_THRESHOLD {
+                    hot_fixed_indices.push(idx);
+                } else {
+                    cold_fixed_indices.push(idx);
+                }
+                BufferKind::Fixed(0)
             };
             planned.push((b, bytes, kind));
+        }
+        // Pack small hot fixed buffers (<= 256 KiB: controls, norms, activations,
+        // small recurrent states) into the leading contiguous prefix of `fixed_base`
+        // so a single SM87 L2 access-policy window pins them without thrashing L2.
+        let mut direct_cursor: u64 = 0;
+        for &idx in &hot_fixed_indices {
+            let (b, bytes, ref mut kind) = planned[idx];
+            direct_cursor = direct_cursor
+                .checked_next_multiple_of(b.alignment)
+                .ok_or("Fixed arena alignment overflow")?;
+            let offset = direct_cursor;
+            direct_cursor = direct_cursor
+                .checked_add(bytes as u64)
+                .ok_or("Fixed arena size overflow")?;
+            *kind = BufferKind::Fixed(offset);
+        }
+        let hot_fixed_bytes = usize::try_from(direct_cursor).unwrap_or(usize::MAX);
+        for &idx in &cold_fixed_indices {
+            let (b, bytes, ref mut kind) = planned[idx];
+            direct_cursor = direct_cursor
+                .checked_next_multiple_of(b.alignment)
+                .ok_or("Fixed arena alignment overflow")?;
+            let offset = direct_cursor;
+            direct_cursor = direct_cursor
+                .checked_add(bytes as u64)
+                .ok_or("Fixed arena size overflow")?;
+            *kind = BufferKind::Fixed(offset);
         }
         let mut fixed_base = 0;
         if direct_cursor != 0 {
@@ -461,6 +488,9 @@ impl Executor {
             s.buffers.push(fixed_base);
             load_stages.cuda_allocations += 1;
             load_stages.buffer_alloc_s += allocation_started.elapsed().as_secs_f64();
+            if hot_fixed_bytes != 0 {
+                s.configure_l2_persistence(fixed_base, hot_fixed_bytes)?;
+            }
         }
         let (mut weight_io_hash_s, mut weight_upload_s) = (0.0, 0.0);
         let mut weights = crate::weights::Weights::open(base, options.verify_weights)?;

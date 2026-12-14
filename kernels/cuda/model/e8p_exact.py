@@ -12,13 +12,6 @@ from kernels.shared.rows import row_count
 
 from kernels.cuda.model.e8p_core import SOURCE, mma_pair, store_rows, low_plane, high_plane
 
-_DIRECT_SOURCE = (
-    SOURCE
-    + r"""
-__device__ __forceinline__ unsigned nib_prefill(unsigned c,unsigned b){unsigned pp=__popc(c&255u)&1u;unsigned sel=(c&0x33u)|((c&0xccu)<<6);return b^__byte_perm(0xeee00e00u,0u,sel)^(pp*0x1111111fu);}
-"""
-)
-
 
 @orin_jit
 def split_a8(rows, K, dynamic_rows=False):
@@ -116,7 +109,7 @@ def e8p_exact_grouped(
         Out: T.Tensor((rows, N), T.float16),
     ):
         with T.Kernel(T.ceildiv(N, BN), launch_tiles, threads=128) as (bx, tile):
-            T.import_source(_DIRECT_SOURCE if direct_reg else SOURCE)
+            T.import_source(SOURCE)
             if minimum_blocks > 1:
                 T.annotate_min_blocks_per_sm(minimum_blocks)
             tid = T.get_thread_binding()
@@ -289,7 +282,7 @@ def e8p_exact_grouped(
                                 c_col = lane % 4 + (rr // 2) * 4
                                 code = T.cast(packed[slot, n, c_col], T.uint32)
                                 v[rr] = T.call_pure_extern(
-                                    "uint32", "nib_prefill", code, book[code >> 8]
+                                    "uint32", "nib_fast", code, book[code >> 8]
                                 )
                             multiply(lo, hi, v, a, nt, 0)
                     else:

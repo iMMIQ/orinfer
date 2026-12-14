@@ -53,6 +53,20 @@ __device__ __forceinline__ void qsa_dequant_store_eight(
         qsa_scale_pair(__byte_perm(b, exponent, 0x5150), scale.value),
         qsa_scale_pair(__byte_perm(b, exponent, 0x5352), scale.value));
 }
+
+__device__ __forceinline__ void qsa_cp_async16_l2_128b_ef(
+    void* smem_ptr, const void* gmem_ptr, bool pred) {
+    // Sparse decode INT8 KV gathers jump across up to 16K tokens with little
+    // cross-CTA reuse; prefetch 128B sectors and mark evict_first so streaming
+    // KV does not displace hot Query, Selected, or scale tables in Orin's 4 MiB L2.
+    unsigned smem_addr = __cvta_generic_to_shared(smem_ptr);
+    int src_size = pred ? 16 : 0;
+    unsigned long long policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    asm volatile(
+        "cp.async.cg.shared.global.L2::128B.L2::cache_hint [%0], [%1], 16, %2, %3;\n"
+        :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_size), "l"(policy));
+}
 """
 
 
@@ -341,7 +355,9 @@ def sparse_attention(
                                     token = selected_tile[j]
                                     valid = token >= 0 and token <= Position[0] + row
                                     safe = T.max(token, 0)
-                                    T.ptx_cp_async(
+                                    T.call_extern(
+                                        "void",
+                                        "qsa_cp_async16_l2_128b_ef",
                                         T.tvm_access_ptr(
                                             T.type_annotation(T.uint32),
                                             raw_k.data,
@@ -356,11 +372,12 @@ def sparse_attention(
                                             4,
                                             1,
                                         ),
-                                        4,
-                                        predicate=valid,
+                                        valid,
                                     )
                                     if not single_buffer:
-                                        T.ptx_cp_async(
+                                        T.call_extern(
+                                            "void",
+                                            "qsa_cp_async16_l2_128b_ef",
                                             T.tvm_access_ptr(
                                                 T.type_annotation(T.uint32),
                                                 raw_v.data,
@@ -375,8 +392,7 @@ def sparse_attention(
                                                 4,
                                                 1,
                                             ),
-                                            4,
-                                            predicate=valid,
+                                            valid,
                                         )
                                 if async_scales:
                                     # Each group-64 scale row is one aligned 8-byte copy.
@@ -424,7 +440,9 @@ def sparse_attention(
                                     token = selected_tile[j]
                                     valid = token >= 0 and token <= Position[0] + row
                                     safe = T.max(token, 0)
-                                    T.ptx_cp_async(
+                                    T.call_extern(
+                                        "void",
+                                        "qsa_cp_async16_l2_128b_ef",
                                         T.tvm_access_ptr(
                                             T.type_annotation(T.uint32),
                                             raw_v.data,
@@ -439,8 +457,7 @@ def sparse_attention(
                                             4,
                                             1,
                                         ),
-                                        4,
-                                        predicate=valid,
+                                        valid,
                                     )
                                 T.ptx_commit_group()
                         T.gemm(q, k, scores, transpose_B=True, clear_accum=True)
@@ -832,19 +849,24 @@ def dense_causal_qsa_attention(
                     T.sync_threads()
                     T.gemm(p, v, acc, policy=policy)
                 if fuse_gate:
+                    inv_denom = T.alloc_fragment((q_rows,), T.float32)
+                    for r in T.Parallel(q_rows):
+                        inv_denom[r] = T.float32(1.0) / T.max(denom[r], T.float32(1e-30))
                     for r, d in T.Parallel(q_rows, 256):
                         qi = r // group_heads
                         hi = r % group_heads
                         if r < live_q_rows and q_start + qi < m and abs_start + qi < dense_limit:
                             Output[q_start + qi, kh * group_heads + hi, d] = (
-                                acc[r, d]
-                                / T.max(denom[r], T.float32(1e-30))
+                                acc[r, d] * inv_denom[r]
+                            ) * (
+                                T.float32(1.0)
                                 / (
                                     T.float32(1.0)
-                                    + T.exp(
+                                    + T.exp2(
                                         -T.cast(
                                             Gate[q_start + qi, kh * group_heads + hi, d], T.float32
                                         )
+                                        * T.float32(1.4426950408889634)
                                     )
                                 )
                             )
@@ -1382,17 +1404,22 @@ def sparse_attention_blockq_fused_gate(
                         T.sync_threads()
                         T.gemm(p, v, acc, policy=policy)
 
+                inv_denom = T.alloc_fragment((q_rows,), T.float32)
+                for r in T.Parallel(q_rows):
+                    inv_denom[r] = T.float32(1.0) / T.max(denom[r], T.float32(1e-30))
                 for r, d in T.Parallel(q_rows, 256):
                     qi = r // group_heads
                     hi = r % group_heads
                     if r < live_q_rows and q_start + qi < m and abs_start + qi >= min_position:
                         Output[q_start + qi, kh * group_heads + hi, d] = (
-                            acc[r, d]
-                            / T.max(denom[r], T.float32(1e-30))
+                            acc[r, d] * inv_denom[r]
+                        ) * (
+                            T.float32(1.0)
                             / (
                                 T.float32(1.0)
-                                + T.exp(
+                                + T.exp2(
                                     -T.cast(Gate[q_start + qi, kh * group_heads + hi, d], T.float32)
+                                    * T.float32(1.4426950408889634)
                                 )
                             )
                         )

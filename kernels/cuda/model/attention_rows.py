@@ -11,6 +11,7 @@ the single-query split and reduction contract for every owner and width.
 import tilelang.language as T
 from orinfer_build.compiler.cuda.common import orin_jit
 from kernels.shared.rows import row_count, explicit_rows, explicit_scalar
+from kernels.cuda.model.half_math import SOURCE as HALF_MATH, stream_sigmoid
 from kernels.cuda.model.kv_int8 import HALF2_SOURCE, int8_kv_tile
 
 
@@ -26,12 +27,12 @@ __device__ __forceinline__ int attn_max_position(const int* positions, int rows,
         int token=(qb*bm+i)/groups;
         if(token<rows) value=max(value,positions[token]);
     }
-    for(int delta=16;delta>0;delta>>=1) value=max(value,__shfl_xor_sync(0xffffffff,value,delta));
+    value=__reduce_max_sync(0xffffffffu,value);
     if((threadIdx.x&31)==0) warp_maximum[threadIdx.x>>5]=value;
     __syncthreads();
     value=(threadIdx.x<blockDim.x/32)?warp_maximum[threadIdx.x]:-1;
     if(threadIdx.x<32) {
-        for(int delta=16;delta>0;delta>>=1) value=max(value,__shfl_xor_sync(0xffffffff,value,delta));
+        value=__reduce_max_sync(0xffffffffu,value);
         if(threadIdx.x==0) warp_maximum[0]=value;
     }
     __syncthreads();
@@ -54,6 +55,12 @@ def geometry(
 def gate_result(value, raw):
     return T.cast(T.cast(value, T.float16), T.float32) * T.cast(
         T.cast(1 / (1 + T.exp(-T.cast(raw, T.float32))), T.float16), T.float32
+    )
+
+
+def gate_result_scalar(value, raw):
+    return T.cast(T.cast(value, T.float16), T.float32) * T.cast(
+        stream_sigmoid(T.cast(raw, T.float32), "float16"), T.float32
     )
 
 
@@ -261,11 +268,18 @@ def causal_attention_int8(
                     Maximum[storage_head, storage_tile, i] = maximum[i]
                     Denominator[storage_head, storage_tile, i] = denom[i]
             else:
+                inv_denom = T.alloc_fragment((block_m,), T.float32)
+                for i in T.Parallel(block_m):
+                    inv_denom[i] = T.if_then_else(
+                        denom[i] > 0,
+                        T.float32(1.0) / T.max(denom[i], T.float32(1e-30)),
+                        T.float32(0),
+                    )
                 for i, d in T.Parallel(block_m, dimension):
                     token = qb if independent_queries else (qb * block_m + i) // groups
                     head = kh * groups + (i if independent_queries else (qb * block_m + i) % groups)
                     if token < m and (i < groups if independent_queries else True):
-                        value = T.if_then_else(denom[i] > 0, out[i, d] / T.max(denom[i], 1e-30), 0)
+                        value = out[i, d] * inv_denom[i]
                         Y[token, head, d] = (
                             gate_result(value, Gate[token, head, d])
                             if gated
@@ -324,7 +338,7 @@ def merge_attention_int8(
         Y: T.Tensor((m, query_heads, dimension), T.float16),
     ):
         with T.Kernel(grid, threads=128) as work:
-            T.import_source(SCALAR_SOURCE)
+            T.import_source(SCALAR_SOURCE + HALF_MATH)
             split_count = T.alloc_local((1,), T.int32)
             if independent_queries:
                 split_count[0] = min(max_splits, target_tiles)
@@ -386,7 +400,7 @@ def merge_attention_int8(
                             weights[0] > 0, values[0] / T.max(weights[0], 1e-30), 0
                         )
                         Y[token, head, d] = (
-                            gate_result(value, Gate[token, head, d])
+                            gate_result_scalar(value, Gate[token, head, d])
                             if gated
                             else T.cast(value, T.float16)
                         )

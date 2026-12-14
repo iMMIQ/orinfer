@@ -922,37 +922,56 @@ fn decode_row(
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-unsafe fn f32x4_to_f16x4(v: std::arch::aarch64::float32x4_t) -> [u16; 4] {
-    let mut out = [0u16; 4];
-    let bits: u64;
-    // SAFETY: Baseline ARMv8.0-A NEON FCVTN converts four f32 lanes to IEEE-754 RN f16
-    // using only architectural vector/general registers without touching memory or stack.
+unsafe fn f16_bits_to_f32_neon(bits: u16) -> f32 {
+    let out: f32;
+    // SAFETY: Baseline ARMv8.0-A scalar FCVT converts IEEE-754 binary16 to binary32 exactly.
     unsafe {
         std::arch::asm!(
-            "fcvtn {dst:v}.4h, {src:v}.4s",
-            "fmov {bits:x}, {dst:d}",
-            src = in(vreg) v,
-            dst = lateout(vreg) _,
-            bits = out(reg) bits,
+            "fmov {tmp:s}, {bits:w}",
+            "fcvt {out:s}, {tmp:h}",
+            bits = in(reg) u32::from(bits),
+            tmp = lateout(vreg) _,
+            out = lateout(vreg) out,
             options(pure, nomem, nostack),
         );
     }
-    out[0] = bits as u16;
-    out[1] = (bits >> 16) as u16;
-    out[2] = (bits >> 32) as u16;
-    out[3] = (bits >> 48) as u16;
     out
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn f32x8_to_f16x8_store(
+    dst: *mut u16,
+    a: std::arch::aarch64::float32x4_t,
+    b: std::arch::aarch64::float32x4_t,
+) {
+    // SAFETY: Baseline ARMv8.0-A AdvSIMD FCVTN/FCVTN2 converts eight f32 lanes
+    // to IEEE-754 RN f16 and stores 16 contiguous bytes directly to `dst`.
+    unsafe {
+        std::arch::asm!(
+            "fcvtn {h:v}.4h, {a:v}.4s",
+            "fcvtn2 {h:v}.8h, {b:v}.4s",
+            "st1 {{{h:v}.8h}}, [{dst}]",
+            h = out(vreg) _,
+            a = in(vreg) a,
+            b = in(vreg) b,
+            dst = in(reg) dst,
+            options(nostack),
+        );
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
 fn int8_row_to_f16_neon(packet: &[u8], scale: f32) -> Vec<u16> {
     use std::arch::aarch64::*;
     let len = packet.len();
-    let mut out = vec![0u16; len];
+    let mut out = Vec::<u16>::with_capacity(len);
     let mut i = 0usize;
-    // SAFETY: Loop guard `i + 16 <= len` ensures 16-byte loads from `packet` are in bounds;
-    // NEON intrinsics are baseline on aarch64.
+    // SAFETY: Loop guard `i + 16 <= len` ensures 16-byte loads from `packet` and 16-byte
+    // stores to `out.as_mut_ptr()` are within capacity; remaining tail elements are initialized
+    // before `set_len(len)`. NEON intrinsics are baseline on aarch64.
     unsafe {
+        let dst = out.as_mut_ptr();
         let vscale = vdupq_n_f32(scale);
         while i + 16 <= len {
             let b = vld1q_s8(packet.as_ptr().add(i) as *const i8);
@@ -962,16 +981,16 @@ fn int8_row_to_f16_neon(packet: &[u8], scale: f32) -> Vec<u16> {
             let f1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16))), vscale);
             let f2 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))), vscale);
             let f3 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16))), vscale);
-            out[i..i + 4].copy_from_slice(&f32x4_to_f16x4(f0));
-            out[i + 4..i + 8].copy_from_slice(&f32x4_to_f16x4(f1));
-            out[i + 8..i + 12].copy_from_slice(&f32x4_to_f16x4(f2));
-            out[i + 12..i + 16].copy_from_slice(&f32x4_to_f16x4(f3));
+            f32x8_to_f16x8_store(dst.add(i), f0, f1);
+            f32x8_to_f16x8_store(dst.add(i + 8), f2, f3);
             i += 16;
         }
-    }
-    while i < len {
-        out[i] = f16::from_f32((packet[i] as i8) as f32 * scale).to_bits();
-        i += 1;
+        while i < len {
+            dst.add(i)
+                .write(f16::from_f32((packet[i] as i8) as f32 * scale).to_bits());
+            i += 1;
+        }
+        out.set_len(len);
     }
     out
 }
@@ -1016,6 +1035,10 @@ fn decode_fixed<const WIDTH: usize, const COLS: usize>(
     packet: &[u8],
     table: &Table,
 ) -> Result<Vec<u16>> {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: Baseline ARMv8.0-A scalar FCVT instruction.
+    let scale = unsafe { f16_bits_to_f32_neon(u16::from_le_bytes([packet[0], packet[1]])) };
+    #[cfg(not(target_arch = "aarch64"))]
     let scale = f16::from_bits(u16::from_le_bytes([packet[0], packet[1]])).to_f32();
     if !scale.is_finite() || scale <= 0. {
         return Err("Invalid E8P row scale".into());
@@ -1048,8 +1071,10 @@ fn decode_fixed<const WIDTH: usize, const COLS: usize>(
                 vst1q_f32(scaled.as_mut_ptr().add(base), f0);
                 vst1q_f32(scaled.as_mut_ptr().add(base + 4), f1);
             }
-            let mut result = vec![0u16; WIDTH];
+            let mut result = Vec::<u16>::with_capacity(WIDTH);
+            let result_ptr = result.as_mut_ptr();
             let vcol_norm = vdupq_n_f32(col_norm);
+            let vsign_bit = vdupq_n_u32(0x8000_0000);
             if COLS == 8 {
                 let mut rows_lo = [vdupq_n_f32(0.0); 20];
                 let mut rows_hi = [vdupq_n_f32(0.0); 20];
@@ -1065,8 +1090,8 @@ fn decode_fixed<const WIDTH: usize, const COLS: usize>(
                             a0 = vaddq_f32(a0, rows_lo[j]);
                             a1 = vaddq_f32(a1, rows_hi[j]);
                         } else {
-                            a0 = vaddq_f32(a0, vnegq_f32(rows_lo[j]));
-                            a1 = vaddq_f32(a1, vnegq_f32(rows_hi[j]));
+                            a0 = vsubq_f32(a0, rows_lo[j]);
+                            a1 = vsubq_f32(a1, rows_hi[j]);
                         }
                     }
                     let (c0, c1) = wht_half1_2_neon(a0, a1);
@@ -1076,13 +1101,27 @@ fn decode_fixed<const WIDTH: usize, const COLS: usize>(
                     let base = i * 8;
                     let sg = vld1_s8(table.signs.as_ptr().add(base));
                     let sg16 = vmovl_s8(sg);
-                    let sg0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(sg16)));
-                    let sg1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(sg16)));
-                    let r0 = vmulq_f32(vmulq_f32(out0, vcol_norm), sg0);
-                    let r1 = vmulq_f32(vmulq_f32(out1, vcol_norm), sg1);
-                    result[base..base + 4].copy_from_slice(&f32x4_to_f16x4(r0));
-                    result[base + 4..base + 8].copy_from_slice(&f32x4_to_f16x4(r1));
+                    // `table.signs` entries are validated +/-1; bit 31 of sign-extended i32
+                    // is the IEEE-754 sign-flip mask (replaces SCVTF + FMUL with AND + EOR).
+                    let sm0 = vandq_u32(
+                        vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(sg16))),
+                        vsign_bit,
+                    );
+                    let sm1 = vandq_u32(
+                        vreinterpretq_u32_s32(vmovl_s16(vget_high_s16(sg16))),
+                        vsign_bit,
+                    );
+                    let r0 = vreinterpretq_f32_u32(veorq_u32(
+                        vreinterpretq_u32_f32(vmulq_f32(out0, vcol_norm)),
+                        sm0,
+                    ));
+                    let r1 = vreinterpretq_f32_u32(veorq_u32(
+                        vreinterpretq_u32_f32(vmulq_f32(out1, vcol_norm)),
+                        sm1,
+                    ));
+                    f32x8_to_f16x8_store(result_ptr.add(base), r0, r1);
                 }
+                result.set_len(WIDTH);
                 return Ok(result);
             }
             // COLS == 128 path (embedding rows)
@@ -1096,7 +1135,7 @@ fn decode_fixed<const WIDTH: usize, const COLS: usize>(
                         if sign > 0.0 {
                             v = vaddq_f32(v, s);
                         } else {
-                            v = vaddq_f32(v, vnegq_f32(s));
+                            v = vsubq_f32(v, s);
                         }
                     }
                     vst1q_f32(acc.as_mut_ptr().add(col), v);
@@ -1134,18 +1173,30 @@ fn decode_fixed<const WIDTH: usize, const COLS: usize>(
                 while c < COLS {
                     let sg = vld1_s8(table.signs.as_ptr().add(base + c));
                     let sg16 = vmovl_s8(sg);
-                    let sg0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(sg16)));
-                    let sg1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(sg16)));
-                    let r0 = vmulq_f32(vmulq_f32(vld1q_f32(acc.as_ptr().add(c)), vcol_norm), sg0);
-                    let r1 = vmulq_f32(
-                        vmulq_f32(vld1q_f32(acc.as_ptr().add(c + 4)), vcol_norm),
-                        sg1,
+                    let sm0 = vandq_u32(
+                        vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(sg16))),
+                        vsign_bit,
                     );
-                    result[base + c..base + c + 4].copy_from_slice(&f32x4_to_f16x4(r0));
-                    result[base + c + 4..base + c + 8].copy_from_slice(&f32x4_to_f16x4(r1));
+                    let sm1 = vandq_u32(
+                        vreinterpretq_u32_s32(vmovl_s16(vget_high_s16(sg16))),
+                        vsign_bit,
+                    );
+                    let r0 = vreinterpretq_f32_u32(veorq_u32(
+                        vreinterpretq_u32_f32(vmulq_f32(vld1q_f32(acc.as_ptr().add(c)), vcol_norm)),
+                        sm0,
+                    ));
+                    let r1 = vreinterpretq_f32_u32(veorq_u32(
+                        vreinterpretq_u32_f32(vmulq_f32(
+                            vld1q_f32(acc.as_ptr().add(c + 4)),
+                            vcol_norm,
+                        )),
+                        sm1,
+                    ));
+                    f32x8_to_f16x8_store(result_ptr.add(base + c), r0, r1);
                     c += 8;
                 }
             }
+            result.set_len(WIDTH);
             Ok(result)
         }
     }

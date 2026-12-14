@@ -1,4 +1,4 @@
-.PHONY: check check-locks check-dependency-age refresh-dependencies fmt lint build build-dist info python-env cuda-env check-offline check-ascend-offline check-gpu
+.PHONY: check check-locks check-dependency-age refresh-dependencies fmt lint build build-dist build-orin info python-env cuda-env check-offline check-ascend-offline check-gpu
 
 UV ?= uv
 PYTHON = $(UV) run --locked --offline --no-sync python
@@ -37,6 +37,10 @@ build: check-dependency-age
 
 build-dist: check-dependency-age
 	cargo build --profile dist --locked --offline -p orinfer-cli $(CARGO_FEATURES)
+
+# Target Jetson AGX Orin Cortex-A78AE (ARMv8.2-A: inline LSE atomics, RCPC ldapr, FP16, dotprod, SHA2, CRC32).
+build-orin: check-dependency-age
+	RUSTFLAGS="-C target-cpu=cortex-a78ae $(RUSTFLAGS)" cargo build --profile dist --locked --offline -p orinfer-cli $(CARGO_FEATURES)
 
 fmt:
 	cargo fmt --all

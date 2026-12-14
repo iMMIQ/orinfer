@@ -19,21 +19,11 @@ DENSE_SOURCE = "\n" + (_INCLUDE_DIR / "e8p_dense.cuh").read_text()
 
 
 def low_plane(x, y):
-    return (
-        (x & T.uint32(0x00000F0F))
-        | ((x >> 12) & T.uint32(0x0000F0F0))
-        | ((y << 16) & T.uint32(0x0F0F0000))
-        | ((y << 4) & T.uint32(0xF0F00000))
-    )
+    return T.call_pure_extern("uint32", "nib_low_plane", x, y)
 
 
 def high_plane(x, y):
-    return (
-        ((x >> 4) & T.uint32(0x00000F0F))
-        | ((x >> 16) & T.uint32(0x0000F0F0))
-        | ((y << 12) & T.uint32(0x0F0F0000))
-        | (y & T.uint32(0xF0F00000))
-    )
+    return T.call_pure_extern("uint32", "nib_high_plane", x, y)
 
 
 def mma_pair(bm):

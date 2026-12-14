@@ -176,7 +176,21 @@ impl Catalog {
             if shared > self.bounds.shared {
                 return Err(format!("{} shared memory limit", spec.name));
             }
-            if shared > self.bounds.default_shared {
+            if shared == 0 {
+                // 0-SMEM kernels (DP4A, norms, GDN, elementwise) cannot lose occupancy from
+                // shrinking shared memory; prefer the full 192 KiB SM87 L1 cache carveout.
+                // SAFETY: Live resolved function; MAX_L1 (0) is a valid CUDA carveout hint.
+                unsafe {
+                    check(
+                        sys::cuFuncSetAttribute(
+                            handle,
+                            sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                            sys::CUshared_carveout::CU_SHAREDMEM_CARVEOUT_MAX_L1 as i32,
+                        ),
+                        "prefer max L1 cache carveout",
+                    )?;
+                }
+            } else if shared > self.bounds.default_shared {
                 // Configure the maximum of ALL bindings once. A later profile
                 // must not lower the allowance of an already captured function.
                 // SAFETY: Resource extent checked against the actual device.

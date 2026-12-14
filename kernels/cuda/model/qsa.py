@@ -858,20 +858,23 @@ __device__ __forceinline__ void orinfer_attn_qk_norm_warp(
         x[4] * inv * w1.x, x[5] * inv * w1.y, x[6] * inv * w1.z, x[7] * inv * w1.w
     };
 
-    if (lane < 8) {
+    // All 32 lanes compute one (sin, cos) pair in parallel (1 sincosf/warp
+    // instead of 8 sequential calls on lanes 0..7) and broadcast via shfl.sync.
+    float lane_s = 0.0f, lane_c = 1.0f;
+    {
         bool in_bounds = (pos >= 0 && pos < capacity);
-        int c0 = in_bounds ? Coords[static_cast<size_t>(pos) * 3 + 0] : 0;
-        int c1 = in_bounds ? Coords[static_cast<size_t>(pos) * 3 + 1] : 0;
-        int c2 = in_bounds ? Coords[static_cast<size_t>(pos) * 3 + 2] : 0;
-        const int base_pair = (lane & 3) * 8;
-        const bool hi_half = (lane >= 4);
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            float partner = __shfl_xor_sync(0xffu, n[i], 4);
-            int p = base_pair + i;
-            int coord = ((p % 3) == 1 && p < 33) ? c1 : (((p % 3) == 2 && p < 30) ? c2 : c0);
-            float s, c;
-            sincosf(static_cast<float>(coord) * kInvFreq[p], &s, &c);
+        int axis = ((lane % 3) == 1) ? 1 : (((lane % 3) == 2 && lane < 30) ? 2 : 0);
+        int coord = in_bounds ? Coords[static_cast<size_t>(pos) * 3 + axis] : 0;
+        sincosf(static_cast<float>(coord) * kInvFreq[lane], &lane_s, &lane_c);
+    }
+    const int base_pair = (lane & 3) * 8;
+    const bool hi_half = (lane >= 4);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float s = __shfl_sync(0xffffffffu, lane_s, base_pair + i);
+        float c = __shfl_sync(0xffffffffu, lane_c, base_pair + i);
+        float partner = __shfl_xor_sync(0xffffffffu, n[i], 4);
+        if (lane < 8) {
             n[i] = hi_half ? (partner * s + n[i] * c) : (n[i] * c - partner * s);
         }
     }

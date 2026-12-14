@@ -43,12 +43,7 @@ __device__ __forceinline__ float sampling_warp_max_f32(float v) {
     return v;
 }
 __device__ __forceinline__ int sampling_warp_or_i32(int v) {
-    v |= __shfl_xor_sync(0xffffffffu, v, 16);
-    v |= __shfl_xor_sync(0xffffffffu, v, 8);
-    v |= __shfl_xor_sync(0xffffffffu, v, 4);
-    v |= __shfl_xor_sync(0xffffffffu, v, 2);
-    v |= __shfl_xor_sync(0xffffffffu, v, 1);
-    return v;
+    return static_cast<int>(__reduce_or_sync(0xffffffffu, static_cast<unsigned>(v)));
 }
 """
 

@@ -16,6 +16,8 @@ __device__ __forceinline__ void nib_ldm4(const signed char* p,unsigned* out) {un
 __device__ __forceinline__ void nib_ldm2(const signed char* p,unsigned* out) {unsigned a=__cvta_generic_to_shared(p);asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(out[0]),"=r"(out[1]) : "r"(a));}
 __device__ __forceinline__ void nib_store(signed char* p,unsigned x){*reinterpret_cast<unsigned*>(p)=x;}
 __device__ __forceinline__ int nib_sum(unsigned a,unsigned b){return __dp4a((int)a,0x01010101,__dp4a((int)b,0x01010101,0));}
+__device__ __forceinline__ unsigned nib_low_plane(unsigned x,unsigned y){unsigned t0,t1,r;asm("prmt.b32 %0, %1, %2, 0x5410;":"=r"(t0):"r"(x),"r"(y));asm("prmt.b32 %0, %1, %2, 0x7632;":"=r"(t1):"r"(x),"r"(y));asm("lop3.b32 %0, %1, %2, %3, 0xe4;":"=r"(r):"r"(t0),"r"(t1<<4),"r"(0x0f0f0f0fu));return r;}
+__device__ __forceinline__ unsigned nib_high_plane(unsigned x,unsigned y){unsigned t0,t1,r;asm("prmt.b32 %0, %1, %2, 0x5410;":"=r"(t0):"r"(x),"r"(y));asm("prmt.b32 %0, %1, %2, 0x7632;":"=r"(t1):"r"(x),"r"(y));asm("lop3.b32 %0, %1, %2, %3, 0xe4;":"=r"(r):"r"(t0>>4),"r"(t1),"r"(0x0f0f0f0fu));return r;}
 
 // Produce one K64 partial at a time. The caller folds it into the final
 // INT32 accumulator before reusing these four output registers.

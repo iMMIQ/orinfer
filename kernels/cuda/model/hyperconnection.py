@@ -732,12 +732,7 @@ __device__ __forceinline__ int qsa_dp4a4(int4 a, int4 w, int acc) {
     return acc;
 }
 __device__ __forceinline__ int qsa_wsum(int s) {
-    s += __shfl_xor_sync(0xffffffffu, s, 16);
-    s += __shfl_xor_sync(0xffffffffu, s, 8);
-    s += __shfl_xor_sync(0xffffffffu, s, 4);
-    s += __shfl_xor_sync(0xffffffffu, s, 2);
-    s += __shfl_xor_sync(0xffffffffu, s, 1);
-    return s;
+    return __reduce_add_sync(0xffffffffu, s);
 }
 __device__ __forceinline__ void orinfer_qsa_kvi_dp4a(
     const signed char* __restrict__ A,
