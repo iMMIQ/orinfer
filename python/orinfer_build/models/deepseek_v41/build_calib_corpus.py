@@ -59,7 +59,7 @@ _GROUNDING_TEMPLATES = (
 
 
 def collect_eval_fingerprints(repo_root: Path = ROOT, window: int = 64) -> set[str]:
-    """Extract normalized substring fingerprints from repo eval/bench assets for disjointness."""
+    """Extract whitespace-stripped substring fingerprints from repo eval/bench assets."""
     fingerprints: set[str] = set()
     for rel in ("tools/eval", "tools/bench", "fixtures"):
         base = repo_root / rel
@@ -72,20 +72,20 @@ def collect_eval_fingerprints(repo_root: Path = ROOT, window: int = 64) -> set[s
                 text = path.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
-            compact = " ".join(text.split())
+            compact = "".join(text.split())
             for off in range(0, max(0, len(compact) - window + 1), window):
                 fingerprints.add(compact[off : off + window])
     return fingerprints
 
 
 def is_disjoint(text: str, fingerprints: set[str], window: int = 64) -> bool:
-    """Return True if `text` shares no 64-char normalized window with evaluation assets."""
+    """Return True if `text` shares no whitespace-stripped `window`-char fingerprint."""
     if not fingerprints:
         return True
-    compact = " ".join(text.split())
+    compact = "".join(text.split())
     if len(compact) < window:
         return True
-    for off in range(0, len(compact) - window + 1, window // 2):
+    for off in range(0, len(compact) - window + 1):
         if compact[off : off + window] in fingerprints:
             return False
     return True

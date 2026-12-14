@@ -491,8 +491,14 @@ class RefreshReleaseTests(unittest.TestCase):
             # Generate distinct docs per domain
             src_a.write_text(" ".join(["alpha beta gamma delta"] * 80))
             fps = collect_eval_fingerprints()
-            leak_sample = next(iter(fps)) if fps else "eval leak sentinel"
-            self.assertFalse(is_disjoint(leak_sample, fps))
+            self.assertTrue(fps)
+            sorted_fps = sorted(fps)
+            leak_sample = sorted_fps[0]
+            for fp in sorted_fps[:50]:
+                self.assertFalse(is_disjoint(fp, fps))
+            # Shifted and whitespace-perturbed match must also be rejected.
+            perturbed = f"prefix\n  {leak_sample[:17]}   \t{leak_sample[17:]}  suffix"
+            self.assertFalse(is_disjoint(perturbed, fps))
             src_b.write_text(
                 "\n".join(
                     [
