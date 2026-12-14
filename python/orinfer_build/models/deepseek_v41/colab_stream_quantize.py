@@ -975,12 +975,14 @@ def _extract_engram_calib_local(
     out_npz: Path,
     n_threads: int = 8,
 ) -> None:
-    """Extract unique calibration lookup rows + q/k/wkv from a local Engram shard."""
+    """Extract unique calibration lookup rows + q/k/wkv sequentially from a local Engram shard."""
+    del n_threads  # Sequential chunk scan saturates disk without random IOPS thrashing.
     base, hdr = local_header(shard_path)
     prefix = f"layers.{layer_id}.engram"
     w_meta = hdr[f"{prefix}.embed.weight"]
     s_meta = hdr[f"{prefix}.embed.scale"]
-    w_cols, s_cols = int(w_meta["shape"][1]), int(s_meta["shape"][1])
+    total_rows, w_cols = int(w_meta["shape"][0]), int(w_meta["shape"][1])
+    s_cols = int(s_meta["shape"][1])
     w_base = base + int(w_meta["data_offsets"][0])
     s_base = base + int(s_meta["data_offsets"][0])
 
@@ -989,21 +991,21 @@ def _extract_engram_calib_local(
     s_buf = np.empty((n_u, s_cols), dtype=np.uint8)
     fd = os.open(shard_path, os.O_RDONLY)
     try:
-        chunk = max(1, (n_u + n_threads * 4 - 1) // (n_threads * 4))
-
-        def _read(bounds):
-            i0, i1 = bounds
-            for pos in range(i0, i1):
-                r = int(unique_ids[pos])
-                w_buf[pos] = np.frombuffer(
-                    os.pread(fd, w_cols, w_base + r * w_cols), dtype=np.uint8
-                )
-                s_buf[pos] = np.frombuffer(
-                    os.pread(fd, s_cols, s_base + r * s_cols), dtype=np.uint8
-                )
-
-        with ThreadPoolExecutor(max_workers=n_threads) as pool:
-            list(pool.map(_read, [(i, min(i + chunk, n_u)) for i in range(0, n_u, chunk)]))
+        blk_rows = 131072  # 32 MiB sequential weight read + 1 MiB scale read
+        for r0 in range(0, total_rows, blk_rows):
+            n_r = min(blk_rows, total_rows - r0)
+            r1 = r0 + n_r
+            lo = int(np.searchsorted(unique_ids, r0, side="left"))
+            hi = int(np.searchsorted(unique_ids, r1, side="left"))
+            if hi <= lo:
+                continue
+            w_raw = os.pread(fd, n_r * w_cols, w_base + r0 * w_cols)
+            s_raw = os.pread(fd, n_r * s_cols, s_base + r0 * s_cols)
+            w_arr = np.frombuffer(w_raw, dtype=np.uint8).reshape(n_r, w_cols)
+            s_arr = np.frombuffer(s_raw, dtype=np.uint8).reshape(n_r, s_cols)
+            rel_idx = unique_ids[lo:hi] - r0
+            w_buf[lo:hi] = w_arr[rel_idx]
+            s_buf[lo:hi] = s_arr[rel_idx]
 
         def _read_tensor(name: str, np_dt):
             info = hdr[name]
@@ -1045,12 +1047,21 @@ def run_phase1_engram(
     state: dict,
     token: str | None,
     engram_batch_size: int = 6,
+    dev: str = "cpu",
 ) -> None:
     """Stream-quantize all 96 Host Engram shards and extract calibration Engram caches."""
     layout = json.loads((base_exec_dir / base_model_plan["engram"]["file"]).read_text())
     cache_dir = work_dir / "native-cache"
     n_cpus = max(1, int(os.cpu_count() or 4))
-    engram_q = EngramQuantizer(cache_dir, n_threads=n_cpus)
+    tl_mod = _get_tilelang_quant(dev)
+    engram_q = EngramQuantizer(cache_dir, n_threads=n_cpus) if tl_mod is None else None
+
+    def convert_engram_chunk(w_arr: np.ndarray, s_arr: np.ndarray):
+        if tl_mod is not None:
+            return tl_mod.engram_fp8_to_i8_tilelang(w_arr, s_arr, FP8_VALUES, device=dev)
+        assert engram_q is not None
+        return engram_q.convert_chunk(w_arr, s_arr, n_threads=n_cpus)
+
     staging = work_dir / "engram_staging"
     staging.mkdir(parents=True, exist_ok=True)
     calib_dir = work_dir / "engram_calib"
@@ -1101,17 +1112,20 @@ def run_phase1_engram(
             ]
         )
         unique_ids = np.unique(all_ids.astype(np.int64))
+        engram_backend = "TileLang CUDA" if tl_mod is not None else f"C11 OpenMP ({n_cpus}t)"
         print(
             f"[Phase 1] Engram L{el:02d}: {len(pending)}/48 shards pending, "
-            f"{len(unique_ids):,} unique calib rows",
+            f"{len(unique_ids):,} unique calib rows ({engram_backend})",
             flush=True,
         )
 
+        existing_src = official_dir / src_shard_name
         free_bytes = shutil.disk_usage(work_dir).free
-        use_local = free_bytes >= ENGRAM_LOCAL_DISK_THRESHOLD_BYTES
+        use_local = existing_src.is_file() or (free_bytes >= ENGRAM_LOCAL_DISK_THRESHOLD_BYTES)
         print(
-            f"[Phase 1] Free disk={free_bytes / (1 << 30):.1f} GiB -> "
-            f"{'fast local download' if use_local else 'HTTP-Range streaming'} for {src_shard_name}",
+            f"[Phase 1] Free disk={free_bytes / (1 << 30):.1f} GiB "
+            f"(cached={existing_src.is_file()}) -> "
+            f"{'fast local single-pass' if use_local else 'HTTP-Range streaming'} for {src_shard_name}",
             flush=True,
         )
 
@@ -1120,27 +1134,11 @@ def run_phase1_engram(
             src_path = _download_source_file(source_repo, src_shard_name, official_dir, token)
             _cleanup_hf_local_cache(official_dir)
             print(
-                f"[Phase 1] Downloaded {src_shard_name} in {time.monotonic() - t_dl:.1f}s",
+                f"[Phase 1] Ready {src_shard_name} in {time.monotonic() - t_dl:.1f}s",
                 flush=True,
             )
 
             try:
-                if not calib_npz.exists():
-                    t_c = time.monotonic()
-                    _extract_engram_calib_local(
-                        src_path, el, unique_ids, calib_npz, n_threads=min(16, n_cpus)
-                    )
-                    print(
-                        f"[Phase 1] Extracted L{el:02d} calib cache "
-                        f"({calib_npz.stat().st_size / (1 << 20):.1f} MiB) in {time.monotonic() - t_c:.1f}s",
-                        flush=True,
-                    )
-                    uploader.commit_batch(
-                        {work_calib_rel: calib_npz},
-                        state,
-                        f"chore(work): cache L{el:02d} engram calibration rows",
-                    )
-
                 base_off, hdr = local_header(src_path)
                 w_meta, s_meta = hdr[f"{prefix}.weight"], hdr[f"{prefix}.scale"]
                 width = int(w_meta["shape"][1])
@@ -1149,35 +1147,51 @@ def run_phase1_engram(
                 w_base = base_off + int(w_meta["data_offsets"][0])
                 s_base = base_off + int(s_meta["data_offsets"][0])
 
+                need_calib = not calib_npz.exists()
+                calib_w = np.empty((len(unique_ids), width), dtype=np.uint8) if need_calib else None
+                calib_s = (
+                    np.empty((len(unique_ids), groups), dtype=np.uint8) if need_calib else None
+                )
+                iter_jobs = shard_jobs if need_calib else pending
+                pending_set = {j[3] for j in pending}
+
                 fd = os.open(src_path, os.O_RDONLY)
                 try:
-                    for b0 in range(0, len(pending), engram_batch_size):
-                        batch = pending[b0 : b0 + engram_batch_size]
-                        add_map: dict[str, Path] = {}
-                        t_b = time.monotonic()
-                        for _part_idx, row_start, count, rel_path, tname in batch:
-                            out_file = staging / rel_path
-                            shard_err = 0.0
-                            shard_en = 0.0
+                    batch_add: dict[str, Path] = {}
+                    batch_parts: list[int] = []
+                    done_written = 0
+                    t_b = time.monotonic()
+                    for part_idx, row_start, count, rel_path, tname in iter_jobs:
+                        do_write = rel_path in pending_set
+                        out_file = staging / rel_path
+                        shard_err = 0.0
+                        shard_en = 0.0
 
-                            def _gen(rs=row_start, cnt=count):
-                                nonlocal shard_err, shard_en
-                                blk_rows = 65536
-                                for off in range(0, cnt, blk_rows):
-                                    n_r = min(blk_rows, cnt - off)
-                                    w_raw = os.pread(fd, n_r * width, w_base + (rs + off) * width)
-                                    s_raw = os.pread(fd, n_r * groups, s_base + (rs + off) * groups)
-                                    w_arr = np.frombuffer(w_raw, dtype=np.uint8).reshape(n_r, width)
-                                    s_arr = np.frombuffer(s_raw, dtype=np.uint8).reshape(
-                                        n_r, groups
-                                    )
-                                    recs, err, en = engram_q.convert_chunk(
-                                        w_arr, s_arr, n_threads=n_cpus
-                                    )
+                        def _gen(rs=row_start, cnt=count, emit=do_write):
+                            nonlocal shard_err, shard_en
+                            blk_rows = 131072  # 32 MiB sequential read + optimal GPU batch
+                            for off in range(0, cnt, blk_rows):
+                                n_r = min(blk_rows, cnt - off)
+                                r0 = rs + off
+                                r1 = r0 + n_r
+                                w_raw = os.pread(fd, n_r * width, w_base + r0 * width)
+                                s_raw = os.pread(fd, n_r * groups, s_base + r0 * groups)
+                                w_arr = np.frombuffer(w_raw, dtype=np.uint8).reshape(n_r, width)
+                                s_arr = np.frombuffer(s_raw, dtype=np.uint8).reshape(n_r, groups)
+                                if need_calib:
+                                    lo = int(np.searchsorted(unique_ids, r0, side="left"))
+                                    hi = int(np.searchsorted(unique_ids, r1, side="left"))
+                                    if hi > lo:
+                                        rel_idx = unique_ids[lo:hi] - r0
+                                        calib_w[lo:hi] = w_arr[rel_idx]
+                                        calib_s[lo:hi] = s_arr[rel_idx]
+                                if emit:
+                                    recs, err, en = convert_engram_chunk(w_arr, s_arr)
                                     shard_err += err
                                     shard_en += en
                                     yield memoryview(recs).cast("B")
 
+                        if do_write:
                             rec = write_streaming_engram_shard(
                                 out_file, tname, count, row_bytes, _gen()
                             )
@@ -1189,20 +1203,85 @@ def run_phase1_engram(
                                 rec,
                                 [(tname, "U8", [count, row_bytes], count * row_bytes)],
                             )
-                            add_map[rel_path] = out_file
+                            batch_add[rel_path] = out_file
+                            batch_parts.append(part_idx)
+                            done_written += 1
+                            if len(batch_add) >= engram_batch_size:
+                                print(
+                                    f"[Phase 1] Converted L{el:02d} batch {done_written}/{len(pending)} "
+                                    f"({len(batch_add)} shards in {time.monotonic() - t_b:.1f}s), uploading...",
+                                    flush=True,
+                                )
+                                uploader.commit_batch(
+                                    batch_add,
+                                    state,
+                                    f"feat(engram): add L{el:02d} host shards {batch_parts[0]:02d}-{batch_parts[-1]:02d}",
+                                )
+                                for p in batch_add.values():
+                                    p.unlink(missing_ok=True)
+                                batch_add.clear()
+                                batch_parts.clear()
+                                t_b = time.monotonic()
+                        else:
+                            for _ in _gen():
+                                pass
 
+                    if batch_add:
                         print(
-                            f"[Phase 1] Converted L{el:02d} batch {b0 + len(batch)}/{len(pending)} "
-                            f"({len(batch)} shards in {time.monotonic() - t_b:.1f}s), uploading...",
+                            f"[Phase 1] Converted L{el:02d} batch {done_written}/{len(pending)} "
+                            f"({len(batch_add)} shards in {time.monotonic() - t_b:.1f}s), uploading...",
                             flush=True,
                         )
                         uploader.commit_batch(
-                            add_map,
+                            batch_add,
                             state,
-                            f"feat(engram): add L{el:02d} host shards {batch[0][0]:02d}-{batch[-1][0]:02d}",
+                            f"feat(engram): add L{el:02d} host shards {batch_parts[0]:02d}-{batch_parts[-1]:02d}",
                         )
-                        for p in add_map.values():
+                        for p in batch_add.values():
                             p.unlink(missing_ok=True)
+
+                    if need_calib:
+                        t_c = time.monotonic()
+
+                        def _read_small(name: str, np_dt):
+                            info = hdr[name]
+                            b0, b1 = info["data_offsets"]
+                            raw = os.pread(fd, b1 - b0, base_off + b0)
+                            return np.frombuffer(raw, dtype=np_dt).reshape(info["shape"]).copy()
+
+                        epfx = f"layers.{el}.engram"
+                        q_f32 = (
+                            _read_small(f"{epfx}.q_weight", "<u2").astype(np.uint32) << 16
+                        ).view(np.float32)
+                        k_f32 = (
+                            _read_small(f"{epfx}.k_weight", "<u2").astype(np.uint32) << 16
+                        ).view(np.float32)
+                        wkv_bf16 = to_bf16_u16(
+                            _decode_fp8_block32(
+                                _read_small(f"{epfx}.wkv.weight", np.uint8),
+                                _read_small(f"{epfx}.wkv.scale", np.uint8),
+                            )
+                        )
+                        calib_npz.parent.mkdir(parents=True, exist_ok=True)
+                        np.savez(
+                            calib_npz,
+                            unique_ids=unique_ids.astype(np.int64),
+                            w_fp8=calib_w,
+                            s_e8m0=calib_s,
+                            q_weight=q_f32.astype("<f4"),
+                            k_weight=k_f32.astype("<f4"),
+                            wkv_bf16=wkv_bf16.astype("<u2"),
+                        )
+                        print(
+                            f"[Phase 1] Saved L{el:02d} calib cache "
+                            f"({calib_npz.stat().st_size / (1 << 20):.1f} MiB) in {time.monotonic() - t_c:.1f}s",
+                            flush=True,
+                        )
+                        uploader.commit_batch(
+                            {work_calib_rel: calib_npz},
+                            state,
+                            f"chore(work): cache L{el:02d} engram calibration rows",
+                        )
                 finally:
                     os.close(fd)
             finally:
@@ -1258,7 +1337,7 @@ def run_phase1_engram(
                                 calib_w[lo:hi] = w_arr[rel_idx]
                                 calib_s[lo:hi] = s_arr[rel_idx]
                         if emit:
-                            recs, err, en = engram_q.convert_chunk(w_arr, s_arr, n_threads=n_cpus)
+                            recs, err, en = convert_engram_chunk(w_arr, s_arr)
                             shard_err += err
                             shard_en += en
                             yield memoryview(recs).cast("B")
@@ -3867,6 +3946,7 @@ def main() -> None:
         state=state,
         token=token,
         engram_batch_size=args.engram_batch_size,
+        dev=dev,
     )
 
     # Phase 2: 40-layer W4A8 sensitivity audit

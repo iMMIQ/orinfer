@@ -1,7 +1,7 @@
-"""TileLang CUDA kernels accelerating offline DSv4.1 GPTQ/SSZ quantization and MXFP4 decoding.
+"""TileLang CUDA kernels accelerating offline DSv4.1 GPTQ/SSZ/Engram quantization and MXFP4 decoding.
 
-Provides five cached TileLang CUDA kernels matching the exact numerical contracts of
-`gptq_w4.c`, `ssz_w4.c`, and `official_decode.c`:
+Provides six cached TileLang CUDA kernels matching the exact numerical contracts of
+`gptq_w4.c`, `ssz_w4.c`, `official_decode.c`, and `engram_quant.c`:
   1. `hdiag_ssz_scale`: 1-CTA-per-row register-resident Hessian-diagonal SSZ scale search
      (11 coarse + 7 fine + 1-step LS refinement in FP64 reductions, single HBM pass).
   2. `ssz_w4`: 1-CTA-per-row register-resident SSZ INT4 [-8, 7] quantizer matching `ssz_w4.c`.
@@ -10,6 +10,8 @@ Provides five cached TileLang CUDA kernels matching the exact numerical contract
   4. `gptq_cd_pass`: 1-CTA-per-row GPU-resident sparse Gauss-Seidel Coordinate Descent pass
      matching `orinfer_gptq_cd_pass` with zero PCIe host-device round-trips.
   5. `decode_mxfp4`: direct GPU MXFP4 + UE8M0 decoder matching `orinfer_official_fp4`.
+  6. `engram_fp8_to_i8`: direct GPU Host Engram F8_E4M3+UE8M0 -> `i8-f32-g32-v1` converter
+     matching `orinfer_engram_fp8_to_i8_records`.
 """
 
 from functools import lru_cache
@@ -21,6 +23,11 @@ import tilelang.language as T
 @T.macro
 def _clamp_i4(x):
     return T.max(T.float32(-8.0), T.min(T.float32(7.0), T.round(x)))
+
+
+@T.macro
+def _clamp_i8(x):
+    return T.max(T.float32(-127.0), T.min(T.float32(127.0), T.round(x)))
 
 
 @T.macro
@@ -562,3 +569,203 @@ def decode_mxfp4_tilelang(packed_u8, scale_u8):
     kernel = build_decode_mxfp4_kernel(k_packed)
     kernel(p_c, s_c, out)
     return out
+
+
+@lru_cache(maxsize=8)
+def build_engram_fp8_to_i8_kernel(width: int, threads: int = 256):
+    """Build GPU Host Engram FP8+E8M0 -> i8-f32-g32-v1 converter matching engram_quant.c."""
+    if width <= 0 or width % 32:
+        raise ValueError(f"Expected positive width divisible by 32, got {width}")
+    groups = width // 32
+    row_bytes = width + groups * 4
+    R = T.dynamic("R")
+
+    @tilelang.jit(out_idx=[], target="cuda")
+    def _compile():
+        @T.prim_func
+        def kernel(
+            W_fp8: T.Tensor((R, width), T.uint8),
+            S_e8m0: T.Tensor((R, groups), T.uint8),
+            Fp8Lut: T.Tensor((256,), T.float32),
+            OutRec: T.Tensor((R, row_bytes), T.uint8),
+            ErrGrp: T.Tensor((R, groups), T.float64),
+            EnergyGrp: T.Tensor((R, groups), T.float64),
+        ):
+            with T.Kernel(T.ceildiv(R * groups, threads), threads=threads) as bx:
+                tx = T.get_thread_binding()
+                flat = bx * threads + tx
+                total = R * groups
+                if flat < total:
+                    r = flat // groups
+                    g = flat % groups
+                    vals = T.alloc_local((32,), T.float32)
+                    q0 = T.alloc_local((32,), T.int8)
+                    q1 = T.alloc_local((32,), T.int8)
+                    amax = T.alloc_local((1,), T.float32)
+                    energy = T.alloc_local((1,), T.float64)
+                    num0 = T.alloc_local((1,), T.float64)
+                    den0 = T.alloc_local((1,), T.float64)
+                    err0 = T.alloc_local((1,), T.float64)
+                    num1 = T.alloc_local((1,), T.float64)
+                    den1 = T.alloc_local((1,), T.float64)
+                    err1 = T.alloc_local((1,), T.float64)
+                    best_scale = T.alloc_local((1,), T.float32)
+                    best_err = T.alloc_local((1,), T.float64)
+                    use_q1 = T.alloc_local((1,), T.int32)
+
+                    ebits = T.cast(S_e8m0[r, g], T.int32)
+                    f_bits = T.if_then_else(
+                        ebits == 255,
+                        T.int32(0),
+                        T.if_then_else(ebits == 0, T.int32(0x00400000), ebits << 23),
+                    )
+                    block_scale = T.reinterpret(T.float32, f_bits)
+
+                    amax[0] = T.float32(0.0)
+                    energy[0] = T.float64(0.0)
+                    for j in T.unroll(32):
+                        w_code = T.cast(W_fp8[r, g * 32 + j], T.int32)
+                        v = Fp8Lut[w_code] * block_scale
+                        v_clean = T.if_then_else(
+                            (v == v) and (T.abs(v) <= T.float32(3.4028234e38)),
+                            v,
+                            T.float32(0.0),
+                        )
+                        vals[j] = v_clean
+                        amax[0] = T.max(amax[0], T.abs(v_clean))
+                        vd = T.cast(v_clean, T.float64)
+                        energy[0] = energy[0] + vd * vd
+                    EnergyGrp[r, g] = energy[0]
+
+                    if amax[0] <= T.float32(1e-30):
+                        for j in T.unroll(32):
+                            OutRec[r, g * 32 + j] = T.uint8(0)
+                        zero_s_bits = T.reinterpret(T.uint32, T.float32(1e-30))
+                        OutRec[r, width + g * 4 + 0] = T.cast(zero_s_bits & T.uint32(0xFF), T.uint8)
+                        OutRec[r, width + g * 4 + 1] = T.cast(
+                            (zero_s_bits >> T.uint32(8)) & T.uint32(0xFF), T.uint8
+                        )
+                        OutRec[r, width + g * 4 + 2] = T.cast(
+                            (zero_s_bits >> T.uint32(16)) & T.uint32(0xFF), T.uint8
+                        )
+                        OutRec[r, width + g * 4 + 3] = T.cast(
+                            (zero_s_bits >> T.uint32(24)) & T.uint32(0xFF), T.uint8
+                        )
+                        ErrGrp[r, g] = T.float64(0.0)
+                    else:
+                        s0 = T.max(amax[0] / T.float32(127.0), T.float32(1e-30))
+                        inv_s0 = T.float32(1.0) / s0
+                        s0_d = T.cast(s0, T.float64)
+                        num0[0] = T.float64(0.0)
+                        den0[0] = T.float64(0.0)
+                        err0[0] = T.float64(0.0)
+                        for j in T.unroll(32):
+                            qf0 = _clamp_i8(vals[j] * inv_s0)
+                            q0[j] = T.cast(qf0, T.int8)
+                            qd0 = T.cast(qf0, T.float64)
+                            vd0 = T.cast(vals[j], T.float64)
+                            num0[0] = num0[0] + vd0 * qd0
+                            den0[0] = den0[0] + qd0 * qd0
+                            d0 = vd0 - s0_d * qd0
+                            err0[0] = err0[0] + d0 * d0
+
+                        best_scale[0] = s0
+                        best_err[0] = err0[0]
+                        use_q1[0] = T.int32(0)
+
+                        if den0[0] >= T.float64(1e-30) and num0[0] > T.float64(0.0):
+                            s1 = T.cast(num0[0] / den0[0], T.float32)
+                            if (
+                                (s1 == s1)
+                                and (s1 >= T.float32(1e-30))
+                                and (s1 <= T.float32(3.4028234e38))
+                            ):
+                                inv_s1 = T.float32(1.0) / s1
+                                num1[0] = T.float64(0.0)
+                                den1[0] = T.float64(0.0)
+                                for j in T.unroll(32):
+                                    qf1 = _clamp_i8(vals[j] * inv_s1)
+                                    q1[j] = T.cast(qf1, T.int8)
+                                    qd1 = T.cast(qf1, T.float64)
+                                    num1[0] = num1[0] + T.cast(vals[j], T.float64) * qd1
+                                    den1[0] = den1[0] + qd1 * qd1
+                                if den1[0] >= T.float64(1e-30) and num1[0] > T.float64(0.0):
+                                    s1_ls = T.cast(num1[0] / den1[0], T.float32)
+                                    if (
+                                        (s1_ls == s1_ls)
+                                        and (s1_ls >= T.float32(1e-30))
+                                        and (s1_ls <= T.float32(3.4028234e38))
+                                    ):
+                                        err1[0] = T.float64(0.0)
+                                        s1_d = T.cast(s1_ls, T.float64)
+                                        for j in T.unroll(32):
+                                            d1 = T.cast(vals[j], T.float64) - s1_d * T.cast(
+                                                q1[j], T.float64
+                                            )
+                                            err1[0] = err1[0] + d1 * d1
+                                        if err1[0] < best_err[0]:
+                                            best_err[0] = err1[0]
+                                            best_scale[0] = s1_ls
+                                            use_q1[0] = T.int32(1)
+
+                        for j in T.unroll(32):
+                            qv = T.if_then_else(use_q1[0] != 0, q1[j], q0[j])
+                            OutRec[r, g * 32 + j] = T.cast(
+                                T.cast(qv, T.int32) & T.int32(0xFF), T.uint8
+                            )
+                        s_bits = T.reinterpret(T.uint32, best_scale[0])
+                        OutRec[r, width + g * 4 + 0] = T.cast(s_bits & T.uint32(0xFF), T.uint8)
+                        OutRec[r, width + g * 4 + 1] = T.cast(
+                            (s_bits >> T.uint32(8)) & T.uint32(0xFF), T.uint8
+                        )
+                        OutRec[r, width + g * 4 + 2] = T.cast(
+                            (s_bits >> T.uint32(16)) & T.uint32(0xFF), T.uint8
+                        )
+                        OutRec[r, width + g * 4 + 3] = T.cast(
+                            (s_bits >> T.uint32(24)) & T.uint32(0xFF), T.uint8
+                        )
+                        ErrGrp[r, g] = best_err[0]
+
+        return kernel
+
+    return _compile()
+
+
+_FP8_LUT_CACHE = {}
+
+
+def engram_fp8_to_i8_tilelang(fp8_bytes, scale_bytes, fp8_lut, *, device="cuda:0"):
+    """Convert Host Engram FP8+E8M0 rows into i8-f32-g32-v1 records on CUDA via TileLang."""
+    import numpy as np
+    import torch
+
+    w = np.ascontiguousarray(fp8_bytes, dtype=np.uint8)
+    s = np.ascontiguousarray(scale_bytes, dtype=np.uint8)
+    if w.ndim != 2 or s.ndim != 2 or w.shape[0] != s.shape[0] or w.shape[1] % 32:
+        raise ValueError("Invalid Engram FP8/E8M0 chunk geometry")
+    rows, width = w.shape
+    groups = width // 32
+    if s.shape[1] != groups:
+        raise ValueError(f"Expected {groups} E8M0 scale groups, got {s.shape[1]}")
+
+    dev_key = str(device)
+    lut_dev = _FP8_LUT_CACHE.get(dev_key)
+    if lut_dev is None:
+        clean_lut = np.nan_to_num(
+            np.asarray(fp8_lut, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
+        )
+        lut_dev = torch.from_numpy(np.ascontiguousarray(clean_lut)).to(device=device)
+        _FP8_LUT_CACHE[dev_key] = lut_dev
+
+    w_dev = torch.from_numpy(w).to(device=device, non_blocking=False)
+    s_dev = torch.from_numpy(s).to(device=device, non_blocking=False)
+    out_dev = torch.empty((rows, width + groups * 4), dtype=torch.uint8, device=device)
+    err_dev = torch.empty((rows, groups), dtype=torch.float64, device=device)
+    energy_dev = torch.empty((rows, groups), dtype=torch.float64, device=device)
+
+    kernel = build_engram_fp8_to_i8_kernel(width)
+    kernel(w_dev, s_dev, lut_dev, out_dev, err_dev, energy_dev)
+
+    total_err = float(err_dev.sum(dtype=torch.float64).item())
+    total_energy = float(energy_dev.sum(dtype=torch.float64).item())
+    return out_dev.cpu().numpy(), total_err, total_energy
