@@ -168,6 +168,38 @@ OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 uv run --locked python \
   --workers 32 --export-workers 16
 ```
 
+### Full-Refresh Quantization & v0.5.x Export for Checkpoint Updates (`1214`)
+
+When upgrading to a refreshed official checkpoint where all 96,085 tensors changed (such as `DeepSeek-V4.1-Flash-1214`), reuse an installed v0.5.1 512K execution package as the structural template (zero TileLang kernel recompilation) while rewriting 100% of model weights via `refresh_release`:
+
+1. **Build an eval-disjoint `256 × 1024` calibration corpus** (outside the air-gapped host, then copy the ~1.5 MiB JSON file in):
+   ```bash
+   uv run --locked python -m orinfer_build.models.deepseek_v41.build_calib_corpus \
+     --tokenizer /path/to/DeepSeek-V4.1-Flash-1214 \
+     --fetch-public \
+     --output artifacts/dsv41-1214-calib-corpus-256x1024.json
+   ```
+2. **Run the staged offline pipeline on 8× Ascend 910B3** (`preflight` → `audit` → `calibrate` → `export` → `verify`):
+   - `audit`: 40-layer W4A8 residual-impact sensitivity check (`calibrate_norot --audit-only`, ~5–10 min on `32 × 1024` tokens) to verify whether `L15, L39` remain optimal or select new `--w8-layers` / `--cd-layers`.
+   - `calibrate`: 8-NPU + full-core SmoothQuant + 262K Act-Order Hessian-GPTQ, also recording 40-layer expert routing counts (`routing-counts.json`) and solving lossless EP8 placement (`ep8-placement.json`).
+   - `export`: `orinfer_build.models.deepseek_v41.refresh_release` rewrites 100% of target backbone, DSpark (`mtp.0/1/2` + `transposed_nz` W8 + `dspark/embedding.safetensors`), Vision (all 309 tensors + `certify_values`), 96 streaming `i8-f32-g32-v1` Host Engram shards (`engram_quant.c`), standard `FRACTAL_NZ` target W8 banks, EP8-permuted MoE + routers + `bias_vl`, bidirectional `w4 <-> w8` packet rewriting when `--w8-layers` changes, compact RoPE package + materialized `installed-exec-cache`, `SHA256SUMS`, and `verify_release`.
+
+```bash
+export OFFICIAL_DIR=/data/models/DeepSeek-V4.1-Flash-1214
+export BASE_MODEL=/data/models/DeepSeek-V4.1-Flash-1017-Orinfer-A2-W4A8
+export SOURCE_EXECUTION=/srv/orinfer/execution-cache
+export CORPUS_JSON=/data/calib/dsv41-1214-calib-corpus-256x1024.json
+export ORINFER_BIN=/usr/local/bin/orinfer
+export WORK_DIR=/data/work/dsv41-1214
+
+bash tools/quantization/run_dsv41_1214_pipeline.sh preflight
+bash tools/quantization/run_dsv41_1214_pipeline.sh audit
+# Review sensitivity-audit.json; override W8_LAYERS / CD_LAYERS if needed:
+bash tools/quantization/run_dsv41_1214_pipeline.sh calibrate
+bash tools/quantization/run_dsv41_1214_pipeline.sh export
+bash tools/quantization/run_dsv41_1214_pipeline.sh verify
+```
+
 ---
 
 ## 5. Plan Optimization & Compact Publication

@@ -39,6 +39,57 @@ def restore_nd(packed_nz):
     return np.ascontiguousarray(logical[..., 0::2] | (logical[..., 1::2] << 4))
 
 
+def int8_nz_from_kn(weights_kn: np.ndarray) -> np.ndarray:
+    """Pack ND INT8 [E, K, N] -> Ascend standard FRACTAL_NZ [E, N/32, K/16, 16, 32]."""
+    arr = np.asarray(weights_kn, dtype=np.int8)
+    if arr.ndim != 3:
+        raise ValueError("Expected 3D [E, K, N] INT8 expert bank")
+    e, k, n = arr.shape
+    if e < 1 or k < 1 or n < 1 or k % 16 or n % 32:
+        raise ValueError("Standard INT8 FRACTAL_NZ requires K%16=0 and N%32=0")
+    return np.ascontiguousarray(
+        arr.reshape(e, k // 16, 16, n // 32, 32).transpose(0, 3, 1, 2, 4),
+        dtype=np.int8,
+    )
+
+
+def restore_int8_nz(packed_nz: np.ndarray) -> np.ndarray:
+    """Restore Ascend standard FRACTAL_NZ [E, N/32, K/16, 16, 32] -> ND [E, K, N]."""
+    arr = np.asarray(packed_nz, dtype=np.int8)
+    if arr.ndim != 5 or arr.shape[-2:] != (16, 32):
+        raise ValueError("Expected 5D standard INT8 FRACTAL_NZ bank")
+    e, n1, k1, _, _ = arr.shape
+    return np.ascontiguousarray(
+        arr.transpose(0, 2, 3, 1, 4).reshape(e, k1 * 16, n1 * 32),
+        dtype=np.int8,
+    )
+
+
+def int8_transposed_nz_from_kn(weights_kn: np.ndarray) -> np.ndarray:
+    """Pack ND INT8 [E, K, N] -> Ascend transposed FRACTAL_NZ [E, K/32, N/16, 16, 32]."""
+    arr = np.asarray(weights_kn, dtype=np.int8)
+    if arr.ndim != 3:
+        raise ValueError("Expected 3D [E, K, N] INT8 expert bank")
+    e, k, n = arr.shape
+    if e < 1 or k < 1 or n < 1 or k % 32 or n % 16:
+        raise ValueError("Transposed INT8 FRACTAL_NZ requires K%32=0 and N%16=0")
+    nk = np.ascontiguousarray(arr.transpose(0, 2, 1))
+    return np.ascontiguousarray(
+        nk.reshape(e, n // 16, 16, k // 32, 32).transpose(0, 3, 1, 2, 4),
+        dtype=np.int8,
+    )
+
+
+def restore_int8_transposed_nz(packed_tnz: np.ndarray) -> np.ndarray:
+    """Restore Ascend transposed FRACTAL_NZ [E, K/32, N/16, 16, 32] -> ND [E, K, N]."""
+    arr = np.asarray(packed_tnz, dtype=np.int8)
+    if arr.ndim != 5 or arr.shape[-2:] != (16, 32):
+        raise ValueError("Expected 5D transposed INT8 FRACTAL_NZ bank")
+    e, k1, n1, _, _ = arr.shape
+    nk = arr.transpose(0, 2, 3, 1, 4).reshape(e, n1 * 16, k1 * 32)
+    return np.ascontiguousarray(nk.transpose(0, 2, 1), dtype=np.int8)
+
+
 def transposed_nz_file_chunks(path, offset, experts, k, n):
     """Read aligned K blocks positionally without mapping the full weight bank."""
     if experts < 1 or k < 1 or k % 64 or n < 1 or n % 16 or offset < 0:

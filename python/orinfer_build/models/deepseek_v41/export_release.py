@@ -758,6 +758,8 @@ def verify_release(output, workers=4, execution_output=None):
     if observed != index["weight_map"]:
         raise ValueError("Release index does not match its containers")
     actual_files = {str(p.relative_to(output)) for p in (output / "weights").rglob("*.safetensors")}
+    if (output / "vision.safetensors").is_file():
+        actual_files.add("vision.safetensors")
     if actual_files != headers.keys():
         raise ValueError("Unexpected or missing release shards")
     if (output / "cache/packages").exists() or any(output.rglob("*.so")):
@@ -766,7 +768,7 @@ def verify_release(output, workers=4, execution_output=None):
     if execution_output is not None:
         descriptor = json.loads((output / "cache/model.json").read_text())
         package = Path(execution_output) / descriptor["execution_package"]
-        plan = json.loads((package / "model.json").read_text())
+        plan = decode(json.loads((package / "model.json").read_text()))
         if file_hash(output / plan["index"]["file"]) != plan["index"]["sha256"]:
             raise ValueError("Release plan index identity differs")
         checked = 0

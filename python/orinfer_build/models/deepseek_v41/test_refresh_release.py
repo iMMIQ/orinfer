@@ -1,0 +1,523 @@
+"""Unit tests for DSv4.1 full-refresh 1214 export, FRACTAL_NZ W8, Engram C11, EP8, and corpus."""
+
+from collections import defaultdict
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+
+import numpy as np
+
+from orinfer_build.common.files import atomic_json, file_hash
+from orinfer_build.common.shared_json import encode as encode_shared_json
+from orinfer_build.models.deepseek_v41.build_calib_corpus import (
+    build_corpus,
+    collect_eval_fingerprints,
+    is_disjoint,
+)
+from orinfer_build.models.deepseek_v41.calibrate_norot import select_sensitive_layers
+from orinfer_build.models.deepseek_v41.ep8_balance import (
+    rank_imbalance,
+    solve_ep8_placement,
+    validate_ep8_placement,
+)
+from orinfer_build.models.deepseek_v41.export_release import verify_release
+from orinfer_build.models.deepseek_v41.official import FP8_VALUES, decode_scale
+from orinfer_build.models.deepseek_v41.refresh_release import (
+    EngramQuantizer,
+    FullRefreshRelease,
+    engram_stream_chunks,
+    is_allowed_constant_tensor,
+    rewrite_target_w8_layers,
+)
+from orinfer_build.models.deepseek_v41.weight_layout import (
+    int8_nz_from_kn,
+    int8_transposed_nz_from_kn,
+    restore_int8_nz,
+    restore_int8_transposed_nz,
+)
+
+
+def _write_safetensors(path: Path, tensors: dict[str, tuple[str, np.ndarray]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = {}
+    offset = 0
+    ordered = []
+    for name, (dtype, arr) in tensors.items():
+        raw = np.ascontiguousarray(arr).tobytes()
+        header[name] = dict(
+            dtype=dtype, shape=list(arr.shape), data_offsets=[offset, offset + len(raw)]
+        )
+        offset += len(raw)
+        ordered.append(raw)
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode()
+    hdr_bytes += b" " * ((-len(hdr_bytes)) % 8)
+    with path.open("wb") as f:
+        f.write(struct.pack("<Q", len(hdr_bytes)))
+        f.write(hdr_bytes)
+        for raw in ordered:
+            f.write(raw)
+
+
+class RefreshReleaseTests(unittest.TestCase):
+    def test_int8_fractal_nz_and_transposed_nz_exact_roundtrip(self):
+        rng = np.random.default_rng(20261214)
+        e, k, n = 3, 64, 96
+        w_kn = rng.integers(-127, 128, size=(e, k, n), dtype=np.int8)
+
+        nz = int8_nz_from_kn(w_kn)
+        self.assertEqual(nz.shape, (e, n // 32, k // 16, 16, 32))
+        self.assertEqual(nz.dtype, np.int8)
+        # Spot-check exact element addressing: [e, n//32, k//16, k%16, n%32] == w_kn[e, k, n]
+        for ei in range(e):
+            for ki in (0, 15, 16, 47, 63):
+                for ni in (0, 31, 32, 63, 95):
+                    self.assertEqual(
+                        int(nz[ei, ni // 32, ki // 16, ki % 16, ni % 32]),
+                        int(w_kn[ei, ki, ni]),
+                    )
+        np.testing.assert_array_equal(restore_int8_nz(nz), w_kn)
+
+        tnz = int8_transposed_nz_from_kn(w_kn)
+        self.assertEqual(tnz.shape, (e, k // 32, n // 16, 16, 32))
+        self.assertEqual(tnz.dtype, np.int8)
+        # Spot-check transposed addressing: [e, k//32, n//16, n%16, k%32] == w_kn[e, k, n]
+        for ei in range(e):
+            for ki in (0, 15, 31, 32, 63):
+                for ni in (0, 15, 16, 79, 95):
+                    self.assertEqual(
+                        int(tnz[ei, ki // 32, ni // 16, ni % 16, ki % 32]),
+                        int(w_kn[ei, ki, ni]),
+                    )
+        np.testing.assert_array_equal(restore_int8_transposed_nz(tnz), w_kn)
+
+    def test_engram_c11_stream_quantizer_beats_or_matches_minmax_and_packs_288b(self):
+        rng = np.random.default_rng(20261214)
+        rows, width = 200, 256
+        groups = width // 32
+        # Valid non-NaN F8_E4M3 codes (avoid 127 and 255)
+        valid_codes = np.array([i for i in range(256) if i not in (127, 255)], dtype=np.uint8)
+        w_fp8 = rng.choice(valid_codes, size=(rows, width))
+        s_ue8m0 = rng.integers(120, 132, size=(rows, groups), dtype=np.uint8)
+        # Inject an all-zero row and an exponent-zero row to test edge safety
+        w_fp8[0, :] = 0
+        w_fp8[1, :32] = 0
+
+        w_ref = FP8_VALUES[w_fp8] * np.repeat(decode_scale(s_ue8m0), 32, axis=1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            quant = EngramQuantizer(tmp_path / "cache", n_threads=2)
+            st_path = tmp_path / "engram.safetensors"
+            _write_safetensors(
+                st_path,
+                {
+                    "layers.1.engram.embed.weight": ("F8_E4M3", w_fp8),
+                    "layers.1.engram.embed.scale": ("F8_E8M0", s_ue8m0),
+                },
+            )
+            hlen = struct.unpack("<Q", st_path.read_bytes()[:8])[0]
+            hdr = json.loads(st_path.read_bytes()[8 : 8 + hlen].decode())
+            base = 8 + hlen
+            stats = dict(err=0.0, energy=0.0)
+            payload = b"".join(
+                engram_stream_chunks(
+                    quantizer=quant,
+                    w_file=str(st_path),
+                    w_offset=base + hdr["layers.1.engram.embed.weight"]["data_offsets"][0],
+                    s_file=str(st_path),
+                    s_offset=base + hdr["layers.1.engram.embed.scale"]["data_offsets"][0],
+                    rows=rows,
+                    width=width,
+                    block_rows=64,
+                    n_threads=2,
+                    stats_acc=stats,
+                )
+            )
+            self.assertEqual(len(payload), rows * 288)
+            recs = np.frombuffer(payload, dtype=np.uint8).reshape(rows, 288)
+            q_out = recs[:, :256].view(np.int8)
+            s_out = np.frombuffer(recs[:, 256:].tobytes(), dtype="<f4").reshape(rows, 8)
+            self.assertTrue(np.all(q_out[0] == 0))
+            self.assertTrue(np.isfinite(s_out).all())
+            self.assertTrue(np.all(s_out > 0.0))
+
+            recon = q_out.reshape(rows, 8, 32).astype(np.float32) * s_out[:, :, None]
+            rel_l2 = float(
+                np.linalg.norm(recon.reshape(rows, width) - w_ref) / np.linalg.norm(w_ref)
+            )
+            self.assertLess(rel_l2, 0.01)
+            # Compare against plain symmetric minmax [-127, 127]
+            wg = w_ref.reshape(rows, 8, 32)
+            mm_s = np.maximum(np.abs(wg).max(axis=2) / 127.0, 1e-30).astype(np.float32)
+            mm_q = np.rint(wg / mm_s[:, :, None]).clip(-127, 127).astype(np.int8)
+            mm_l2 = float(
+                np.linalg.norm((mm_q * mm_s[:, :, None]).reshape(rows, width) - w_ref)
+                / np.linalg.norm(w_ref)
+            )
+            self.assertLessEqual(rel_l2, mm_l2 + 1e-6)
+            self.assertAlmostEqual((stats["err"] / stats["energy"]) ** 0.5, rel_l2, places=4)
+
+    def test_ep8_balance_reduces_heavy_skew_deterministically(self):
+        rng = np.random.default_rng(20261214)
+        counts = np.zeros((40, 384), dtype=np.float64)
+        for layer in range(40):
+            # Heavy hotspot on rank 0 experts (0..47)
+            c = rng.exponential(scale=10.0, size=384)
+            c[:48] *= 8.0
+            counts[layer] = np.round(c)
+        counts[39] = 0.0  # All-zero edge case -> identity
+
+        perms1, summary1 = solve_ep8_placement(counts, num_ranks=8)
+        perms2, _ = solve_ep8_placement(counts, num_ranks=8)
+        self.assertEqual(perms1, perms2)
+        validate_ep8_placement(perms1, expected_layers=40, total_experts=384, num_ranks=8)
+        self.assertEqual(perms1[39], list(range(384)))
+        self.assertGreater(summary1["mean_imbalance_before"], 3.0)
+        self.assertLess(summary1["max_imbalance_after"], 1.02)
+        self.assertLess(rank_imbalance(counts[0], perms1[0], num_ranks=8), 1.01)
+
+    def test_select_sensitive_layers_ranks_by_residual_impact(self):
+        records = [
+            dict(layer=i, residual_impact=0.001 * (i + 1), ffn_rel_err=0.01) for i in range(40)
+        ]
+        records[15]["residual_impact"] = 0.50
+        records[7]["residual_impact"] = 0.30
+        records[39]["residual_impact"] = 0.20
+        rec = select_sensitive_layers(records, w8_budget=2, cd_budget=8)
+        self.assertEqual(rec["w8_layers_top_impact"], [7, 15])
+        self.assertEqual(rec["w8_layers_with_tail_39"], [15, 39])
+        self.assertEqual(len(rec["cd_layers"]), 8)
+        self.assertNotIn(7, rec["cd_layers"])
+        self.assertNotIn(15, rec["cd_layers"])
+        self.assertIn(39, rec["cd_layers"])
+
+    def test_rewrite_target_w8_layers_switches_bidirectionally_across_w4_and_w4a4_packets(self):
+        def make_w4_block(layer: int, split_a4: bool):
+            up_op = "w4_a4" if split_a4 else "w4"
+            return [
+                dict(
+                    op="kernel",
+                    manifest="gather_a4.json" if split_a4 else "gather_a8.json",
+                    buffers=["in", f"L{layer}.counts", "out_a"],
+                ),
+                dict(
+                    op=up_op,
+                    name=f"p.L{layer}.up",
+                    experts=48,
+                    input=5120,
+                    output=4608,
+                    groups=f"L{layer}.split_counts" if split_a4 else f"L{layer}.counts",
+                    expected_expert_rows=16,
+                    weight_layout="transposed_nz",
+                    buffers=[
+                        "out_a",
+                        f"w.L{layer}.['w1', 'w3'].packed",
+                        f"w.L{layer}.['w1', 'w3'].scale",
+                        f"w.L{layer}.['w1', 'w3'].assist",
+                        "tok_s",
+                        "up_out",
+                    ],
+                ),
+                dict(
+                    op="kernel",
+                    manifest="finish_a4.json" if split_a4 else "swiglu_a8.json",
+                    buffers=[
+                        "up_out",
+                        f"w.L{layer}.['w1', 'w3'].assist",
+                        f"L{layer}.counts",
+                        "dn_in",
+                    ],
+                ),
+                dict(
+                    op="w4",
+                    name=f"p.L{layer}.down",
+                    experts=48,
+                    input=2304,
+                    output=5120,
+                    groups=f"L{layer}.counts",
+                    expected_expert_rows=16,
+                    weight_layout="transposed_nz",
+                    buffers=[
+                        "dn_in",
+                        f"w.L{layer}.['w2'].packed",
+                        f"w.L{layer}.['w2'].scale",
+                        f"w.L{layer}.['w2'].assist",
+                        "dn_s",
+                        "dn_out",
+                    ],
+                ),
+            ]
+
+        def make_w8_block(layer: int):
+            return [
+                dict(
+                    op="kernel",
+                    manifest="gather_a8.json",
+                    buffers=["in", f"L{layer}.counts", "out_a8"],
+                ),
+                dict(
+                    op="w8",
+                    name=f"p.L{layer}.up",
+                    experts=48,
+                    input=5120,
+                    output=4608,
+                    groups=f"L{layer}.counts",
+                    weight_layout="nz",
+                    buffers=[
+                        "out_a8",
+                        f"w.L{layer}.['w1', 'w3'].packed",
+                        f"w.L{layer}.['w1', 'w3'].scale",
+                        f"w.L{layer}.['w1', 'w3'].assist",
+                        "tok_s",
+                        "up_out_a8",
+                    ],
+                ),
+                dict(op="kernel", manifest="swiglu_a8.json", buffers=["up_out_a8", "dn_in_a8"]),
+                dict(
+                    op="w8",
+                    name=f"p.L{layer}.down",
+                    experts=48,
+                    input=2304,
+                    output=5120,
+                    groups=f"L{layer}.counts",
+                    weight_layout="nz",
+                    buffers=[
+                        "dn_in_a8",
+                        f"w.L{layer}.['w2'].packed",
+                        f"w.L{layer}.['w2'].scale",
+                        f"w.L{layer}.['w2'].assist",
+                        "dn_s",
+                        "dn_out",
+                    ],
+                ),
+            ]
+
+        layers = [0, 7, 15, 39]
+        p0_body = [
+            s
+            for layer in layers
+            for s in (make_w8_block(layer) if layer in (15, 39) else make_w4_block(layer, False))
+        ]
+        p2_body = [
+            s
+            for layer in layers
+            for s in (make_w8_block(layer) if layer in (15, 39) else make_w4_block(layer, True))
+        ]
+        draft_body = [
+            dict(op="w8", name="d.L40.up", weight_layout="nd"),
+            dict(op="w8", name="d.L40.down", weight_layout="nd"),
+        ]
+        model = dict(
+            ranks=[
+                dict(
+                    rank=0,
+                    packets=[
+                        dict(role="target", body=p0_body, head=[]),
+                        dict(role="target", body=p2_body, head=[]),
+                        dict(role="draft", body=draft_body, head=[]),
+                    ],
+                )
+            ]
+        )
+
+        summary = rewrite_target_w8_layers(
+            model, target_w8_layers=[7, 39], w8_layout="nz", draft_w8_layout="transposed_nz"
+        )
+        self.assertEqual(summary["base_w8_layers"], [15, 39])
+        self.assertEqual(summary["switched_to_w8"], [7])
+        self.assertEqual(summary["switched_to_w4"], [15])
+
+        # Verify P2 switched L7 -> w8(nz) and L15 -> w4_a4(transposed_nz) with exact L-refs
+        p2_ops = {s["name"]: s for s in model["ranks"][0]["packets"][1]["body"] if "name" in s}
+        self.assertEqual(p2_ops["p.L7.up"]["op"], "w8")
+        self.assertEqual(p2_ops["p.L7.up"]["weight_layout"], "nz")
+        self.assertNotIn("expected_expert_rows", p2_ops["p.L7.up"])
+        self.assertEqual(p2_ops["p.L7.up"]["buffers"][1], "w.L7.['w1', 'w3'].packed")
+        self.assertEqual(p2_ops["p.L15.up"]["op"], "w4_a4")
+        self.assertEqual(p2_ops["p.L15.up"]["weight_layout"], "transposed_nz")
+        self.assertEqual(p2_ops["p.L15.up"]["expected_expert_rows"], 16)
+        self.assertEqual(p2_ops["p.L15.up"]["groups"], "L15.split_counts")
+        self.assertEqual(p2_ops["p.L15.down"]["op"], "w4")
+        self.assertEqual(p2_ops["p.L15.down"]["buffers"][1], "w.L15.['w2'].packed")
+        self.assertEqual(
+            model["ranks"][0]["packets"][2]["body"][0]["weight_layout"], "transposed_nz"
+        )
+
+    def test_full_refresh_coverage_guard_rejects_unoverwritten_legacy_weights(self):
+        self.assertTrue(is_allowed_constant_tensor("native.00014.batch.decode.ones1"))
+        self.assertTrue(is_allowed_constant_tensor("native.norot.ones1280"))
+        self.assertTrue(is_allowed_constant_tensor("dspark.00002.dspark.warm_decode.ones32"))
+        self.assertFalse(
+            is_allowed_constant_tensor(
+                "native.00013.w.layers.0.attn.wo_a.weight.0-1024.0-4096.bf16"
+            )
+        )
+        self.assertFalse(is_allowed_constant_tensor("layers.1.engram.embed.records.part0000"))
+
+        rel = FullRefreshRelease.__new__(FullRefreshRelease)
+        rel.index = dict(weight_map={})
+        rel.payloads = {}
+        rel.payload_dtypes = {}
+        rel.override_groups = {}
+        rel.file_replacements = {}
+        rel.stream_replacements = {}
+        rel.replaced_tensors = set()
+        rel.refresh_summary = {}
+        rel.groups = defaultdict(list)
+        rel.rewrite_groups = set()
+
+        entry = dict(dtype="F32", shape=[8], bytes=32, source=dict(file="/fake", offset=0))
+        rel._iter_old_tensors = lambda: [
+            (
+                "weights/shared/model-common.safetensors",
+                Path("/fake"),
+                {},
+                "native.00014.batch.decode.ones1",
+                entry,
+            ),
+            (
+                "weights/gpu/rank-00/layers-00-03.safetensors",
+                Path("/fake"),
+                {},
+                "native.00013.w.layers.0.attn.wo_a.weight.0-1024.0-4096.bf16",
+                entry,
+            ),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "Full-refresh coverage check failed"):
+            rel._assemble_and_verify_full_coverage()
+
+        # Once the model weight tensor is overwritten, only the allowlisted constant remains.
+        rel.overwrite_named_tensor(
+            "native.00013.w.layers.0.attn.wo_a.weight.0-1024.0-4096.bf16",
+            np.ones(8, dtype=np.float32),
+            dtype="F32",
+            group="weights/gpu/rank-00/layers-00-03.safetensors",
+        )
+        rel._assemble_and_verify_full_coverage()
+        self.assertEqual(
+            rel.refresh_summary["preserved_constants"], ["native.00014.batch.decode.ones1"]
+        )
+
+    def test_verify_release_accepts_root_vision_shard_and_shared_json_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "model"
+            exec_cache = root / "exec"
+            w_arr = np.arange(16, dtype=np.int8).reshape(4, 4)
+            v_arr = np.ones((4,), dtype=np.uint16)
+            _write_safetensors(out / "weights/shared/common.safetensors", {"t0": ("I8", w_arr)})
+            _write_safetensors(out / "vision.safetensors", {"image_start": ("BF16", v_arr)})
+
+            index = dict(
+                weight_map={
+                    "t0": "weights/shared/common.safetensors",
+                    "image_start": "vision.safetensors",
+                },
+                row_shards={},
+            )
+            atomic_json(out / "model.safetensors.index.json", index)
+            manifest = dict(
+                files={
+                    "weights/shared/common.safetensors": dict(
+                        bytes=(out / "weights/shared/common.safetensors").stat().st_size,
+                        sha256=file_hash(out / "weights/shared/common.safetensors"),
+                        tensors={"t0": "unused"},
+                    ),
+                    "vision.safetensors": dict(
+                        bytes=(out / "vision.safetensors").stat().st_size,
+                        sha256=file_hash(out / "vision.safetensors"),
+                        tensors={"image_start": "unused"},
+                    ),
+                },
+                logical_shapes={},
+            )
+            atomic_json(out / "release-manifest.json", manifest)
+
+            plan = dict(
+                index=dict(
+                    file="model.safetensors.index.json",
+                    sha256=file_hash(out / "model.safetensors.index.json"),
+                ),
+                ranks=[
+                    dict(
+                        rank=0,
+                        buffers=[
+                            dict(
+                                name="b0",
+                                bytes=16,
+                                prepared_tensor=dict(name="t0", dtype="I8", shape=[4, 4]),
+                            )
+                        ],
+                    )
+                ],
+            )
+            pkg = exec_cache / "deadbeef"
+            pkg.mkdir(parents=True)
+            atomic_json(pkg / "model.json", encode_shared_json(plan))
+            (out / "cache").mkdir()
+            atomic_json(out / "cache/model.json", dict(execution_package="deadbeef"))
+
+            proof = verify_release(out, workers=2, execution_output=exec_cache)
+            self.assertEqual(proof["files"], 2)
+            self.assertEqual(proof["prepared_bindings"], 1)
+
+    def test_build_calib_corpus_packs_disjoint_sequences(self):
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from tokenizers.pre_tokenizers import Whitespace
+
+        vocab = {
+            "<｜begin▁of▁sentence｜>": 0,
+            "<｜end▁of▁sentence｜>": 1,
+            "alpha": 2,
+            "beta": 3,
+            "gamma": 4,
+            "delta": 5,
+            "epsilon": 6,
+            "zeta": 7,
+        }
+        tok = Tokenizer(WordLevel(vocab=vocab, unk_token="<｜end▁of▁sentence｜>"))
+        tok.pre_tokenizer = Whitespace()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tok_path = tmp_path / "tokenizer.json"
+            tok.save(str(tok_path))
+
+            src_a = tmp_path / "a.txt"
+            src_b = tmp_path / "b.jsonl"
+            # Generate distinct docs per domain
+            src_a.write_text(" ".join(["alpha beta gamma delta"] * 80))
+            fps = collect_eval_fingerprints()
+            leak_sample = next(iter(fps)) if fps else "eval leak sentinel"
+            self.assertFalse(is_disjoint(leak_sample, fps))
+            src_b.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"text": leak_sample}),
+                        json.dumps({"text": " ".join(["epsilon zeta alpha beta"] * 80)}),
+                    ]
+                )
+            )
+            out = tmp_path / "corpus.json"
+            summary = build_corpus(
+                tokenizer_path=tok_path,
+                output_path=out,
+                num_seqs=4,
+                seq_len=32,
+                seed=42,
+                local_sources={"dom_a": src_a, "dom_b": src_b},
+            )
+            self.assertEqual(summary["num_seqs"], 4)
+            self.assertEqual(summary["seq_len"], 32)
+            self.assertEqual(summary["total_tokens"], 128)
+            data = json.loads(out.read_text())
+            self.assertEqual(len(data["sequences"]), 4)
+            for s in data["sequences"]:
+                self.assertEqual(len(s["tokens"]), 32)
+
+
+if __name__ == "__main__":
+    unittest.main()

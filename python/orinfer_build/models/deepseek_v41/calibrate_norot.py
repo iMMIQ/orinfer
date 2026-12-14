@@ -45,6 +45,7 @@ import types
 import numpy as np
 
 from orinfer_build.common.files import atomic_json
+from orinfer_build.models.deepseek_v41.ep8_balance import solve_ep8_placement
 from orinfer_build.models.deepseek_v41.official import Checkpoint, Decoder, FP8_VALUES, decode_scale
 from orinfer_build.models.deepseek_v41.quantize_norot import (
     GPTQQuantizer,
@@ -60,6 +61,8 @@ SWIGLU_SAFE_U_MAX = 8.5
 
 _CPU_GPTQ = None
 _CPU_SSZ = None
+_CPU_CKPT = None
+_CPU_CKPT_DIR = None
 
 
 def _init_cpu_worker(cache_dir: str):
@@ -74,6 +77,65 @@ def _init_cpu_worker(cache_dir: str):
 
     _CPU_GPTQ = GPTQQuantizer(Path(cache_dir), n_threads=1)
     _CPU_SSZ = SSZQuantizer(Path(cache_dir))
+
+
+def _cpu_ssz_audit_job(job):
+    """Run data-free SSZ W4 quantization on one expert for fast 40-layer sensitivity auditing."""
+    global _CPU_CKPT, _CPU_CKPT_DIR
+    local_e, official_dir, cache_dir, expert_prefix, out_path = job
+    if _CPU_CKPT is None or _CPU_CKPT_DIR != official_dir:
+        if _CPU_CKPT is not None:
+            _CPU_CKPT.close()
+        _CPU_CKPT = Checkpoint(Path(official_dir), Decoder(Path(cache_dir)))
+        _CPU_CKPT_DIR = official_dir
+    w_up = np.concatenate(
+        [
+            _CPU_CKPT.matrix(f"{expert_prefix}.w1.weight"),
+            _CPU_CKPT.matrix(f"{expert_prefix}.w3.weight"),
+        ],
+        axis=0,
+    )
+    w_dn = _CPU_CKPT.matrix(f"{expert_prefix}.w2.weight")
+    q_u, s_u, nmse_u = _CPU_SSZ(w_up)
+    q_d, s_d, nmse_d = _CPU_SSZ(w_dn)
+    with open(out_path, "wb") as f:
+        for arr in (q_u, s_u, q_d, s_d):
+            arr.tofile(f)
+    return local_e, out_path, float(nmse_u), float(nmse_d)
+
+
+def select_sensitive_layers(
+    layer_records: list[dict], *, w8_budget: int = 2, cd_budget: int = 8
+) -> dict:
+    """Rank layers by W4 residual impact and recommend W8 and CD layer selections."""
+    ranked = sorted(
+        layer_records,
+        key=lambda r: (-float(r["residual_impact"]), int(r["layer"])),
+    )
+    w8_layers = sorted(int(r["layer"]) for r in ranked[:w8_budget])
+    w8_set = set(w8_layers)
+    cd_layers = sorted(
+        [int(r["layer"]) for r in ranked if int(r["layer"]) not in w8_set][:cd_budget]
+    )
+    top_protect_tail = sorted(
+        {int(ranked[0]["layer"]), 39} if w8_budget == 2 and len(ranked) >= 2 else set(w8_layers)
+    )
+    return dict(
+        w8_layers_top_impact=w8_layers,
+        w8_layers_with_tail_39=top_protect_tail,
+        cd_layers=cd_layers,
+        ranking=[
+            dict(
+                rank=i + 1,
+                layer=int(r["layer"]),
+                residual_impact=float(r["residual_impact"]),
+                ffn_rel_err=float(r["ffn_rel_err"]),
+                mean_w4_nmse_up=float(r.get("mean_w4_nmse_up", 0.0)),
+                mean_w4_nmse_down=float(r.get("mean_w4_nmse_down", 0.0)),
+            )
+            for i, r in enumerate(ranked)
+        ],
+    )
 
 
 def _cpu_factor_and_gptq(w_np: np.ndarray, h_np: np.ndarray, damp_frac: float):
@@ -772,6 +834,7 @@ def _reduce_and_update_hidden(
     seq_len: int,
     dim: int,
     dev: str,
+    dy_loc=None,
 ):
     import torch
     import torch.distributed as dist
@@ -784,22 +847,54 @@ def _reduce_and_update_hidden(
         if dst == rank:
             y_routed_mine_t = sl
 
+    dy_routed_mine_t = None
+    if dy_loc is not None:
+        dy_loc_cpu = dy_loc.cpu()
+        for dst in range(world_size):
+            sl = dy_loc_cpu[dst * n_loc_tok : (dst + 1) * n_loc_tok].contiguous()
+            dist.reduce(sl, dst=dst, op=dist.ReduceOp.SUM)
+            if dst == rank:
+                dy_routed_mine_t = sl
+
     y_shared_mine = torch.cat(shared_out_loc, dim=0)
-    y_tot_mine = (
-        (y_routed_mine_t + y_shared_mine).to(torch.bfloat16).reshape(n_loc_seqs, seq_len, dim)
-    )
+    y_tot_f = (y_routed_mine_t + y_shared_mine).reshape(n_loc_seqs, seq_len, dim)
+    y_tot_mine = y_tot_f.to(torch.bfloat16)
+
+    audit_stats = None
+    if dy_routed_mine_t is not None:
+        dy_mine = dy_routed_mine_t.reshape(n_loc_seqs, seq_len, dim)
+        dy_sq = float(dy_mine.square().sum(dtype=torch.float64).item())
+        y_tot_sq = float(y_tot_f.square().sum(dtype=torch.float64).item())
+        dh_sq = 0.0
+        h_after_sq = 0.0
+    else:
+        dy_mine = None
+        dy_sq = y_tot_sq = dh_sq = h_after_sq = 0.0
 
     for b in range(n_loc_seqs):
         yb = y_tot_mine[b : b + 1].to(dev)
         res = ffn_res_loc[b].to(dev)
-        h_list[b] = (
-            (
-                ffn_post_loc[b].to(dev).unsqueeze(-1) * yb.unsqueeze(-2)
-                + torch.sum(ffn_comb_loc[b].to(dev).unsqueeze(-1) * res.unsqueeze(-2), dim=2)
-            )
-            .to(torch.bfloat16)
-            .cpu()
+        post_b = ffn_post_loc[b].to(dev)
+        h_next = (
+            post_b.unsqueeze(-1) * yb.unsqueeze(-2)
+            + torch.sum(ffn_comb_loc[b].to(dev).unsqueeze(-1) * res.unsqueeze(-2), dim=2)
+        ).to(torch.bfloat16)
+        if dy_mine is not None:
+            dy_b = dy_mine[b : b + 1].to(dev)
+            dh_b = post_b.unsqueeze(-1) * dy_b.unsqueeze(-2)
+            dh_sq += float(dh_b.square().sum(dtype=torch.float64).item())
+            h_after_sq += float(h_next.float().square().sum(dtype=torch.float64).item())
+        h_list[b] = h_next.cpu()
+
+    if dy_mine is not None:
+        stats_t = torch.tensor([dh_sq, h_after_sq, dy_sq, y_tot_sq], dtype=torch.float64)
+        dist.all_reduce(stats_t, op=dist.ReduceOp.SUM)
+        dh_tot, h_tot, dy_tot, y_tot = (float(x) for x in stats_t.tolist())
+        audit_stats = dict(
+            residual_impact=dh_tot / max(h_tot, 1e-30),
+            ffn_rel_err=dy_tot / max(y_tot, 1e-30),
         )
+    return audit_stats
 
 
 def _worker_fn(rank: int, world_size: int, args_dict: dict, shm_names: dict):
@@ -813,13 +908,17 @@ def _worker_fn(rank: int, world_size: int, args_dict: dict, shm_names: dict):
     official_dir = Path(args_dict["official_dir"])
     corpus_path = Path(args_dict["corpus"])
     out_dir = Path(args_dict["out_dir"])
+    audit_only = bool(args_dict.get("audit_only", False))
     prep_dir = out_dir / "prepared-experts"
     sq_dir = out_dir / "smoothquant"
+    routing_dir = out_dir / "routing"
     cache_dir = out_dir / "native-cache"
     ipc_dir = out_dir / "ipc" / f"r{rank}"
     if ipc_dir.exists():
         shutil.rmtree(ipc_dir)
     ipc_dir.mkdir(parents=True, exist_ok=True)
+    if rank == 0:
+        routing_dir.mkdir(parents=True, exist_ok=True)
 
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
@@ -928,13 +1027,15 @@ def _worker_fn(rank: int, world_size: int, args_dict: dict, shm_names: dict):
         return torch.from_numpy(np.array(arr, copy=True)).to(device=dev, dtype=dtype)
 
     if rank == 0:
+        mode_tag = "40-LAYER W4 SENSITIVITY AUDIT" if audit_only else "FULL-CORE CALIBRATION"
         print(
-            f"LAUNCHED 8-NPU + {8 * n_cpu_workers}-PROC FULL-CORE CALIBRATION: "
+            f"LAUNCHED 8-NPU + {8 * n_cpu_workers}-PROC {mode_tag}: "
             f"{n_seqs_total}x{seq_len}={n_tot:,} tokens, w8_layers={sorted(w8_set)}, "
             f"cd_layers={sorted(cd_layers)}",
             flush=True,
         )
 
+    audit_records: list[dict] = []
     try:
         with torch.inference_mode():
             for layer_id in range(cfg.n_layers):
@@ -1196,39 +1297,46 @@ def _worker_fn(rank: int, world_size: int, args_dict: dict, shm_names: dict):
                 is_w8 = layer_id in w8_set
                 dest = prep_dir / f"L{layer_id:02d}_r{rank}"
                 marker = dest / "done.json"
-                already_quantized = marker.exists()
+                already_quantized = True if audit_only else marker.exists()
 
-                if rank == 0:
-                    s_ffn_vec = _fit_and_save_layer_smoothquant(
-                        sq_dir=sq_dir,
-                        sq_path=sq_path,
-                        already_quantized=already_quantized,
-                        layer_id=layer_id,
-                        prefix=prefix,
-                        dev=dev,
-                        ld=ld,
-                        is_idx_src=is_idx_src,
-                        is_w8=is_w8,
-                        kv_src_set=kv_src_set,
-                        read_t=read_t,
-                        probe_xa=probe_xa,
-                        probe_qr=probe_qr,
-                        probe_xf=probe_xf,
-                        probe_shm=probe_shm,
-                        xa_max_c=xa_max_c,
-                        qr_max_c=qr_max_c,
-                        xf_max_c=xf_max_c,
-                        shm_max_c=shm_max_c,
-                        shu_max_c=shu_max_c,
-                    )
+                if not audit_only:
+                    if rank == 0:
+                        s_ffn_vec = _fit_and_save_layer_smoothquant(
+                            sq_dir=sq_dir,
+                            sq_path=sq_path,
+                            already_quantized=already_quantized,
+                            layer_id=layer_id,
+                            prefix=prefix,
+                            dev=dev,
+                            ld=ld,
+                            is_idx_src=is_idx_src,
+                            is_w8=is_w8,
+                            kv_src_set=kv_src_set,
+                            read_t=read_t,
+                            probe_xa=probe_xa,
+                            probe_qr=probe_qr,
+                            probe_xf=probe_xf,
+                            probe_shm=probe_shm,
+                            xa_max_c=xa_max_c,
+                            qr_max_c=qr_max_c,
+                            xf_max_c=xf_max_c,
+                            shm_max_c=shm_max_c,
+                            shu_max_c=shu_max_c,
+                        )
 
-                dist.broadcast(s_ffn_vec, src=0)
+                    dist.broadcast(s_ffn_vec, src=0)
                 s_ffn_np = s_ffn_vec.numpy().astype(np.float32)
                 has_ffn_sq = bool(np.any(s_ffn_np != 1.0))
 
                 del ld
                 torch.npu.empty_cache()
                 dist.barrier()
+
+                if rank == 0:
+                    counts_layer = np.bincount(
+                        idx_shm.reshape(-1), minlength=cfg.n_routed_experts
+                    ).astype(np.int64)
+                    np.save(routing_dir / f"L{layer_id:02d}.npy", counts_layer)
 
                 H_ffn_np = H_ffn_c.numpy()
                 if has_ffn_sq:
@@ -1252,6 +1360,11 @@ def _worker_fn(rank: int, world_size: int, args_dict: dict, shm_names: dict):
                 bounds = np.searchsorted(loc_exp, np.arange(49))
 
                 y_loc = torch.zeros((n_tot, cfg.dim), dtype=torch.float32, device=dev)
+                dy_loc = (
+                    torch.zeros((n_tot, cfg.dim), dtype=torch.float32, device=dev)
+                    if audit_only
+                    else None
+                )
                 up_qs = [None] * 48
                 up_ss = [None] * 48
                 dn_qs = [None] * 48
@@ -1261,6 +1374,19 @@ def _worker_fn(rank: int, world_size: int, args_dict: dict, shm_names: dict):
                 swsq_cnt = 0
                 cd_iters_up = 1 if (layer_id in cd_layers and not is_w8) else 0
                 s_ffn_dev = torch.from_numpy(s_ffn_np).to(dev) if has_ffn_sq else None
+
+                audit_futures = []
+                if audit_only:
+                    for local_e in range(48):
+                        if int(bounds[local_e + 1]) > int(bounds[local_e]):
+                            ep = f"{prefix}.ffn.experts.{e0 + local_e}"
+                            out_path = str(ipc_dir / f"audit_L{layer_id:02d}_e{local_e:02d}.bin")
+                            audit_futures.append(
+                                cpu_pool.submit(
+                                    _cpu_ssz_audit_job,
+                                    (local_e, str(official_dir), str(cache_dir), ep, out_path),
+                                )
+                            )
 
                 futures = []
                 for local_e in range(48):
@@ -1472,21 +1598,68 @@ def _worker_fn(rank: int, world_size: int, args_dict: dict, shm_names: dict):
                             )
                         dn_qs[local_e], dn_ss[local_e], nmse_dn_list[local_e] = q_d, s_d, nm_d
 
-                if not already_quantized:
-                    save_expert_bank(dest, up_qs, up_ss, dn_qs, dn_ss, up_w8=is_w8, dn_w8=is_w8)
-                    rec = dict(
-                        layer=layer_id,
-                        rank=rank,
-                        is_w8=is_w8,
-                        swsq_experts=swsq_cnt,
-                        mean_nmse_up=float(np.mean(nmse_up_list)),
-                        mean_nmse_down=float(np.mean(nmse_dn_list)),
-                    )
-                    atomic_json(marker, rec)
-                else:
-                    rec = json.loads(marker.read_text())
+                if audit_futures:
+                    for fut in as_completed(audit_futures):
+                        local_e, out_path, nm_u, nm_d = fut.result()
+                        nmse_up_list[local_e] = nm_u
+                        nmse_dn_list[local_e] = nm_d
+                        with open(out_path, "rb") as f:
+                            q_u = np.fromfile(f, dtype=np.int8, count=4608 * 5120).reshape(
+                                4608, 5120
+                            )
+                            s_u = np.fromfile(f, dtype=np.float32, count=4608)
+                            q_d = np.fromfile(f, dtype=np.int8, count=5120 * 2304).reshape(
+                                5120, 2304
+                            )
+                            s_d = np.fromfile(f, dtype=np.float32, count=5120)
+                        os.unlink(out_path)
+                        w_up_hat = (
+                            torch.from_numpy(q_u).to(dev).float()
+                            * torch.from_numpy(s_u).to(dev)[:, None]
+                        ).to(torch.bfloat16)
+                        w1_hat, w3_hat = w_up_hat[:2304], w_up_hat[2304:]
+                        w2_hat = (
+                            torch.from_numpy(q_d).to(dev).float()
+                            * torch.from_numpy(s_d).to(dev)[:, None]
+                        ).to(torch.bfloat16)
+                        p0, p1 = int(bounds[local_e]), int(bounds[local_e + 1])
+                        tids = loc_tok[p0:p1]
+                        wts_e = torch.from_numpy(loc_wt[p0:p1]).to(dev).unsqueeze(-1)
+                        n_e = p1 - p0
+                        for c0 in range(0, n_e, 8192):
+                            c1 = min(c0 + 8192, n_e)
+                            ctids = tids[c0:c1]
+                            ctids_dev = torch.from_numpy(ctids).to(dev, dtype=torch.long)
+                            xe_a8 = _quant_a8_per_token(
+                                torch.from_numpy(x_shm[ctids]).view(torch.bfloat16).to(dev)
+                            )
+                            gate = F.linear(xe_a8, w1_hat).float()
+                            up = F.linear(xe_a8, w3_hat).float()
+                            if cfg.swiglu_limit > 0:
+                                up = torch.clamp(up, min=-cfg.swiglu_limit, max=cfg.swiglu_limit)
+                                gate = torch.clamp(gate, max=cfg.swiglu_limit)
+                            mid_a8 = _quant_a8_per_token((F.silu(gate) * up).to(torch.bfloat16))
+                            out_w4 = F.linear(mid_a8, w2_hat).float() * wts_e[c0:c1]
+                            dy_loc.index_add_(0, ctids_dev, out_w4)
+                        del w_up_hat, w1_hat, w3_hat, w2_hat
+                    dy_loc.sub_(y_loc)
 
-                _reduce_and_update_hidden(
+                if not audit_only:
+                    if not already_quantized:
+                        save_expert_bank(dest, up_qs, up_ss, dn_qs, dn_ss, up_w8=is_w8, dn_w8=is_w8)
+                        rec = dict(
+                            layer=layer_id,
+                            rank=rank,
+                            is_w8=is_w8,
+                            swsq_experts=swsq_cnt,
+                            mean_nmse_up=float(np.mean(nmse_up_list)),
+                            mean_nmse_down=float(np.mean(nmse_dn_list)),
+                        )
+                        atomic_json(marker, rec)
+                    else:
+                        rec = json.loads(marker.read_text())
+
+                audit_stats = _reduce_and_update_hidden(
                     y_loc=y_loc,
                     shared_out_loc=shared_out_loc,
                     ffn_res_loc=ffn_res_loc,
@@ -1500,22 +1673,113 @@ def _worker_fn(rank: int, world_size: int, args_dict: dict, shm_names: dict):
                     seq_len=seq_len,
                     dim=cfg.dim,
                     dev=dev,
+                    dy_loc=dy_loc,
                 )
-                del y_loc
+                del y_loc, dy_loc
 
-                dist.barrier()
-                if rank == 0:
-                    sq_meta = json.loads(str(np.load(sq_path)["meta"]))
-                    mode = (
-                        "W8" if is_w8 else f"GPTQ(cd={cd_iters_up},swSQ={rec['swsq_experts']}/48)"
+                if audit_only:
+                    nm_t = torch.tensor(
+                        [float(np.mean(nmse_up_list)), float(np.mean(nmse_dn_list))],
+                        dtype=torch.float64,
                     )
-                    eng_s = f"eng {t_eng:.1f}s, " if t_eng > 0 else ""
+                    dist.all_reduce(nm_t, op=dist.ReduceOp.SUM)
+                    mean_nm_u, mean_nm_d = (float(x) / world_size for x in nm_t.tolist())
+                    if rank == 0:
+                        arec = dict(
+                            layer=layer_id,
+                            residual_impact=audit_stats["residual_impact"],
+                            ffn_rel_err=audit_stats["ffn_rel_err"],
+                            mean_w4_nmse_up=mean_nm_u,
+                            mean_w4_nmse_down=mean_nm_d,
+                        )
+                        audit_records.append(arec)
+                        eng_s = f"eng {t_eng:.1f}s, " if t_eng > 0 else ""
+                        print(
+                            f"L{layer_id:02d}/39 [AUDIT] {time.monotonic() - tl0:5.1f}s "
+                            f"({eng_s}attn {t_attn:4.1f}s, tot {time.monotonic() - t_start:6.1f}s) | "
+                            f"res_impact={arec['residual_impact']:.6f} "
+                            f"ffn_rel_err={arec['ffn_rel_err']:.6f} | "
+                            f"W4 NMSE up={mean_nm_u:.5f} dn={mean_nm_d:.5f}",
+                            flush=True,
+                        )
+                else:
+                    dist.barrier()
+                    if rank == 0:
+                        sq_meta = json.loads(str(np.load(sq_path)["meta"]))
+                        mode = (
+                            "W8"
+                            if is_w8
+                            else f"GPTQ(cd={cd_iters_up},swSQ={rec['swsq_experts']}/48)"
+                        )
+                        eng_s = f"eng {t_eng:.1f}s, " if t_eng > 0 else ""
+                        print(
+                            f"L{layer_id:02d}/39 [{mode:20s}] {time.monotonic() - tl0:5.1f}s "
+                            f"({eng_s}attn {t_attn:4.1f}s, tot {time.monotonic() - t_start:6.1f}s) | "
+                            f"H-NMSE up={rec['mean_nmse_up']:.5f} dn={rec['mean_nmse_down']:.5f} | "
+                            f"SQ gain: q={sq_meta['q']['gain']:+.0f}% "
+                            f"attn={sq_meta['attn']['gain']:+.0f}% "
+                            f"shw={sq_meta['shw']['gain']:+.0f}% ffn={sq_meta['ffn']['gain']:+.0f}%",
+                            flush=True,
+                        )
+
+            dist.barrier()
+            if rank == 0:
+                counts_matrix = np.stack(
+                    [np.load(routing_dir / f"L{i:02d}.npy") for i in range(cfg.n_layers)],
+                    axis=0,
+                )
+                atomic_json(
+                    out_dir / "routing-counts.json",
+                    dict(
+                        schema_version=1,
+                        num_seqs=n_seqs_total,
+                        seq_len=seq_len,
+                        tokens=n_tot,
+                        layers=cfg.n_layers,
+                        experts=cfg.n_routed_experts,
+                        counts=counts_matrix.tolist(),
+                    ),
+                )
+                ep8_perms, ep8_summary = solve_ep8_placement(counts_matrix, num_ranks=world_size)
+                atomic_json(
+                    out_dir / "ep8-placement.json",
+                    dict(
+                        schema_version=1,
+                        summary=ep8_summary,
+                        perms={str(k): v for k, v in sorted(ep8_perms.items())},
+                    ),
+                )
+                print(f"EP8 placement solved: {json.dumps(ep8_summary)}", flush=True)
+                if audit_only:
+                    rec_summary = select_sensitive_layers(audit_records)
+                    atomic_json(
+                        out_dir / "sensitivity-audit.json",
+                        dict(
+                            schema_version=1,
+                            official_dir=str(official_dir),
+                            num_seqs=n_seqs_total,
+                            seq_len=seq_len,
+                            tokens=n_tot,
+                            **rec_summary,
+                        ),
+                    )
+                    print("\n=== 40-Layer W4 Residual-Impact Audit (Top 12) ===", flush=True)
+                    for row in rec_summary["ranking"][:12]:
+                        print(
+                            f"  #{row['rank']:2d}  L{row['layer']:02d}  "
+                            f"res_impact={row['residual_impact']:.6f}  "
+                            f"ffn_rel_err={row['ffn_rel_err']:.6f}  "
+                            f"nmse_up={row['mean_w4_nmse_up']:.5f}  "
+                            f"nmse_dn={row['mean_w4_nmse_down']:.5f}",
+                            flush=True,
+                        )
                     print(
-                        f"L{layer_id:02d}/39 [{mode:20s}] {time.monotonic() - tl0:5.1f}s "
-                        f"({eng_s}attn {t_attn:4.1f}s, tot {time.monotonic() - t_start:6.1f}s) | "
-                        f"H-NMSE up={rec['mean_nmse_up']:.5f} dn={rec['mean_nmse_down']:.5f} | "
-                        f"SQ gain: q={sq_meta['q']['gain']:+.0f}% attn={sq_meta['attn']['gain']:+.0f}% "
-                        f"shw={sq_meta['shw']['gain']:+.0f}% ffn={sq_meta['ffn']['gain']:+.0f}%",
+                        f"Recommended --w8-layers (top-2 impact): "
+                        f"{' '.join(map(str, rec_summary['w8_layers_top_impact']))}\n"
+                        f"Alternative --w8-layers (top-1 + tail L39): "
+                        f"{' '.join(map(str, rec_summary['w8_layers_with_tail_39']))}\n"
+                        f"Recommended --cd-layers (top-8 W4): "
+                        f"{' '.join(map(str, rec_summary['cd_layers']))}",
                         flush=True,
                     )
     finally:
@@ -1540,7 +1804,27 @@ def main():
     ap.add_argument("--seq-len", type=int, default=1024)
     ap.add_argument("--workers-per-rank", type=int, default=24)
     ap.add_argument("--port", type=int, default=29517)
+    ap.add_argument(
+        "--audit-only",
+        action="store_true",
+        help="Run fast 40-layer W4A8 residual-impact sensitivity audit without writing expert banks",
+    )
     args = ap.parse_args()
+
+    world_size = 8
+    if args.num_seqs < world_size or args.num_seqs % world_size:
+        raise ValueError(
+            f"--num-seqs ({args.num_seqs}) must be a positive multiple of {world_size}"
+        )
+    corpus_seqs = json.loads(args.corpus.read_text()).get("sequences", [])
+    if len(corpus_seqs) < args.num_seqs:
+        raise ValueError(
+            f"Calibration corpus has {len(corpus_seqs)} sequences, fewer than --num-seqs={args.num_seqs}"
+        )
+    if any(len(s.get("tokens", [])) < args.seq_len for s in corpus_seqs[: args.num_seqs]):
+        raise ValueError(
+            f"Calibration corpus contains a sequence shorter than --seq-len={args.seq_len}"
+        )
 
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1550,7 +1834,6 @@ def main():
     GPTQQuantizer(cache_dir, n_threads=1)
 
     n_tot = args.num_seqs * args.seq_len
-    world_size = 8
     shms = {
         "x": shared_memory.SharedMemory(create=True, size=n_tot * 5120 * 2),
         "xq": shared_memory.SharedMemory(create=True, size=n_tot * 5120 * 2),
@@ -1568,6 +1851,7 @@ def main():
         seq_len=args.seq_len,
         workers_per_rank=args.workers_per_rank,
         port=args.port,
+        audit_only=args.audit_only,
     )
     try:
         mp.spawn(_worker_fn, args=(world_size, args_dict, shm_names), nprocs=world_size, join=True)
