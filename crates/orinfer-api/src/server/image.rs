@@ -682,7 +682,7 @@ pub fn messages_with_options(
         if let Some(parts) = message["content"].as_array() {
             for part in parts.iter().filter(|p| p["type"] == "image_url") {
                 if message["role"] != "user"
-                    && !(message["role"] == "tool"
+                    && !(matches!(message["role"].as_str(), Some("tool" | "assistant"))
                         && spec.is_some_and(|v| v.layout == ImageLayout::DeepseekV41))
                 {
                     return Err("Image parts are supported in user messages".into());

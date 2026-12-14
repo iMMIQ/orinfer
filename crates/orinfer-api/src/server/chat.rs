@@ -1161,7 +1161,7 @@ fn normalize_messages_for(mut messages: Vec<Value>, format: ToolFormat) -> Resul
             }
         )?);
         if format == ToolFormat::DeepSeekV41
-            && message.get("reasoning_content").is_none()
+            && message.get("reasoning_content").is_none_or(Value::is_null)
             && let Some(reasoning) = message.get("reasoning").cloned()
         {
             message["reasoning_content"] = reasoning;

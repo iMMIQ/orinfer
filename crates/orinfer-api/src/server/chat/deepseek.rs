@@ -1,5 +1,30 @@
 //! DSv4.1 data preparation; the model template owns role/turn rendering.
 use super::*;
+use std::borrow::Cow;
+
+const GROUNDING_TOKENS: &[&str] = &[
+    "<｜/polygon｜>",
+    "<｜polygon｜>",
+    "<｜/point｜>",
+    "<｜point｜>",
+    "<｜/box｜>",
+    "<｜box｜>",
+    "<｜/ref｜>",
+    "<｜ref｜>",
+];
+
+fn preserve_grounding<'a>(
+    text: &'a str,
+    boundary: Option<&super::super::token_boundary::Boundary>,
+) -> Result<Cow<'a, str>> {
+    let Some(boundary) = boundary else {
+        return Ok(Cow::Borrowed(text));
+    };
+    if !text.contains("<｜") {
+        return Ok(Cow::Borrowed(text));
+    }
+    boundary.preserve_controls(text, GROUNDING_TOKENS)
+}
 
 /// Preserve the checkpoint's text-part boundaries before shared media packing
 /// turns content arrays into strings. Non-text parts keep its validation path.
@@ -153,47 +178,59 @@ pub(super) fn prepare(
             continue;
         }
         flush(&mut output, &mut blocks, &order);
-        if role == "assistant"
-            && let Some(calls) = message["tool_calls"].as_array()
-        {
-            order = calls
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (c["id"].as_str().unwrap().to_owned(), i))
-                .collect();
-            let mut encoded = format!("\n\n<{dsml} calls>\n");
-            for (index, call) in calls.iter().enumerate() {
-                if index > 0 {
-                    encoded.push('\n');
-                }
-                let function = &call["function"];
-                encoded.push_str(&format!(
-                    "<{dsml} invoke name=\"{}\">\n",
-                    function["name"].as_str().unwrap()
-                ));
-                let arguments = function["arguments"]
-                    .as_object()
-                    .ok_or("Expected normalized tool argument map")?;
-                for (index, (key, value)) in arguments.iter().enumerate() {
-                    if key.contains('"') {
-                        return Err("DSML parameter names cannot contain quotes".into());
-                    }
+        if role == "assistant" {
+            if let Some(content) = message["content"].as_str()
+                && let Cow::Owned(preserved) = preserve_grounding(content, boundary)?
+            {
+                message["content"] = json!(preserved);
+            }
+            if let Some(reasoning) = message["reasoning_content"].as_str()
+                && let Cow::Owned(preserved) = preserve_grounding(reasoning, boundary)?
+            {
+                message["reasoning_content"] = json!(preserved);
+            }
+            if let Some(calls) = message["tool_calls"].as_array() {
+                order = calls
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (c["id"].as_str().unwrap().to_owned(), i))
+                    .collect();
+                let mut encoded = format!("\n\n<{dsml} calls>\n");
+                for (index, call) in calls.iter().enumerate() {
                     if index > 0 {
                         encoded.push('\n');
                     }
-                    let string = value.is_string();
-                    let value = if let Some(s) = value.as_str() {
-                        s.to_owned()
-                    } else {
-                        python_json(value)?
-                    };
-                    encoded.push_str(&format!("<{dsml} parameter name=\"{key}\" string=\"{string}\">{value}</{dsml} parameter>"));
+                    let function = &call["function"];
+                    encoded.push_str(&format!(
+                        "<{dsml} invoke name=\"{}\">\n",
+                        function["name"].as_str().unwrap()
+                    ));
+                    let arguments = function["arguments"]
+                        .as_object()
+                        .ok_or("Expected normalized tool argument map")?;
+                    for (index, (key, value)) in arguments.iter().enumerate() {
+                        if key.contains('"') {
+                            return Err("DSML parameter names cannot contain quotes".into());
+                        }
+                        if index > 0 {
+                            encoded.push('\n');
+                        }
+                        let string = value.is_string();
+                        let raw_value = if let Some(s) = value.as_str() {
+                            Cow::Borrowed(s)
+                        } else {
+                            Cow::Owned(python_json(value)?)
+                        };
+                        let key = preserve_grounding(key, boundary)?;
+                        let value = preserve_grounding(&raw_value, boundary)?;
+                        encoded.push_str(&format!("<{dsml} parameter name=\"{key}\" string=\"{string}\">{value}</{dsml} parameter>"));
+                    }
+                    encoded.push_str(&format!("\n</{dsml} invoke>"));
                 }
-                encoded.push_str(&format!("\n</{dsml} invoke>"));
-            }
-            encoded.push_str(&format!("\n</{dsml} calls>"));
-            if !calls.is_empty() {
-                message["dsml_calls"] = json!(encoded);
+                encoded.push_str(&format!("\n</{dsml} calls>"));
+                if !calls.is_empty() {
+                    message["dsml_calls"] = json!(encoded);
+                }
             }
         }
         output.push(message);

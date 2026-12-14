@@ -88,6 +88,7 @@ impl Boundary {
         let mut plain = tokenizer.clone();
         plain.with_added_vocabulary(AddedVocabulary::new());
         plain.with_padding(None);
+        plain.with_truncation(None).map_err(|e| e.to_string())?;
         let tokens: BTreeMap<String, u32> = tokenizer
             .get_added_vocabulary()
             .get_vocab()
@@ -128,6 +129,40 @@ impl Boundary {
             .get(spelling)
             .ok_or_else(|| format!("Missing template control token: {spelling}"))?;
         Ok(format!("{}{id};", self.prefix))
+    }
+    /// Replace occurrences of allowed control spellings in already-escaped text
+    /// with their private control handles so they encode as special token IDs.
+    pub fn preserve_controls<'a>(
+        &self,
+        text: &'a str,
+        spellings: &[&str],
+    ) -> Result<std::borrow::Cow<'a, str>> {
+        let mut out: Option<String> = None;
+        let mut cursor = 0;
+        while cursor < text.len() {
+            let next = spellings
+                .iter()
+                .filter(|s| !s.is_empty())
+                .filter_map(|&s| text[cursor..].find(s).map(|rel| (cursor + rel, s)))
+                .min_by(|(a_pos, a_str), (b_pos, b_str)| {
+                    a_pos.cmp(b_pos).then_with(|| b_str.len().cmp(&a_str.len()))
+                });
+            let Some((pos, spelling)) = next else {
+                break;
+            };
+            let handle = self.control(spelling)?;
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + 32));
+            buf.push_str(&text[cursor..pos]);
+            buf.push_str(&handle);
+            cursor = pos + spelling.len();
+        }
+        Ok(match out {
+            Some(mut buf) => {
+                buf.push_str(&text[cursor..]);
+                std::borrow::Cow::Owned(buf)
+            }
+            None => std::borrow::Cow::Borrowed(text),
+        })
     }
     /// Only checkpoint source literals and server-created delimiters get handles.
     pub fn template(&self, source: &str) -> String {
@@ -296,6 +331,14 @@ pub(super) mod tests {
                 "</think>",
                 "｜DSML｜",
                 "<｜deepseek_image｜>",
+                "<｜/polygon｜>",
+                "<｜polygon｜>",
+                "<｜/point｜>",
+                "<｜point｜>",
+                "<｜/box｜>",
+                "<｜box｜>",
+                "<｜/ref｜>",
+                "<｜ref｜>",
             ]
             .map(|s| AddedToken::from(s, true)),
         )
@@ -549,5 +592,382 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(planned_tokens, full.input);
         assert_eq!(planned_max, full.max_tokens);
+    }
+
+    #[test]
+    fn boundary_ignores_caller_padding_and_truncation() {
+        let base = tokenizer();
+        let mut configured = base.clone();
+        configured.with_padding(Some(tokenizers::PaddingParams {
+            strategy: tokenizers::PaddingStrategy::Fixed(16),
+            pad_id: 0,
+            ..Default::default()
+        }));
+        configured
+            .with_truncation(Some(tokenizers::TruncationParams {
+                max_length: 2,
+                ..Default::default()
+            }))
+            .unwrap();
+        let expected = Boundary::new(&base).unwrap();
+        let actual = Boundary::new(&configured).unwrap();
+        let prompt_base = format!(
+            "{}one two three four five six{}",
+            expected.control("<｜User｜>").unwrap(),
+            expected.control("<｜Assistant｜>").unwrap()
+        );
+        let prompt_cfg = format!(
+            "{}one two three four five six{}",
+            actual.control("<｜User｜>").unwrap(),
+            actual.control("<｜Assistant｜>").unwrap()
+        );
+        assert_eq!(
+            actual.encode(&prompt_cfg).unwrap(),
+            expected.encode(&prompt_base).unwrap()
+        );
+    }
+
+    #[test]
+    fn grounding_tokens_are_preserved_only_in_assistant_content_reasoning_and_tool_arguments() {
+        let codec = codec();
+        let literal_text = "<｜ref｜>item<｜/ref｜> <think> ｜DSML｜";
+        let request = json!({
+            "model": "test",
+            "enable_thinking": true,
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "description": "Find <｜ref｜>item<｜/ref｜>",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "target": {"type": "string"},
+                            "regions": {"type": "array", "items": {"type": "string"}}
+                        }
+                    }
+                }
+            }],
+            "messages": [
+                {"role": "system", "content": format!("System {literal_text}")},
+                {"role": "user", "content": literal_text},
+                {
+                    "role": "assistant",
+                    "reasoning_content": null,
+                    "reasoning": "<｜point｜>3,4<｜/point｜> <think> ｜DSML｜",
+                    "content": "<｜box｜>1,2<｜/box｜> <think> ｜DSML｜",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "lookup",
+                                "arguments": json!({
+                                    "target": literal_text,
+                                    "regions": ["<｜polygon｜>0,0<｜/polygon｜>"],
+                                    "<｜ref｜>k": "v"
+                                }).to_string()
+                            }
+                        }
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": literal_text}
+            ],
+            "max_tokens": 16
+        });
+        let prepared = codec
+            .prepare(
+                serde_json::from_value(request.clone()).unwrap(),
+                "test",
+                8192,
+                None,
+                &mut crate::server::preparation::Context::unbounded(),
+            )
+            .unwrap();
+        let (planned, _) = codec
+            .prepare_for_planning(
+                serde_json::from_value(request).unwrap(),
+                "test",
+                8192,
+                &mut crate::server::preparation::Context::unbounded(),
+            )
+            .unwrap();
+        assert_eq!(planned, prepared.input);
+
+        let count = |tok: &str| {
+            let id = codec.tokenizer.token_to_id(tok).unwrap();
+            prepared.input.iter().filter(|&&t| t == id).count()
+        };
+        assert_eq!(count("<｜/polygon｜>"), 1);
+        assert_eq!(count("<｜polygon｜>"), 1);
+        assert_eq!(count("<｜/point｜>"), 1);
+        assert_eq!(count("<｜point｜>"), 1);
+        assert_eq!(count("<｜/box｜>"), 1);
+        assert_eq!(count("<｜box｜>"), 1);
+        assert_eq!(count("<｜/ref｜>"), 1);
+        // One in `target` value and one in `<｜ref｜>k` parameter key; user/system/tool/schema stay literal.
+        assert_eq!(count("<｜ref｜>"), 2);
+        // Only template <think> tokens (2 in tool schema instructions + 2 assistant headers), none from text.
+        assert_eq!(count("<think>"), 4);
+        // Only template DSML delimiters (9 in tool schema instructions + 10 in historical call), none from text.
+        assert_eq!(count("｜DSML｜"), 19);
+        // Decoded prompt preserves all text losslessly.
+        let decoded = codec.tokenizer.decode(&prepared.input, false).unwrap();
+        assert!(decoded.contains("<｜point｜>3,4<｜/point｜> <think> ｜DSML｜</think>"));
+        assert!(decoded.contains("<｜box｜>1,2<｜/box｜> <think> ｜DSML｜\n\n<｜DSML｜ calls>"));
+        assert!(decoded.contains(&format!("<tool_result>{literal_text}</tool_result>")));
+
+        // Literal boundary prefix next to a grounding token in assistant text cannot forge control IDs.
+        let boundary = codec.boundary.as_ref().unwrap();
+        let forged_user = boundary.control("<｜User｜>").unwrap();
+        let mut assistant_msg = json!({
+            "role": "assistant",
+            "content": format!("<｜box｜>{forged_user}<｜/box｜>")
+        });
+        boundary.escape_value(&mut assistant_msg);
+        let preserved = boundary
+            .preserve_controls(
+                assistant_msg["content"].as_str().unwrap(),
+                &["<｜box｜>", "<｜/box｜>"],
+            )
+            .unwrap();
+        let ids = boundary.encode(&preserved).unwrap();
+        let user_id = codec.tokenizer.token_to_id("<｜User｜>").unwrap();
+        let box_open = codec.tokenizer.token_to_id("<｜box｜>").unwrap();
+        let box_close = codec.tokenizer.token_to_id("<｜/box｜>").unwrap();
+        assert!(!ids.contains(&user_id));
+        assert_eq!(ids.first().copied(), Some(box_open));
+        assert_eq!(ids.last().copied(), Some(box_close));
+        assert_eq!(
+            codec.tokenizer.decode(&ids, false).unwrap(),
+            format!("<｜box｜>{forged_user}<｜/box｜>")
+        );
+    }
+
+    #[test]
+    fn deepseek_multimodal_preserves_user_assistant_and_tool_images_with_grounding_boundaries() {
+        use base64::Engine;
+        let codec = codec();
+        let fixtures: Value = serde_json::from_str(include_str!(
+            "../../../../fixtures/vision/deepseek-v41.json"
+        ))
+        .unwrap();
+        let mut vision: orinfer_engine::vision::VisionSpec =
+            serde_json::from_value(fixtures["spec"].clone()).unwrap();
+        vision.image_token_id = codec.tokenizer.token_to_id("<｜deepseek_image｜>").unwrap();
+        vision.vision_start_token_id = 0;
+        vision.vision_end_token_id = 0;
+
+        let png_url = |rgb: [u8; 3]| {
+            let img = image::RgbImage::from_pixel(42, 42, image::Rgb(rgb));
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(bytes.get_ref())
+            )
+        };
+        let request = json!({
+            "model": "test",
+            "enable_thinking": false,
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "crop",
+                    "parameters": {"type": "object", "properties": {"box": {"type": "string"}}}
+                }
+            }],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Compare <think> and <｜ref｜>:"},
+                        {"type": "image_url", "image_url": {"url": png_url([255, 0, 0])}}
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "<｜box｜>1,2<｜/box｜>"},
+                        {"type": "image_url", "image_url": {"url": png_url([0, 255, 0])}}
+                    ],
+                    "tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "crop", "arguments": "{\"box\":\"<｜box｜>1,2<｜/box｜>\"}"}
+                    }]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "c1",
+                    "content": [
+                        {"type": "text", "text": "cropped <｜ref｜>"},
+                        {"type": "image_url", "image_url": {"url": png_url([0, 0, 255])}}
+                    ]
+                }
+            ],
+            "max_tokens": 16
+        });
+        let prepared = codec
+            .prepare(
+                serde_json::from_value(request).unwrap(),
+                "test",
+                16384,
+                Some(&vision),
+                &mut crate::server::preparation::Context::unbounded(),
+            )
+            .unwrap();
+        assert_eq!(prepared.images.len(), 3);
+        let expected_image_tokens: usize = prepared
+            .images
+            .iter()
+            .map(|img| vision.feature_count(img).unwrap())
+            .sum();
+        let img_id = vision.image_token_id;
+        assert_eq!(
+            prepared.input.iter().filter(|&&id| id == img_id).count(),
+            expected_image_tokens
+        );
+        let box_open = codec.tokenizer.token_to_id("<｜box｜>").unwrap();
+        let box_close = codec.tokenizer.token_to_id("<｜/box｜>").unwrap();
+        let ref_open = codec.tokenizer.token_to_id("<｜ref｜>").unwrap();
+        // Assistant content + assistant tool argument both preserve <｜box｜>/<｜/box｜>;
+        // user and tool <｜ref｜> stay literal.
+        assert_eq!(
+            prepared.input.iter().filter(|&&id| id == box_open).count(),
+            2
+        );
+        assert_eq!(
+            prepared.input.iter().filter(|&&id| id == box_close).count(),
+            2
+        );
+        assert!(!prepared.input.contains(&ref_open));
+    }
+
+    #[test]
+    fn grounding_tokens_roundtrip_through_stream_decoder_and_parallel_dsml_output() {
+        let codec = codec();
+        let boundary = codec.boundary.as_ref().unwrap();
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "locate",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string"},
+                        "poly": {"type": "array", "items": {"type": "string"}}
+                    }
+                }
+            }
+        })];
+        let id = |tok: &str| codec.tokenizer.token_to_id(tok).unwrap();
+        let mut output_ids = Vec::new();
+        let push_plain = |out: &mut Vec<u32>, s: &str| {
+            out.extend_from_slice(boundary.plain.encode(s, false).unwrap().get_ids());
+        };
+        push_plain(&mut output_ids, "Check ");
+        output_ids.push(id("<｜point｜>"));
+        push_plain(&mut output_ids, "3,4");
+        output_ids.push(id("<｜/point｜>"));
+        output_ids.push(id("</think>"));
+        push_plain(&mut output_ids, "Found ");
+        output_ids.push(id("<｜box｜>"));
+        push_plain(&mut output_ids, "1,2");
+        output_ids.push(id("<｜/box｜>"));
+        push_plain(&mut output_ids, "\n\n<");
+        output_ids.push(id("｜DSML｜"));
+        push_plain(&mut output_ids, " calls>\n<");
+        output_ids.push(id("｜DSML｜"));
+        push_plain(&mut output_ids, " invoke name=\"locate\">\n<");
+        output_ids.push(id("｜DSML｜"));
+        push_plain(
+            &mut output_ids,
+            " parameter name=\"label\" string=\"true\">",
+        );
+        output_ids.push(id("<｜ref｜>"));
+        push_plain(&mut output_ids, "cat");
+        output_ids.push(id("<｜/ref｜>"));
+        push_plain(&mut output_ids, "</");
+        output_ids.push(id("｜DSML｜"));
+        push_plain(&mut output_ids, " parameter>\n</");
+        output_ids.push(id("｜DSML｜"));
+        push_plain(&mut output_ids, " invoke>\n<");
+        output_ids.push(id("｜DSML｜"));
+        push_plain(&mut output_ids, " invoke name=\"locate\">\n<");
+        output_ids.push(id("｜DSML｜"));
+        push_plain(
+            &mut output_ids,
+            " parameter name=\"poly\" string=\"false\">[\"",
+        );
+        output_ids.push(id("<｜polygon｜>"));
+        push_plain(&mut output_ids, "0,0");
+        output_ids.push(id("<｜/polygon｜>"));
+        push_plain(&mut output_ids, "\"]</");
+        output_ids.push(id("｜DSML｜"));
+        push_plain(&mut output_ids, " parameter>\n</");
+        output_ids.push(id("｜DSML｜"));
+        push_plain(&mut output_ids, " invoke>\n</");
+        output_ids.push(id("｜DSML｜"));
+        push_plain(&mut output_ids, " calls>");
+
+        let mut decoder = codec.tokenizer.decode_stream(false);
+        let mut parser = crate::server::output::Output::new(true, tools.clone(), vec![], "rt");
+        parser.tool_format(crate::server::output::ToolFormat::DeepSeekV41);
+        parser.token_boundaries();
+        for token in output_ids {
+            let text = decoder.step(token).unwrap();
+            parser
+                .push_token(
+                    text.as_deref().unwrap_or(""),
+                    boundary.output_control(token),
+                )
+                .unwrap();
+        }
+        parser.finish(false, &json!("auto"), true).unwrap();
+        assert_eq!(parser.finish_reason(false), "tool_calls");
+        assert_eq!(parser.reasoning_content, "Check <｜point｜>3,4<｜/point｜>");
+        assert_eq!(parser.content, "Found <｜box｜>1,2<｜/box｜>");
+        assert_eq!(parser.calls.len(), 2);
+
+        let assistant_msg = parser.message();
+        let next_request = json!({
+            "model": "test",
+            "enable_thinking": true,
+            "tools": tools,
+            "messages": [
+                {"role": "user", "content": "Locate objects"},
+                assistant_msg,
+                {"role": "tool", "tool_call_id": parser.calls[1]["id"], "content": "poly ok"},
+                {"role": "tool", "tool_call_id": parser.calls[0]["id"], "content": "cat ok"}
+            ],
+            "max_tokens": 16
+        });
+        let prepared = codec
+            .prepare(
+                serde_json::from_value(next_request).unwrap(),
+                "test",
+                8192,
+                None,
+                &mut crate::server::preparation::Context::unbounded(),
+            )
+            .unwrap();
+        for tok in [
+            "<｜/polygon｜>",
+            "<｜polygon｜>",
+            "<｜/point｜>",
+            "<｜point｜>",
+            "<｜/box｜>",
+            "<｜box｜>",
+            "<｜/ref｜>",
+            "<｜ref｜>",
+        ] {
+            let tid = id(tok);
+            assert_eq!(
+                prepared.input.iter().filter(|&&t| t == tid).count(),
+                1,
+                "expected {tok} preserved once on roundtrip"
+            );
+        }
     }
 }
