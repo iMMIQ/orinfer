@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+import gc
 import hashlib
 import json
 import math
@@ -721,7 +722,8 @@ class HFReleaseUploader:
                 local_dir=str(self.work_dir / "resume_dl"),
             )
             local_dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(dl, local_dest)
+            shutil.move(dl, local_dest)
+            shutil.rmtree(self.work_dir / "resume_dl", ignore_errors=True)
             return True
         except Exception:
             return False
@@ -837,6 +839,27 @@ def _cleanup_hf_local_cache(official_dir: Path) -> None:
     cache_dir = official_dir / ".cache"
     if cache_dir.exists():
         shutil.rmtree(cache_dir, ignore_errors=True)
+
+
+def _ram_avail_gb() -> float:
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / (1024.0 * 1024.0)
+    except OSError:
+        pass
+    return -1.0
+
+
+def _purge_xet_caches(work_dir: Path, official_dir: Path) -> None:
+    """Safely prune HF/Xet caches when no background prefetch is active."""
+    _cleanup_hf_local_cache(official_dir)
+    for d in (
+        work_dir / "hf_cache",
+        Path.home() / ".cache" / "huggingface" / "xet",
+    ):
+        if d.exists():
+            shutil.rmtree(d, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -2525,14 +2548,89 @@ def run_phase3_calibrate_and_stream(
             ckpt.close()
             return
 
+    # Restore latest hidden-state checkpoint from HF if available (avoids re-running FAST-FWD).
+    start_layer = 0
+    hckpt = state.get("hidden_ckpt")
+    if isinstance(hckpt, dict) and isinstance(hckpt.get("layer"), int) and hckpt.get("path"):
+        ckpt_layer = int(hckpt["layer"])
+        req_groups = list(range(0, ckpt_layer + 1, 4))
+        if (
+            0 <= ckpt_layer < cfg.n_layers - 1
+            and set(req_groups).issubset(completed_groups)
+            and all((lv not in w8_set) or (lv in completed_w8) for lv in range(ckpt_layer + 1))
+        ):
+            work_ok = True
+            for g0 in req_groups:
+                if not uploader.download_work_file(
+                    f"_work/common_g{g0:02d}.safetensors", common_dir / f"g{g0:02d}.safetensors"
+                ) or not uploader.download_work_file(
+                    f"_work/vision_g{g0:02d}.safetensors", vision_dir / f"g{g0:02d}.safetensors"
+                ):
+                    work_ok = False
+                    break
+            ckpt_local = work_dir / f"hidden_L{ckpt_layer:02d}.pt"
+            if work_ok and uploader.download_work_file(str(hckpt["path"]), ckpt_local):
+                t_hc = time.monotonic()
+                del h_list, pre_mix_list, shared_states
+                gc.collect()
+                payload = torch.load(ckpt_local, map_location="cpu", weights_only=False)
+                h_list = payload["h_list"]
+                pre_mix_list = payload["pre_mix_list"]
+                shared_states = payload["shared_states"]
+                del payload
+                ckpt_local.unlink(missing_ok=True)
+                gc.collect()
+                start_layer = ckpt_layer + 1
+                print(
+                    f"[Phase 3] Restored hidden-state checkpoint after L{ckpt_layer:02d} "
+                    f"in {time.monotonic() - t_hc:.1f}s -> resuming directly at L{start_layer:02d}/39",
+                    flush=True,
+                )
+
+    def _save_hidden_ckpt(done_layer: int) -> None:
+        if uploader.dry_run:
+            return
+        t_sv = time.monotonic()
+        rel_p = f"_work/hidden_L{done_layer:02d}.pt"
+        loc_p = work_dir / f"hidden_L{done_layer:02d}.pt"
+        torch.save(
+            dict(
+                layer=done_layer,
+                h_list=h_list,
+                pre_mix_list=pre_mix_list,
+                shared_states=shared_states,
+            ),
+            loc_p,
+        )
+        prev = state.get("hidden_ckpt")
+        prev_path = prev.get("path") if isinstance(prev, dict) else None
+        del_list = [prev_path] if (prev_path and prev_path != rel_p) else None
+        state["hidden_ckpt"] = dict(layer=done_layer, path=rel_p)
+        print(
+            f"[Phase 3] Saved hidden-state ckpt after L{done_layer:02d} "
+            f"({loc_p.stat().st_size / (1 << 30):.2f} GiB in {time.monotonic() - t_sv:.1f}s), uploading...",
+            flush=True,
+        )
+        uploader.commit_batch(
+            {rel_p: loc_p},
+            state,
+            f"chore(work): checkpoint hidden state after L{done_layer:02d}",
+            delete_paths=del_list,
+        )
+        loc_p.unlink(missing_ok=True)
+
     prefetch_pool = ThreadPoolExecutor(max_workers=1)
     next_fut = prefetch_pool.submit(
-        _download_source_file, source_repo, "model-00003-of-00048.safetensors", official_dir, token
+        _download_source_file,
+        source_repo,
+        f"model-{start_layer + 3:05d}-of-00048.safetensors",
+        official_dir,
+        token,
     )
 
     try:
         with torch.inference_mode():
-            for layer_id in range(cfg.n_layers):
+            for layer_id in range(start_layer, cfg.n_layers):
                 tl0 = time.monotonic()
                 first_g = (layer_id // 4) * 4
                 group_already_done = (first_g in completed_groups) and (
@@ -2553,6 +2651,9 @@ def run_phase3_calibrate_and_stream(
 
                 shard_name = f"model-{layer_id + 3:05d}-of-00048.safetensors"
                 shard_path = next_fut.result()
+                # Safe window (no prefetch thread active): purge HF/Xet caches every 8 layers or if disk < 120 GiB.
+                if (layer_id % 8 == 0) or (shutil.disk_usage(work_dir).free < 120 * (1 << 30)):
+                    _purge_xet_caches(work_dir, official_dir)
                 if layer_id + 1 < cfg.n_layers:
                     nxt_name = f"model-{layer_id + 4:05d}-of-00048.safetensors"
                     next_fut = prefetch_pool.submit(
@@ -2899,15 +3000,20 @@ def run_phase3_calibrate_and_stream(
                 close_checkpoint_shard(ckpt, shard_name)
                 shard_path.unlink(missing_ok=True)
                 del up_qs, up_ss, dn_qs, dn_ss
+                gc.collect()
                 if dev.startswith("cuda"):
                     torch.cuda.empty_cache()
 
                 if group_already_done:
+                    free_gb = shutil.disk_usage(work_dir).free / (1 << 30)
+                    ram_gb = _ram_avail_gb()
                     print(
                         f"[Phase 3] L{layer_id:02d}/39 [FAST-FWD] {time.monotonic() - tl0:5.1f}s "
-                        f"(tot {time.monotonic() - t_start:6.1f}s)",
+                        f"(tot {time.monotonic() - t_start:6.1f}s, free {free_gb:5.1f}G, ram_avail {ram_gb:5.1f}G)",
                         flush=True,
                     )
+                    if layer_id in (11, 15, 23):
+                        _save_hidden_ckpt(layer_id)
                     continue
 
                 # Record layer stats (sq_active is derived deterministically from layer_stats in Phase 4).
@@ -3016,6 +3122,8 @@ def run_phase3_calibrate_and_stream(
                     )
                     for p in to_delete:
                         p.unlink(missing_ok=True)
+                    if layer_id in (27, 31, 35):
+                        _save_hidden_ckpt(layer_id)
     finally:
         prefetch_pool.shutdown(wait=True)
         ckpt.close()
