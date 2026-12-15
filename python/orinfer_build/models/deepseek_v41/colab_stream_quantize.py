@@ -1992,7 +1992,6 @@ def run_phase2_audit(
                 # Close & delete raw layer shard immediately.
                 close_checkpoint_shard(ckpt, shard_name)
                 shard_path.unlink(missing_ok=True)
-                _cleanup_hf_local_cache(official_dir)
 
                 dy_all = (y_w4 - y_ref).cpu().reshape(audit_seqs, seq_len, cfg.dim)
                 y_shared = torch.cat(attn_out["shared_out_loc"], dim=0)
@@ -2041,6 +2040,7 @@ def run_phase2_audit(
     finally:
         prefetch_pool.shutdown(wait=True)
         ckpt.close()
+        _cleanup_hf_local_cache(official_dir)
 
     rec = select_sensitive_layers(audit_records, w8_budget=2, cd_budget=8)
     chosen_w8 = (
@@ -2898,7 +2898,6 @@ def run_phase3_calibrate_and_stream(
 
                 close_checkpoint_shard(ckpt, shard_name)
                 shard_path.unlink(missing_ok=True)
-                _cleanup_hf_local_cache(official_dir)
                 del up_qs, up_ss, dn_qs, dn_ss
                 if dev.startswith("cuda"):
                     torch.cuda.empty_cache()
@@ -3020,6 +3019,7 @@ def run_phase3_calibrate_and_stream(
     finally:
         prefetch_pool.shutdown(wait=True)
         ckpt.close()
+        _cleanup_hf_local_cache(official_dir)
 
 
 # ---------------------------------------------------------------------------
