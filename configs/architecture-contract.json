@@ -23,6 +23,17 @@
         }
       }
     },
+    "qwen35_decision": {
+      "release_variants": {
+        "qwen35-decision-4b": {
+          "hidden_size": 2560,
+          "intermediate_size": 9216,
+          "num_hidden_layers": 32,
+          "num_attention_heads": 16,
+          "num_key_value_heads": 4
+        }
+      }
+    },
     "qwen3_5": {
       "text_keys": [
         "hidden_size",
