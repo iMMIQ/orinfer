@@ -498,8 +498,10 @@ mod tegra {
                 if rc != 0 {
                     return None;
                 }
-                // `mjpeg_decode = FALSE` uses BlockType 256, keeping multi-resolution switches fast
-                // (~3.9 ms 1080p, ~12.3 ms 4K) without BlockType 277 teardown penalties.
+                // `mjpeg_decode = FALSE` uses single-shot BlockType 256 without BlockType 277's
+                // ~55 ms resolution-switch teardown penalty. Each decode creates and destroys a
+                // fresh `NvJpegSlot` because L4T R36.4.3 BlockType 256 silently returns stale
+                // dmabuf contents when reusing `cinfo` across consecutive same-resolution JPEGs.
                 *(cinfo.as_mut_ptr().add(OFF_MJPEG_DECODE) as *mut c_int) = 0;
             }
             Some(Self {
@@ -522,7 +524,7 @@ mod tegra {
                 out_w: 0,
                 out_h: 0,
             };
-            // SAFETY: Guarded C FFI decode into Tegra NVJPG dmabuf; on error we recreate the slot.
+            // SAFETY: Guarded C FFI decode into Tegra NVJPG dmabuf.
             let rc = unsafe {
                 call_guarded_c(
                     self.jerr.jmp_buf.as_mut_ptr().cast::<c_void>(),
@@ -533,14 +535,6 @@ mod tegra {
             };
             if rc != 0 || args.out_fd < 0 || args.out_w != probe.width || args.out_h != probe.height
             {
-                // Reset decoder context if libjpeg jumped out mid-decode.
-                if rc == -1 {
-                    if let Some(fresh) = Self::new(self.lib) {
-                        *self = fresh;
-                    } else {
-                        self.initialized = false;
-                    }
-                }
                 return None;
             }
 
@@ -893,7 +887,8 @@ mod tegra {
     }
 
     struct DecoderPool {
-        slots: [Mutex<Option<NvJpegSlot>>; POOL_SLOTS],
+        lib: &'static NvJpegLib,
+        slots: [Mutex<()>; POOL_SLOTS],
         next: AtomicUsize,
     }
 
@@ -901,10 +896,11 @@ mod tegra {
         let lib = load_lib()?;
         static POOL: OnceLock<Option<DecoderPool>> = OnceLock::new();
         POOL.get_or_init(|| {
-            let slot0 = NvJpegSlot::new(lib)?;
-            let slot1 = NvJpegSlot::new(lib);
+            // Smoke-check that Tegra NVJPG session creation works on this host.
+            let _probe_slot = NvJpegSlot::new(lib)?;
             Some(DecoderPool {
-                slots: [Mutex::new(Some(slot0)), Mutex::new(slot1)],
+                lib,
+                slots: [Mutex::new(()), Mutex::new(())],
                 next: AtomicUsize::new(0),
             })
         })
@@ -918,16 +914,11 @@ mod tegra {
         let pool = pool()?;
         let start = pool.next.fetch_add(1, Ordering::Relaxed) % POOL_SLOTS;
         // Prefer an uncontended slot so two concurrent images hit NVJPG0 + NVJPG1 simultaneously.
-        for offset in 0..POOL_SLOTS {
-            let idx = (start + offset) % POOL_SLOTS;
-            if let Ok(mut guard) = pool.slots[idx].try_lock()
-                && let Some(slot) = guard.as_mut()
-            {
-                return slot.decode(data, probe);
-            }
-        }
-        let mut guard = pool.slots[start].lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_mut()?.decode(data, probe)
+        let _guard = (0..POOL_SLOTS)
+            .find_map(|offset| pool.slots[(start + offset) % POOL_SLOTS].try_lock().ok())
+            .unwrap_or_else(|| pool.slots[start].lock().unwrap_or_else(|e| e.into_inner()));
+        let mut slot = NvJpegSlot::new(pool.lib)?;
+        slot.decode(data, probe)
     }
 
     #[cfg(test)]
@@ -936,12 +927,12 @@ mod tegra {
         use image::{ImageFormat, ImageReader};
         use std::io::Cursor;
 
-        fn make_jpeg(w: u32, h: u32) -> Vec<u8> {
+        fn make_jpeg(w: u32, h: u32, seed: u32) -> Vec<u8> {
             let img = RgbImage::from_fn(w, h, |x, y| {
-                let r =
-                    (((x * 3 + y * 5) % 256) as u8).saturating_add(if x % 64 < 4 { 40 } else { 0 });
-                let g = ((x * 7 + y * 2) % 256) as u8;
-                let b = ((x ^ (y * 3)) % 256) as u8;
+                let r = (((x * (3 + seed) + y * (5 + seed) + seed * 41) % 256) as u8)
+                    .saturating_add(if x % 64 < 4 { 40 } else { 0 });
+                let g = ((x * (7 + seed) + y * (2 + seed) + seed * 73) % 256) as u8;
+                let b = (((x + seed * 19) ^ (y * (3 + seed))) % 256) as u8;
                 image::Rgb([r, g, b])
             });
             let mut buf = Cursor::new(Vec::new());
@@ -951,6 +942,29 @@ mod tegra {
             buf.into_inner()
         }
 
+        fn assert_matches_software(label: &str, jpg: &[u8]) {
+            let hw = try_decode_rgb(jpg, 32768).expect("NVJPG decode on Orin");
+            let sw = ImageReader::new(Cursor::new(jpg))
+                .with_guessed_format()
+                .unwrap()
+                .decode()
+                .unwrap()
+                .to_rgb8();
+            assert_eq!(hw.dimensions(), sw.dimensions(), "{label}");
+            let mut sum = 0u64;
+            let mut max_d = 0i32;
+            for (&a, &b) in hw.as_raw().iter().zip(sw.as_raw()) {
+                let d = (i32::from(a) - i32::from(b)).abs();
+                sum += d as u64;
+                max_d = max_d.max(d);
+            }
+            let mae = sum as f64 / hw.as_raw().len() as f64;
+            assert!(
+                mae < 0.5 && max_d <= 6,
+                "{label}: mae={mae:.4} max_d={max_d}"
+            );
+        }
+
         #[test]
         fn nvjpg_matches_software_jpeg_and_recovers_from_corrupt_scan() {
             // Even when running on non-Tegra aarch64 CI, `load_lib()` cleanly returns None.
@@ -958,44 +972,38 @@ mod tegra {
                 return;
             }
             for (w, h) in [(768, 512), (1025, 641)] {
-                let jpg = make_jpeg(w, h);
-                let hw = try_decode_rgb(&jpg, 32768).expect("NVJPG decode on Orin");
-                let sw = ImageReader::new(Cursor::new(&jpg))
-                    .with_guessed_format()
-                    .unwrap()
-                    .decode()
-                    .unwrap()
-                    .to_rgb8();
-                assert_eq!(hw.dimensions(), sw.dimensions());
-                let mut sum = 0u64;
-                let mut max_d = 0i32;
-                for (&a, &b) in hw.as_raw().iter().zip(sw.as_raw()) {
-                    let d = (i32::from(a) - i32::from(b)).abs();
-                    sum += d as u64;
-                    max_d = max_d.max(d);
+                let jpg = make_jpeg(w, h, 0);
+                assert_matches_software(&format!("{w}x{h}"), &jpg);
+            }
+
+            // Regression: consecutive distinct JPEGs of identical dimensions must never return
+            // stale dmabuf contents across either NVJPG pool slot.
+            for (w, h) in [(512, 512), (768, 512)] {
+                let first = make_jpeg(w, h, 1);
+                let second = make_jpeg(w, h, 7);
+                for (step, jpg) in [&first, &first, &second, &second, &first, &second]
+                    .into_iter()
+                    .enumerate()
+                {
+                    assert_matches_software(&format!("{w}x{h} step={step}"), jpg);
                 }
-                let mae = sum as f64 / hw.as_raw().len() as f64;
-                assert!(
-                    mae < 0.5 && max_d <= 6,
-                    "{w}x{h}: mae={mae:.4} max_d={max_d}"
-                );
             }
 
             // Corrupt the entropy scan payload while keeping valid SOI/SOF0/SOS/EOI framing,
             // ensuring the `sigsetjmp` guard catches libjpeg errors without aborting and leaves
             // the decoder slot healthy for subsequent images.
-            let mut corrupt = make_jpeg(768, 512);
+            let mut corrupt = make_jpeg(768, 512, 2);
             let mid = corrupt.len() / 2;
             for b in &mut corrupt[mid..mid + 128] {
                 *b = 0xFF;
             }
             let _ = try_decode_rgb(&corrupt, 32768);
-            let valid = make_jpeg(768, 512);
-            assert!(try_decode_rgb(&valid, 32768).is_some());
+            let valid = make_jpeg(768, 512, 3);
+            assert_matches_software("post-corrupt 768x512", &valid);
 
             // Verify concurrent dual-engine decode across both NVJPG pool slots.
-            let a = make_jpeg(768, 512);
-            let b = make_jpeg(1025, 641);
+            let a = make_jpeg(768, 512, 4);
+            let b = make_jpeg(1025, 641, 5);
             let (ra, rb) = rayon::join(
                 || try_decode_rgb(&a, 32768).expect("slot A"),
                 || try_decode_rgb(&b, 32768).expect("slot B"),
