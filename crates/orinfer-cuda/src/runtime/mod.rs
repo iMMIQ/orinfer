@@ -80,7 +80,7 @@ impl ModelRuntime {
             ),
         )?;
         if prepared.plan.independent() {
-            return Err("This model provides independent encodings; use its embedding or reranking entrypoint".into());
+            return Err("This model provides independent encodings; use its embedding, reranking, or decision entrypoint".into());
         }
         let request_hidden_ring = prepared
             .plan

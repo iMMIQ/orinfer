@@ -103,6 +103,14 @@ async fn rerank(State(manager): State<Arc<Manager>>, headers: HeaderMap, body: B
     gateway_request(manager, headers, body, None, Some("/v1/rerank")).await
 }
 
+async fn systemone(
+    State(manager): State<Arc<Manager>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    gateway_request(manager, headers, body, None, Some("/v1/systemone")).await
+}
+
 pub(super) async fn gateway(
     manager: Arc<Manager>,
     headers: HeaderMap,
@@ -885,6 +893,8 @@ pub(super) fn public_router(manager: Arc<Manager>) -> Router {
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/rerank", post(rerank))
         .route("/rerank", post(rerank))
+        .route("/v1/systemone", post(systemone))
+        .route("/systemone", post(systemone))
         .route("/v1/audio/transcriptions", post(transcriptions))
         .merge(ollama::router())
         .fallback(crate::http::not_found)
@@ -915,6 +925,8 @@ pub(super) async fn serve(manager: Arc<Manager>) -> Result<()> {
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/rerank", post(rerank))
         .route("/rerank", post(rerank))
+        .route("/v1/systemone", post(systemone))
+        .route("/systemone", post(systemone))
         .route("/v1/audio/transcriptions", post(transcriptions))
         .route("/import", post(import))
         .route("/pull", post(pull_model))

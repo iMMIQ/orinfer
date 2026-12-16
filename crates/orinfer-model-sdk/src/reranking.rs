@@ -27,6 +27,7 @@ impl Spec {
             || m.vision.is_some()
             || m.audio.is_some()
             || m.embedding.is_some()
+            || m.decision.is_some()
             || m.programs.get(&self.program).is_none_or(Vec::is_empty)
         {
             return Err("Invalid independent reranking contract".into());

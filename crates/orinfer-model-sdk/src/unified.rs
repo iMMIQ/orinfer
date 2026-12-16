@@ -417,6 +417,7 @@ mod tests {
             audio: None,
             embedding: None,
             reranking: None,
+            decision: None,
             mtp: None,
             packet_table: None,
             batch_profiles: vec![],

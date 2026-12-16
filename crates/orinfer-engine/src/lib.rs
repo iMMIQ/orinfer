@@ -7,6 +7,7 @@ pub use orinfer_engine_core::{
 
 pub mod artifact;
 pub mod backend;
+pub mod decision;
 pub mod embedding;
 pub mod model;
 pub mod models;

@@ -6,7 +6,9 @@ mod deadline;
 pub(crate) mod defaults;
 mod grammar;
 mod image;
-pub(crate) use image::{decode_rgb, fetch_remote_url, load_source, resize_rgb8_catmull_rom};
+pub(crate) use image::{
+    decode_rgb, fetch_remote_url, load_source, resize_rgb8_catmull_rom, resize_shape,
+};
 pub(crate) mod lifecycle;
 pub(crate) mod listener;
 mod metrics;
@@ -111,6 +113,9 @@ pub fn run(settings: Settings) -> Result<()> {
     }
     if !descriptor["metadata"]["reranking"].is_null() {
         return crate::reranking::serve(settings);
+    }
+    if !descriptor["metadata"]["decision"].is_null() {
+        return crate::decision::serve(settings);
     }
     let workers = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 8))

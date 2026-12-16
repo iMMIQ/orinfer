@@ -11,6 +11,7 @@ pub mod backend {
     pub(crate) use cuda::executor::Executor;
 }
 
+pub mod decision;
 pub mod embedding;
 mod encoder_rows;
 pub mod reranking;

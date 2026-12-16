@@ -77,6 +77,8 @@ pub struct Manifest {
     pub embedding: Option<crate::embedding::Spec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reranking: Option<crate::reranking::Spec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<crate::decision::Spec>,
     #[serde(default)]
     pub mtp: Option<crate::mtp::Spec>,
     /// Shared row operand bindings, independent of speculative decoding.
@@ -389,7 +391,7 @@ impl Manifest {
     }
 
     pub fn independent(&self) -> bool {
-        self.embedding.is_some() || self.reranking.is_some()
+        self.embedding.is_some() || self.reranking.is_some() || self.decision.is_some()
     }
 
     pub fn prefill_plan(&self, tokens: usize) -> Option<&PrefillPlan> {
@@ -589,6 +591,9 @@ impl Manifest {
         }
         if let Some(reranking) = &self.reranking {
             reranking.validate(self)?;
+        }
+        if let Some(decision) = &self.decision {
+            decision.validate(self)?;
         }
         if let Some(vision) = &self.vision {
             vision.validate(self)?;

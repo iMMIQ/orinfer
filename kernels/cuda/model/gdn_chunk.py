@@ -10,7 +10,7 @@ from kernels.shared.rows import row_count
 
 
 def prepare(M, HK=16, HV=32, C=16, dynamic_rows=False):
-    if not 1 <= M <= 4096 or min(HK, HV) <= 0 or HV % HK or C not in (16, 32):
+    if not 1 <= M <= 16384 or min(HK, HV) <= 0 or HV % HK or C not in (16, 32):
         raise ValueError("Invalid chunkwise GDN geometry")
     m = row_count(M, dynamic_rows)
     nc = T.ceildiv(m, C)
@@ -101,7 +101,7 @@ def prepare(M, HK=16, HV=32, C=16, dynamic_rows=False):
 
 def recurrent(M, HK=16, HV=32, C=16, BV=32, dynamic_rows=False, threads=None):
     if (
-        not 1 <= M <= 4096
+        not 1 <= M <= 16384
         or min(HK, HV) <= 0
         or HV % HK
         or C not in (16, 32)

@@ -4,6 +4,7 @@ pub mod artifact;
 pub mod audio;
 pub mod catalog;
 pub mod conditional_memory;
+pub mod decision;
 pub mod device;
 pub mod embedding;
 pub mod encoder_rows;

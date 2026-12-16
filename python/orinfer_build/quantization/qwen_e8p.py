@@ -154,9 +154,13 @@ def text_configuration(config):
     return t
 
 
-def canonical_name(name):
-    # Official MoE checkpoints may place the same vision encoder at the root.
-    return "model." + name if name.startswith("visual.") else name
+def canonical_name(name, model_type=None):
+    # Official MoE and base-backbone checkpoints may place visual/language_model at the root.
+    if name.startswith("visual."):
+        return "model." + name
+    if model_type == "qwen3_5" and name.startswith("language_model."):
+        return "model." + name
+    return name
 
 
 def encode(args):
@@ -258,7 +262,7 @@ def encode(args):
         for name, info in sorted(header.items()):
             if name == "__metadata__":
                 continue
-            name = canonical_name(name)
+            name = canonical_name(name, config["model_type"])
             shape = info["shape"]
             parameters += math.prod(shape)
             kind = policy(name, info, protected_layers=protected_layers)

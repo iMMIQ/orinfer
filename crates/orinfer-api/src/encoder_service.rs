@@ -79,6 +79,16 @@ pub(crate) trait Pipeline: 'static {
         prefetched: &HashMap<String, Result<Vec<u8>>>,
     ) -> Result<Self::Prepared>;
 
+    /// Optional raw-body preparation path for protocols whose JSON key order is semantic.
+    fn prepare_bytes(
+        frontend: &Self::Frontend,
+        _raw: &[u8],
+        request: Value,
+        prefetched: &HashMap<String, Result<Vec<u8>>>,
+    ) -> Result<Self::Prepared> {
+        Self::prepare(frontend, request, prefetched)
+    }
+
     /// Number of encoder sequences in this prepared request (for micro-batch budgeting).
     fn item_count(prepared: &Self::Prepared) -> usize;
 
@@ -469,7 +479,6 @@ async fn inference_request<P: Pipeline>(
         Ok(value) => value,
         Err(e) => return counted_error(&state, StatusCode::BAD_REQUEST, e.to_string()),
     };
-    drop(bytes);
     let timeout = Duration::from_millis(state.timeout_ms);
     let deadline = Instant::now() + timeout;
     let urls = P::remote_image_urls(&request);
@@ -502,7 +511,7 @@ async fn inference_request<P: Pipeline>(
     let frontend = Arc::clone(&state.frontend);
     let prepared = match tokio::task::spawn_blocking(move || {
         let _prep = prep_permit;
-        P::prepare(&frontend, request, &prefetched)
+        P::prepare_bytes(&frontend, &bytes, request, &prefetched)
     })
     .await
     {

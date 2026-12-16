@@ -19,6 +19,10 @@ def copy_op(source: str, destination: str, nbytes: int) -> dict:
     return {"kind": "copy", "source": source, "destination": destination, "bytes": nbytes}
 
 
+def zero_op(destination: str, nbytes: int) -> dict:
+    return {"kind": "zero", "destination": destination, "bytes": nbytes}
+
+
 def kernel_ops(prefix: str, names) -> list[dict]:
     return [kernel_op(f"{prefix}/{name}") for name in names]
 
@@ -221,6 +225,85 @@ def encoder_plan(architecture: str, metadata: dict, kernels: list[dict]) -> dict
         prog_caps = {}
     else:
         raise ValueError(f"Unsupported encoder architecture: {architecture}")
+
+    row_execution = build_row_variants(
+        programs,
+        [k["name"] for k in kernels],
+        capacity=capacity,
+        program_capacities=prog_caps,
+        parse_choice=False,
+    )
+    return dict(programs=programs, row_execution=row_execution)
+
+
+def decision_plan(config: dict, metadata: dict, kernels: list[dict]) -> dict:
+    """Build a Schema-3 CompiledPlan for Qwen3.5 d3-code-readout-v1 decision models."""
+    prefix = "qwen_decision"
+    text = config["text_config"]
+    layers = list(text["layer_types"])
+    hv = text["linear_num_value_heads"]
+    buf_names = {b["name"] for b in metadata["buffers"]}
+    chunk = metadata["chunk_tokens"]
+
+    ops = [kernel_op(f"{prefix}/begin/prepare"), kernel_op(f"{prefix}/begin/embedding")]
+    if metadata.get("vision"):
+        ops.append(kernel_op(f"{prefix}/begin/overlay"))
+
+    for i, kind in enumerate(layers):
+        ops.append(kernel_op(f"{prefix}/layer{i}/norm_rotate"))
+        if kind == "linear_attention":
+            ops.extend(
+                [
+                    kernel_op(f"{prefix}/layer{i}/qkv"),
+                    kernel_op(f"{prefix}/layer{i}/z"),
+                    kernel_op(f"{prefix}/layer{i}/ab"),
+                    kernel_op(f"{prefix}/layer{i}/gates"),
+                    kernel_op(f"{prefix}/layer{i}/conv"),
+                    zero_op("GdnState", hv * 128 * 128 * 4),
+                    kernel_op(f"{prefix}/layer{i}/recurrent_prepare"),
+                    kernel_op(f"{prefix}/layer{i}/recurrent_chunk"),
+                    kernel_op(f"{prefix}/layer{i}/gated_norm"),
+                ]
+            )
+        else:
+            ops.extend(
+                [
+                    kernel_op(f"{prefix}/layer{i}/qkv"),
+                    kernel_op(f"{prefix}/layer{i}/prepare_full"),
+                    kernel_op(f"{prefix}/layer{i}/attention"),
+                    kernel_op(f"{prefix}/layer{i}/gate"),
+                ]
+            )
+        ops.extend(
+            [
+                kernel_op(f"{prefix}/layer{i}/quantize_out"),
+                kernel_op(f"{prefix}/layer{i}/out"),
+                kernel_op(f"{prefix}/layer{i}/post_norm_rotate"),
+                kernel_op(f"{prefix}/layer{i}/gate_up"),
+                kernel_op(f"{prefix}/layer{i}/swiglu_rotate"),
+                kernel_op(f"{prefix}/layer{i}/down"),
+            ]
+        )
+
+    ops.extend(
+        [
+            kernel_op(f"{prefix}/end/final_norm"),
+            kernel_op(f"{prefix}/end/readout"),
+        ]
+    )
+
+    programs: dict[str, list[dict]] = {"decision": ops}
+    prog_caps: dict[str, int] = {"decision": chunk}
+    capacity = chunk
+    if metadata.get("vision"):
+        vision_cfg = config["vision_config"]
+        quantized = config.get("quantization_config", {}).get("vision") == "e8p_q4"
+        programs["vision"] = _vision_program(
+            prefix, metadata, buf_names, vision_cfg["depth"], quantized
+        )
+        patches = metadata["vision"]["max_patches"]
+        prog_caps["vision"] = patches
+        capacity = max(capacity, patches)
 
     row_execution = build_row_variants(
         programs,

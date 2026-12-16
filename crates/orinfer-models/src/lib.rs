@@ -9,7 +9,7 @@ mod qwen_rows;
 mod registry;
 mod request;
 mod sampling;
-mod vision;
+pub mod vision;
 
 pub use adapter::Adapter;
 use orinfer_model_sdk::catalog::Bindings;

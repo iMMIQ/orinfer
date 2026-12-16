@@ -34,7 +34,7 @@ pub(crate) fn validate_config_signature(
     has_vision: bool,
 ) -> Result<()> {
     match architecture {
-        "nemotron_embed" | "qwen3_reranker" => {
+        "nemotron_embed" | "qwen3_reranker" | "qwen35_decision" => {
             let mut actual = config
                 .as_object()
                 .ok_or_else(|| format!("Invalid {architecture} config"))?
@@ -133,6 +133,9 @@ fn create_static(request: CreateRequest, message: &'static str) -> Result<Built>
     if let Some(spec) = &request.metadata.reranking {
         spec.validate(&request.metadata)?;
     }
+    if let Some(spec) = &request.metadata.decision {
+        spec.validate(&request.metadata)?;
+    }
     Ok((
         Box::new(StaticAdapter(message)),
         CreatedPlan {
@@ -163,6 +166,10 @@ pub(crate) fn create(request: CreateRequest) -> Result<Built> {
         "qwen3_reranker" => create_static(
             request,
             "Reranking executes independent complete causal sequences",
+        ),
+        "qwen35_decision" => create_static(
+            request,
+            "Decision models execute complete independent readout sequences",
         ),
         "qwen3_5" | "qwen3_asr" | "qwen4" => crate::qwen_rows::create(request),
         "flash_next" => crate::flash_next::create(request),

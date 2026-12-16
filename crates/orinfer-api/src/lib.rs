@@ -1,5 +1,6 @@
 //! CPU-side OpenAI Chat protocol adapter. GPU execution belongs to orinfer-engine.
 mod config;
+pub mod decision;
 pub mod embeddings;
 mod encoder_service;
 pub(crate) mod http;
