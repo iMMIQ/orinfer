@@ -10,10 +10,24 @@ mod disabled {
         execution::LoadOptions,
         vision::{ImageInput, VisionSpec},
     };
-    pub use orinfer_model_sdk::decision::Spec;
-    use std::{collections::BTreeMap, path::Path};
+    pub use orinfer_model_sdk::decision::{PrefixSplitSpec, Spec};
+    use std::{collections::BTreeMap, path::Path, sync::Arc};
 
     pub use crate::embedding::Statistics;
+
+    #[derive(Clone)]
+    pub struct PreparedImage {
+        pub grid: ImageGrid,
+        pub feature_count: usize,
+        pub cache_key: Option<[u8; 32]>,
+        pub encoded_pixels: Option<Vec<u8>>,
+        pub cached_features: Option<Arc<Vec<u8>>>,
+    }
+
+    pub struct BatchItem<'a> {
+        pub images: &'a [PreparedImage],
+        pub questions: &'a [&'a [u32]],
+    }
 
     pub struct Model(());
 
@@ -44,6 +58,16 @@ mod disabled {
             _tokens: &[u32],
             _grids: &[ImageGrid],
         ) -> Result<Vec<f32>> {
+            Err("Decision execution requires the cuda backend feature".into())
+        }
+        pub fn score_batch<F>(
+            &mut self,
+            _items: &[BatchItem<'_>],
+            _on_encoded_image: F,
+        ) -> Result<Vec<Vec<Vec<f32>>>>
+        where
+            F: FnMut([u8; 32], ImageGrid, usize, Vec<u8>),
+        {
             Err("Decision execution requires the cuda backend feature".into())
         }
         pub fn score_request(

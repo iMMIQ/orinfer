@@ -251,7 +251,9 @@ where
     let (listener, _socket_path) = listener::bind(&settings.listen)
         .await
         .map_err(|error| format!("Listener bind failed: {error}"))?;
-    let (sender, mut receiver) = tokio::sync::mpsc::channel::<Job<P::Prepared, P::Output>>(32);
+    let slot_limit = settings.scheduler.max_active.max(32);
+    let (sender, mut receiver) =
+        tokio::sync::mpsc::channel::<Job<P::Prepared, P::Output>>(slot_limit.max(32));
     let (ready, initialized) = tokio::sync::oneshot::channel::<Result<Arc<P::Frontend>>>();
     let lifecycle: Arc<Lifecycle> = Default::default();
     let http_counters: Arc<HttpCounters> = Default::default();
@@ -313,7 +315,7 @@ where
     let state = Service::<P> {
         frontend,
         sender,
-        slots: Arc::new(tokio::sync::Semaphore::new(16)),
+        slots: Arc::new(tokio::sync::Semaphore::new(slot_limit)),
         prep_workers: Arc::new(tokio::sync::Semaphore::new(prep_worker_count)),
         body_limit,
         model,

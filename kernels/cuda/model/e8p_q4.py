@@ -161,6 +161,7 @@ def projection(
     tail_m=0,
     group_m=0,
     cache_scales=False,
+    split_n=0,
 ):
     validate_shape(M, N, K)
     source = decode_source(coefficients)
@@ -174,8 +175,10 @@ def projection(
         raise ValueError("Invalid E8P K partition")
     if type(group_m) is not int or group_m not in (0, 1, 2, 4, 8):
         raise ValueError("Invalid E8P row grouping")
-    if algorithm != "tensor_core" and (tail_m or group_m):
-        raise ValueError("Tail/group scheduling requires the INT8 Tensor Core path")
+    if algorithm != "tensor_core" and (tail_m or group_m or split_n):
+        raise ValueError("Tail/group/split scheduling requires the INT8 Tensor Core path")
+    if split_n and (output_stride is not None or split_n <= 0 or split_n >= N or split_n % block_n):
+        raise ValueError("Invalid E8P split_n epilogue boundary")
     if type(cache_scales) is not bool or (cache_scales and algorithm != "tensor_core"):
         raise ValueError("Scale caching requires the INT8 Tensor Core path")
     if algorithm != "int4_direct" and split_k != 1:
@@ -236,6 +239,7 @@ def projection(
                 packed_k=packed_k,
                 tail_m=tail_m,
                 cache_scales=cache_scales,
+                split_n=split_n,
             )
         else:
             project = dp4a(
@@ -243,6 +247,28 @@ def projection(
             )
     if algorithm != "tensor_core":
         tiles = T.ceildiv(m, block_m)
+
+    if split_n:
+
+        @T.prim_func
+        def main_split(
+            A: T.Tensor((m, activation_width), activation_dtype),
+            W: T.Tensor((K // packed_k, N, packed_k // 8) if packed_k else (N, K // 8), T.uint32),
+            Book: T.Tensor((256, 1), T.uint32),
+            S: T.Tensor((N,), T.float16),
+            AS: T.Tensor((m,), T.float16),
+            Out1: T.Tensor((m, split_n), output_dtype),
+            Out2: T.Tensor((m, N - split_n), output_dtype),
+        ):
+            if group_m:
+                with T.Kernel(tiles * T.ceildiv(N, block_n), threads=threads) as pid:
+                    by, bx = tile_coordinates(pid, tiles, T.ceildiv(N, block_n), group_m)
+                    project(A, W, Book, S, S, AS, Out1, Out2, by, bx)
+            else:
+                with T.Kernel(tiles, T.ceildiv(N, block_n), threads=threads) as (by, bx):
+                    project(A, W, Book, S, S, AS, Out1, Out2, by, bx)
+
+        return main_split
 
     @T.prim_func
     def main(

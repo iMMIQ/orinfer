@@ -2,16 +2,19 @@
 use crate::server::{decode_rgb, load_source, resize_rgb8_catmull_rom, resize_shape};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use orinfer_engine::{
-    decision::{Model, Spec},
-    execution::LoadOptions,
-    vision::{ImageInput, VisionSpec},
+    architecture::ImageGrid,
+    decision::{BatchItem, Model, PreparedImage, Spec},
+    execution::{CudaGraphMode, LoadOptions},
+    vision::{ImageInput, VisionSpec, encode_pixels},
 };
 use serde::{Deserialize, Deserializer, de};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     path::Path,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 use tokenizers::Tokenizer;
@@ -158,6 +161,93 @@ struct NormalizedQuestion {
     reversed: bool,
 }
 
+#[derive(Clone)]
+struct CachedImage {
+    grid: ImageGrid,
+    feature_count: usize,
+    features: Arc<Vec<u8>>,
+}
+
+struct CacheEntry {
+    image: CachedImage,
+    last_used: u64,
+}
+
+struct ImageFeatureCacheInner {
+    entries: HashMap<[u8; 32], CacheEntry>,
+    bytes: usize,
+    clock: u64,
+}
+
+/// Bounded SHA256-keyed LRU cache for encoded ViT visual features (FP16).
+struct ImageFeatureCache {
+    max_bytes: usize,
+    inner: Mutex<ImageFeatureCacheInner>,
+}
+
+impl ImageFeatureCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            inner: Mutex::new(ImageFeatureCacheInner {
+                entries: HashMap::new(),
+                bytes: 0,
+                clock: 0,
+            }),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.max_bytes > 0
+    }
+
+    fn get(&self, key: &[u8; 32]) -> Option<CachedImage> {
+        if self.max_bytes == 0 {
+            return None;
+        }
+        let mut inner = self.inner.lock().ok()?;
+        inner.clock = inner.clock.wrapping_add(1);
+        let tick = inner.clock;
+        let entry = inner.entries.get_mut(key)?;
+        entry.last_used = tick;
+        Some(entry.image.clone())
+    }
+
+    fn insert(&self, key: [u8; 32], grid: ImageGrid, feature_count: usize, features: Vec<u8>) {
+        if self.max_bytes == 0 || features.len() > self.max_bytes {
+            return;
+        }
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        if let Some(old) = inner.entries.remove(&key) {
+            inner.bytes = inner.bytes.saturating_sub(old.image.features.len());
+        }
+        while inner.bytes + features.len() > self.max_bytes {
+            let Some((&victim, _)) = inner.entries.iter().min_by_key(|(_, e)| e.last_used) else {
+                break;
+            };
+            if let Some(removed) = inner.entries.remove(&victim) {
+                inner.bytes = inner.bytes.saturating_sub(removed.image.features.len());
+            }
+        }
+        inner.clock = inner.clock.wrapping_add(1);
+        let tick = inner.clock;
+        inner.bytes += features.len();
+        inner.entries.insert(
+            key,
+            CacheEntry {
+                image: CachedImage {
+                    grid,
+                    feature_count,
+                    features: Arc::new(features),
+                },
+                last_used: tick,
+            },
+        );
+    }
+}
+
 struct Codec {
     tokenizer: Tokenizer,
     prefix: Vec<u32>,
@@ -223,6 +313,7 @@ impl Codec {
         model_id: &str,
         allow_local: bool,
         prefetched: &HashMap<String, Result<Vec<u8>>>,
+        image_cache: Option<&ImageFeatureCache>,
     ) -> Result<PreparedDecision> {
         let req: RawRequest =
             serde_json::from_slice(raw).map_err(|e| format!("Invalid System One request: {e}"))?;
@@ -260,16 +351,48 @@ impl Codec {
                     Some(Err(e)) => return Err(e.clone()),
                     None => load_decision_image_bytes(src, allow_local)?,
                 };
-                let image = preprocess_qwen_image(&bytes, v, factor, max_pixels)?;
-                let features = v.feature_count(&image)?;
-                total_features = total_features
-                    .checked_add(features)
-                    .filter(|&n| n <= v.max_features)
-                    .ok_or("Request images exceed vision feature capacity")?;
+                let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                let prepared_img = if let Some(cached) = image_cache.and_then(|c| c.get(&digest)) {
+                    total_features = total_features
+                        .checked_add(cached.feature_count)
+                        .filter(|&n| n <= v.max_features)
+                        .ok_or("Request images exceed vision feature capacity")?;
+                    PreparedImage {
+                        grid: cached.grid,
+                        feature_count: cached.feature_count,
+                        cache_key: Some(digest),
+                        encoded_pixels: None,
+                        cached_features: Some(cached.features),
+                    }
+                } else {
+                    let image = preprocess_qwen_image(&bytes, v, factor, max_pixels)?;
+                    let features = v.feature_count(&image)?;
+                    total_features = total_features
+                        .checked_add(features)
+                        .filter(|&n| n <= v.max_features)
+                        .ok_or("Request images exceed vision feature capacity")?;
+                    // Encode FP16 patch tensors on the CPU prep worker instead of the GPU thread.
+                    let encoded = encode_pixels(&image, v)?;
+                    let grid = ImageGrid {
+                        grid_height: image.grid_height,
+                        grid_width: image.grid_width,
+                    };
+                    let cache_key = image_cache.filter(|c| c.enabled()).map(|_| digest);
+                    PreparedImage {
+                        grid,
+                        feature_count: features,
+                        cache_key,
+                        encoded_pixels: Some(encoded),
+                        cached_features: None,
+                    }
+                };
                 image_tokens.push(v.vision_start_token_id);
-                image_tokens.extend(std::iter::repeat_n(v.image_token_id, features));
+                image_tokens.extend(std::iter::repeat_n(
+                    v.image_token_id,
+                    prepared_img.feature_count,
+                ));
                 image_tokens.push(v.vision_end_token_id);
-                images.push(image);
+                images.push(prepared_img);
             }
         }
 
@@ -332,7 +455,7 @@ impl Codec {
 
 struct PreparedDecision {
     model_id: String,
-    images: Vec<ImageInput>,
+    images: Vec<PreparedImage>,
     questions: Vec<NormalizedQuestion>,
     token_sequences: Vec<Vec<u32>>,
     temperature: f64,
@@ -784,9 +907,17 @@ pub fn run_model(root: &Path, requests: &Path, options: LoadOptions) -> Result<V
         .unwrap_or("vllm-d3-mini")
         .to_owned();
     let started = Instant::now();
-    let prepared = codec.prepare_request(&raw, &id, true, &HashMap::new())?;
+    let prepared = codec.prepare_request(&raw, &id, true, &HashMap::new(), None)?;
     let refs: Vec<&[u32]> = prepared.token_sequences.iter().map(Vec::as_slice).collect();
-    let logits = model.score_request(&prepared.images, &refs)?;
+    let item = BatchItem {
+        images: &prepared.images,
+        questions: &refs,
+    };
+    let logits = model
+        .score_batch(&[item], |_, _, _, _| {})?
+        .into_iter()
+        .next()
+        .ok_or("Missing decision readout output")?;
     let output = DecisionOutput {
         model_id: prepared.model_id,
         questions: prepared.questions,
@@ -805,10 +936,38 @@ pub fn run_model(root: &Path, requests: &Path, options: LoadOptions) -> Result<V
 struct DecisionFrontend {
     codec: Codec,
     model_id: String,
+    image_cache: Arc<ImageFeatureCache>,
 }
 
 struct DecisionExecutor {
     model: Model,
+    image_cache: Arc<ImageFeatureCache>,
+}
+
+impl DecisionExecutor {
+    fn execute_single(&mut self, prepared: PreparedDecision) -> Result<Value> {
+        let refs: Vec<&[u32]> = prepared.token_sequences.iter().map(Vec::as_slice).collect();
+        let item = BatchItem {
+            images: &prepared.images,
+            questions: &refs,
+        };
+        let cache = Arc::clone(&self.image_cache);
+        let logits = self
+            .model
+            .score_batch(&[item], |key, grid, count, bytes| {
+                cache.insert(key, grid, count, bytes);
+            })?
+            .into_iter()
+            .next()
+            .ok_or("Missing decision readout output")?;
+        format_output(DecisionOutput {
+            model_id: prepared.model_id,
+            questions: prepared.questions,
+            logits,
+            temperature: prepared.temperature,
+            total_tokens: prepared.total_tokens,
+        })
+    }
 }
 
 impl crate::encoder_service::Pipeline for DecisionExecutor {
@@ -838,9 +997,13 @@ impl crate::encoder_service::Pipeline for DecisionExecutor {
         prefetched: &HashMap<String, Result<Vec<u8>>>,
     ) -> Result<Self::Prepared> {
         let raw = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
-        frontend
-            .codec
-            .prepare_request(&raw, &frontend.model_id, false, prefetched)
+        frontend.codec.prepare_request(
+            &raw,
+            &frontend.model_id,
+            false,
+            prefetched,
+            Some(&frontend.image_cache),
+        )
     }
 
     fn prepare_bytes(
@@ -849,9 +1012,13 @@ impl crate::encoder_service::Pipeline for DecisionExecutor {
         _request: Value,
         prefetched: &HashMap<String, Result<Vec<u8>>>,
     ) -> Result<Self::Prepared> {
-        frontend
-            .codec
-            .prepare_request(raw, &frontend.model_id, false, prefetched)
+        frontend.codec.prepare_request(
+            raw,
+            &frontend.model_id,
+            false,
+            prefetched,
+            Some(&frontend.image_cache),
+        )
     }
 
     fn item_count(prepared: &Self::Prepared) -> usize {
@@ -859,24 +1026,47 @@ impl crate::encoder_service::Pipeline for DecisionExecutor {
     }
 
     fn execute_batch(&mut self, batch: Vec<Self::Prepared>) -> Result<Vec<Result<Self::Output>>> {
-        let mut outputs = Vec::with_capacity(batch.len());
-        for prepared in batch {
-            let refs: Vec<&[u32]> = prepared.token_sequences.iter().map(Vec::as_slice).collect();
-            let outcome = self
-                .model
-                .score_request(&prepared.images, &refs)
-                .and_then(|logits| {
-                    format_output(DecisionOutput {
+        if batch.len() == 1 {
+            let prepared = batch.into_iter().next().expect("single decision");
+            return Ok(vec![self.execute_single(prepared)]);
+        }
+        let ref_vecs: Vec<Vec<&[u32]>> = batch
+            .iter()
+            .map(|p| p.token_sequences.iter().map(Vec::as_slice).collect())
+            .collect();
+        let items: Vec<BatchItem<'_>> = batch
+            .iter()
+            .zip(&ref_vecs)
+            .map(|(p, refs)| BatchItem {
+                images: &p.images,
+                questions: refs.as_slice(),
+            })
+            .collect();
+        let cache = Arc::clone(&self.image_cache);
+        match self.model.score_batch(&items, |key, grid, count, bytes| {
+            cache.insert(key, grid, count, bytes);
+        }) {
+            Ok(all_logits) => {
+                let mut outputs = Vec::with_capacity(batch.len());
+                for (prepared, logits) in batch.into_iter().zip(all_logits) {
+                    outputs.push(format_output(DecisionOutput {
                         model_id: prepared.model_id,
                         questions: prepared.questions,
                         logits,
                         temperature: prepared.temperature,
                         total_tokens: prepared.total_tokens,
-                    })
-                });
-            outputs.push(outcome);
+                    }));
+                }
+                Ok(outputs)
+            }
+            Err(_) => {
+                // Isolate per-request failures if the coalesced GPU micro-batch errors.
+                Ok(batch
+                    .into_iter()
+                    .map(|prepared| self.execute_single(prepared))
+                    .collect())
+            }
         }
-        Ok(outputs)
     }
 
     fn format_response(output: Self::Output) -> Value {
@@ -889,16 +1079,31 @@ pub(crate) fn serve(settings: crate::ServerConfig) -> Result<()> {
         settings,
         vec!["/v1/systemone", "/systemone"],
         |settings| {
+            // Decision models only run Prefill/Vision phases (no decode), so promote
+            // the default DecodeOnly graph mode to Full while still respecting explicit Off.
+            let cuda_graph = match settings.cuda_graph {
+                CudaGraphMode::Off => CudaGraphMode::Off,
+                CudaGraphMode::DecodeOnly | CudaGraphMode::Full => CudaGraphMode::Full,
+            };
             let options = LoadOptions {
+                cuda_graph,
                 verify_weights: settings.verify_weights,
+                load_workers: settings.load_workers,
                 resident_experts: settings.resident_experts,
                 ..LoadOptions::default()
             };
             let (codec, model) = load(&settings.model_dir, options)?;
             let model_id = settings.model.clone();
+            let image_cache = Arc::new(ImageFeatureCache::new(
+                settings.limits.image_cache_mib << 20,
+            ));
             Ok((
-                DecisionFrontend { codec, model_id },
-                DecisionExecutor { model },
+                DecisionFrontend {
+                    codec,
+                    model_id,
+                    image_cache: Arc::clone(&image_cache),
+                },
+                DecisionExecutor { model, image_cache },
             ))
         },
     )
@@ -980,5 +1185,29 @@ mod tests {
         assert_eq!(ans["type"], "score");
         assert!((ans["score"].as_f64().unwrap() - 1.3).abs() < 1e-12);
         assert_eq!(ans["legend"]["2"], "high");
+    }
+
+    #[test]
+    fn image_feature_cache_enforces_lru_byte_bound() {
+        let cache = ImageFeatureCache::new(16);
+        let grid = ImageGrid {
+            grid_height: 2,
+            grid_width: 2,
+        };
+        let k1 = [1u8; 32];
+        let k2 = [2u8; 32];
+        let k3 = [3u8; 32];
+        cache.insert(k1, grid, 1, vec![1u8; 8]);
+        cache.insert(k2, grid, 1, vec![2u8; 8]);
+        // Touch k1 so k2 becomes least-recently used.
+        assert_eq!(cache.get(&k1).unwrap().features.as_slice(), &[1u8; 8]);
+        cache.insert(k3, grid, 1, vec![3u8; 8]);
+        assert!(cache.get(&k2).is_none());
+        assert_eq!(cache.get(&k1).unwrap().features.as_slice(), &[1u8; 8]);
+        assert_eq!(cache.get(&k3).unwrap().features.as_slice(), &[3u8; 8]);
+
+        let disabled = ImageFeatureCache::new(0);
+        disabled.insert(k1, grid, 1, vec![1u8; 8]);
+        assert!(disabled.get(&k1).is_none());
     }
 }

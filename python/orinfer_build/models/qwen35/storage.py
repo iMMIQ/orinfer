@@ -191,6 +191,7 @@ class Weights:
             np.dtype("float16"): "f16",
             np.dtype("float32"): "f32",
             np.dtype("int32"): "i32",
+            np.dtype("uint16"): "u16",
             np.dtype("uint32"): "u32",
             np.dtype("int8"): "i8",
         }[data.dtype]
@@ -276,7 +277,9 @@ class Weights:
             write_shard(path, entries, specs.get("__metadata__"))
         total = sum(
             math.prod(b["shape"])
-            * {"f16": 2, "f32": 4, "bf16": 2, "i8": 1, "u8": 1, "i32": 4, "u32": 4}[b["dtype"]]
+            * {"f16": 2, "f32": 4, "bf16": 2, "i8": 1, "u8": 1, "u16": 2, "i32": 4, "u32": 4}[
+                b["dtype"]
+            ]
             for b in self.buffers.values()
             if b["access"] == "read"
         )

@@ -153,6 +153,7 @@ def int8_projection_swiz(
     group_m: int = 4,
     threads: int = 128,
     dynamic_rows: bool = True,
+    split_n: int = 0,
 ):
     """Direct TileLang-swizzled pipelined W8A8 INT8 Tensor Core GEMM (bit-exact with int8_projection)."""
     if (
@@ -168,18 +169,14 @@ def int8_projection_swiz(
         or output_dtype not in ("float16", "float32")
     ):
         raise ValueError("Invalid swizzled INT8 projection tile")
+    if split_n and (split_n <= 0 or split_n >= N or split_n % block_n):
+        raise ValueError("Invalid swizzled INT8 split_n boundary")
     m_sym = row_count(M, dynamic_rows)
     tiles_m = T.ceildiv(m_sym, block_m)
     tiles_n = N // block_n
 
-    @T.prim_func
-    def main(
-        A: T.Tensor((m_sym, K), T.int8),
-        Weight: T.Tensor((N, K), T.int8),
-        WeightScale: T.Tensor((N,), T.float16),
-        TokenScale: T.Tensor((m_sym,), T.float16),
-        Output: T.Tensor((m_sym, N), output_dtype),
-    ):
+    @T.macro
+    def _body(A, Weight, WeightScale, TokenScale, Out1, Out2):
         with T.Kernel(tiles_m * tiles_n, threads=threads) as pid:
             by, bx = tile_coordinates(pid, tiles_m, tiles_n, group_m)
             a = T.alloc_shared((block_m, block_k), T.int8)
@@ -200,8 +197,145 @@ def int8_projection_swiz(
                 T.copy(A[by * block_m, kg * block_k], a)
                 T.copy(Weight[bx * block_n, kg * block_k], w)
                 T.gemm(a, w, acc, transpose_B=True)
+            if split_n:
+                if bx * block_n < split_n:
+                    for i, j in T.Parallel(block_m, block_n):
+                        if by * block_m + i < m_sym:
+                            Out1[by * block_m + i, bx * block_n + j] = rescale(
+                                acc[i, j], ws[j], ts[i]
+                            )
+                else:
+                    for i, j in T.Parallel(block_m, block_n):
+                        if by * block_m + i < m_sym:
+                            Out2[by * block_m + i, bx * block_n - split_n + j] = rescale(
+                                acc[i, j], ws[j], ts[i]
+                            )
+            else:
+                for i, j in T.Parallel(block_m, block_n):
+                    if by * block_m + i < m_sym:
+                        Out1[by * block_m + i, bx * block_n + j] = rescale(acc[i, j], ws[j], ts[i])
+
+    if split_n:
+
+        @T.prim_func
+        def main_split(
+            A: T.Tensor((m_sym, K), T.int8),
+            Weight: T.Tensor((N, K), T.int8),
+            WeightScale: T.Tensor((N,), T.float16),
+            TokenScale: T.Tensor((m_sym,), T.float16),
+            Out1: T.Tensor((m_sym, split_n), output_dtype),
+            Out2: T.Tensor((m_sym, N - split_n), output_dtype),
+        ):
+            _body(A, Weight, WeightScale, TokenScale, Out1, Out2)
+
+        return main_split
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((m_sym, K), T.int8),
+        Weight: T.Tensor((N, K), T.int8),
+        WeightScale: T.Tensor((N,), T.float16),
+        TokenScale: T.Tensor((m_sym,), T.float16),
+        Output: T.Tensor((m_sym, N), output_dtype),
+    ):
+        _body(A, Weight, WeightScale, TokenScale, Output, Output)
+
+    return main
+
+
+TANH_APPROX_SOURCE = """
+__device__ __forceinline__ float orinfer_tanh_approx_f32(float x) {
+    float r;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+"""
+
+
+@orin_jit
+def int8_projection_swiz_bias(
+    M: int,
+    N: int,
+    K: int,
+    activation: str = "none",
+    block_m: int = 128,
+    block_n: int = 128,
+    block_k: int = 128,
+    stages: int = 2,
+    group_m: int = 4,
+    threads: int = 128,
+    dynamic_rows: bool = True,
+):
+    """Swizzled pipelined W8A8 GEMM with fused FP16 bias + activation (exact bias_activation boundary)."""
+    from kernels.cuda.vision.encoder import activation_value
+
+    if (
+        any(type(v) is not int or v <= 0 for v in (M, N, K))
+        or activation not in ("none", "gelu", "gelu_tanh")
+        or block_m not in (64, 128)
+        or block_n not in (64, 128)
+        or block_k not in (64, 128)
+        or N % block_n
+        or K % block_k
+        or stages not in (2, 3, 4)
+        or group_m not in (1, 2, 4, 8)
+        or threads not in (128, 256)
+    ):
+        raise ValueError("Invalid swizzled INT8 bias projection tile")
+    m_sym = row_count(M, dynamic_rows)
+    tiles_m = T.ceildiv(m_sym, block_m)
+    tiles_n = N // block_n
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((m_sym, K), T.int8),
+        Weight: T.Tensor((N, K), T.int8),
+        WeightScale: T.Tensor((N,), T.float16),
+        TokenScale: T.Tensor((m_sym,), T.float16),
+        Bias: T.Tensor((N,), T.float16),
+        Output: T.Tensor((m_sym, N), T.float16),
+    ):
+        with T.Kernel(tiles_m * tiles_n, threads=threads) as pid:
+            if activation == "gelu_tanh":
+                T.import_source(TANH_APPROX_SOURCE)
+            by, bx = tile_coordinates(pid, tiles_m, tiles_n, group_m)
+            a = T.alloc_shared((block_m, block_k), T.int8)
+            w = T.alloc_shared((block_n, block_k), T.int8)
+            acc = T.alloc_fragment((block_m, block_n), T.int32)
+            T.clear(acc)
+            for kg in T.Pipelined(K // block_k, num_stages=stages):
+                T.copy(A[by * block_m, kg * block_k], a)
+                T.copy(Weight[bx * block_n, kg * block_k], w)
+                T.gemm(a, w, acc, transpose_B=True)
+            ws = T.alloc_fragment((block_n,), T.float32)
+            bs = T.alloc_fragment((block_n,), T.float32)
+            ts = T.alloc_fragment((block_m,), T.float32)
+            for j in T.Parallel(block_n):
+                ws[j] = T.cast(WeightScale[bx * block_n + j], T.float32)
+                bs[j] = T.cast(Bias[bx * block_n + j], T.float32)
+            for i in T.Parallel(block_m):
+                ts[i] = T.if_then_else(
+                    by * block_m + i < m_sym,
+                    T.cast(TokenScale[T.min(by * block_m + i, m_sym - 1)], T.float32),
+                    0.0,
+                )
             for i, j in T.Parallel(block_m, block_n):
                 if by * block_m + i < m_sym:
-                    Output[by * block_m + i, bx * block_n + j] = rescale(acc[i, j], ws[j], ts[i])
+                    prod = rescale(acc[i, j], ws[j], ts[i])
+                    biased = T.cast(T.cast(prod + bs[j], T.float16), T.float32)
+                    if activation == "gelu_tanh":
+                        inner = 0.7978845608028654 * (biased + 0.044715 * biased * biased * biased)
+                        Output[by * block_m + i, bx * block_n + j] = (
+                            0.5
+                            * biased
+                            * (
+                                1.0
+                                + T.call_pure_extern("float32", "orinfer_tanh_approx_f32", inner)
+                            )
+                        )
+                    else:
+                        Output[by * block_m + i, bx * block_n + j] = activation_value(
+                            biased, activation
+                        )
 
     return main

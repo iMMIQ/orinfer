@@ -236,6 +236,47 @@ def encoder_plan(architecture: str, metadata: dict, kernels: list[dict]) -> dict
     return dict(programs=programs, row_execution=row_execution)
 
 
+def _decision_packed_layer_ops(prefix: str, i: int, kind: str, mode: str = "full") -> list[dict]:
+    ops = [kernel_op(f"{prefix}/layer{i}/norm_rotate")]
+    if kind == "linear_attention":
+        conv = {"full": "conv", "prefix": "conv_prefix", "suffix": "conv_suffix"}[mode]
+        rec = {
+            "full": "recurrent_chunk",
+            "prefix": "recurrent_prefix",
+            "suffix": "recurrent_suffix",
+        }[mode]
+        ops.extend(
+            [
+                kernel_op(f"{prefix}/layer{i}/qkv_z"),
+                kernel_op(f"{prefix}/layer{i}/ab"),
+                kernel_op(f"{prefix}/layer{i}/gates"),
+                kernel_op(f"{prefix}/layer{i}/{conv}"),
+                kernel_op(f"{prefix}/layer{i}/recurrent_prepare"),
+                kernel_op(f"{prefix}/layer{i}/{rec}"),
+                kernel_op(f"{prefix}/layer{i}/gated_norm_a8"),
+            ]
+        )
+    else:
+        ops.extend(
+            [
+                kernel_op(f"{prefix}/layer{i}/qkv"),
+                kernel_op(f"{prefix}/layer{i}/prepare_full"),
+                kernel_op(f"{prefix}/layer{i}/attention"),
+                kernel_op(f"{prefix}/layer{i}/gate_a8"),
+            ]
+        )
+    ops.extend(
+        [
+            kernel_op(f"{prefix}/layer{i}/out"),
+            kernel_op(f"{prefix}/layer{i}/post_norm_rotate"),
+            kernel_op(f"{prefix}/layer{i}/gate_up"),
+            kernel_op(f"{prefix}/layer{i}/swiglu_rotate"),
+            kernel_op(f"{prefix}/layer{i}/down"),
+        ]
+    )
+    return ops
+
+
 def decision_plan(config: dict, metadata: dict, kernels: list[dict]) -> dict:
     """Build a Schema-3 CompiledPlan for Qwen3.5 d3-code-readout-v1 decision models."""
     prefix = "qwen_decision"
@@ -244,62 +285,112 @@ def decision_plan(config: dict, metadata: dict, kernels: list[dict]) -> dict:
     hv = text["linear_num_value_heads"]
     buf_names = {b["name"] for b in metadata["buffers"]}
     chunk = metadata["chunk_tokens"]
+    decision_meta = metadata.get("decision") or {}
+    packed = bool(decision_meta.get("rows"))
+    has_vision = bool(metadata.get("vision"))
 
-    ops = [kernel_op(f"{prefix}/begin/prepare"), kernel_op(f"{prefix}/begin/embedding")]
-    if metadata.get("vision"):
-        ops.append(kernel_op(f"{prefix}/begin/overlay"))
-
-    for i, kind in enumerate(layers):
-        ops.append(kernel_op(f"{prefix}/layer{i}/norm_rotate"))
-        if kind == "linear_attention":
-            ops.extend(
-                [
-                    kernel_op(f"{prefix}/layer{i}/qkv"),
-                    kernel_op(f"{prefix}/layer{i}/z"),
-                    kernel_op(f"{prefix}/layer{i}/ab"),
-                    kernel_op(f"{prefix}/layer{i}/gates"),
-                    kernel_op(f"{prefix}/layer{i}/conv"),
-                    zero_op("GdnState", hv * 128 * 128 * 4),
-                    kernel_op(f"{prefix}/layer{i}/recurrent_prepare"),
-                    kernel_op(f"{prefix}/layer{i}/recurrent_chunk"),
-                    kernel_op(f"{prefix}/layer{i}/gated_norm"),
-                ]
-            )
-        else:
-            ops.extend(
-                [
-                    kernel_op(f"{prefix}/layer{i}/qkv"),
-                    kernel_op(f"{prefix}/layer{i}/prepare_full"),
-                    kernel_op(f"{prefix}/layer{i}/attention"),
-                    kernel_op(f"{prefix}/layer{i}/gate"),
-                ]
-            )
+    if packed:
+        ops = [kernel_op(f"{prefix}/begin/prepare"), kernel_op(f"{prefix}/begin/embedding")]
+        if has_vision:
+            ops.append(kernel_op(f"{prefix}/begin/overlay"))
+        for i, kind in enumerate(layers):
+            ops.extend(_decision_packed_layer_ops(prefix, i, kind, "full"))
         ops.extend(
             [
-                kernel_op(f"{prefix}/layer{i}/quantize_out"),
-                kernel_op(f"{prefix}/layer{i}/out"),
-                kernel_op(f"{prefix}/layer{i}/post_norm_rotate"),
-                kernel_op(f"{prefix}/layer{i}/gate_up"),
-                kernel_op(f"{prefix}/layer{i}/swiglu_rotate"),
-                kernel_op(f"{prefix}/layer{i}/down"),
+                kernel_op(f"{prefix}/end/final_norm"),
+                kernel_op(f"{prefix}/end/readout"),
+            ]
+        )
+        programs: dict[str, list[dict]] = {"decision": ops}
+        prog_caps: dict[str, int] = {"decision": chunk}
+        prefix_split = decision_meta.get("prefix_split")
+        if prefix_split:
+            split_layers = int(prefix_split["split_layers"])
+            p_ops = [kernel_op(f"{prefix}/begin/prepare"), kernel_op(f"{prefix}/begin/embedding")]
+            if has_vision:
+                p_ops.append(kernel_op(f"{prefix}/begin/overlay"))
+            for i in range(split_layers):
+                p_ops.extend(_decision_packed_layer_ops(prefix, i, layers[i], "prefix"))
+            p_ops.append(kernel_op(f"{prefix}/prefix_split/save_prefix"))
+
+            s_ops = [kernel_op(f"{prefix}/begin/prepare"), kernel_op(f"{prefix}/begin/embedding")]
+            for i in range(split_layers):
+                s_ops.extend(_decision_packed_layer_ops(prefix, i, layers[i], "suffix"))
+            s_ops.append(kernel_op(f"{prefix}/prefix_split/save_suffix"))
+
+            t_ops = [kernel_op(f"{prefix}/prefix_split/merge")]
+            for i in range(split_layers, len(layers)):
+                t_ops.extend(_decision_packed_layer_ops(prefix, i, layers[i], "full"))
+            t_ops.extend(
+                [
+                    kernel_op(f"{prefix}/end/final_norm"),
+                    kernel_op(f"{prefix}/end/readout"),
+                ]
+            )
+            programs[prefix_split["prefix_program"]] = p_ops
+            programs[prefix_split["suffix_program"]] = s_ops
+            programs[prefix_split["tail_program"]] = t_ops
+            prog_caps[prefix_split["prefix_program"]] = chunk
+            prog_caps[prefix_split["suffix_program"]] = chunk
+            prog_caps[prefix_split["tail_program"]] = chunk
+    else:
+        ops = [kernel_op(f"{prefix}/begin/prepare"), kernel_op(f"{prefix}/begin/embedding")]
+        if has_vision:
+            ops.append(kernel_op(f"{prefix}/begin/overlay"))
+
+        for i, kind in enumerate(layers):
+            ops.append(kernel_op(f"{prefix}/layer{i}/norm_rotate"))
+            if kind == "linear_attention":
+                ops.extend(
+                    [
+                        kernel_op(f"{prefix}/layer{i}/qkv"),
+                        kernel_op(f"{prefix}/layer{i}/z"),
+                        kernel_op(f"{prefix}/layer{i}/ab"),
+                        kernel_op(f"{prefix}/layer{i}/gates"),
+                        kernel_op(f"{prefix}/layer{i}/conv"),
+                        zero_op("GdnState", hv * 128 * 128 * 4),
+                        kernel_op(f"{prefix}/layer{i}/recurrent_prepare"),
+                        kernel_op(f"{prefix}/layer{i}/recurrent_chunk"),
+                        kernel_op(f"{prefix}/layer{i}/gated_norm"),
+                    ]
+                )
+            else:
+                ops.extend(
+                    [
+                        kernel_op(f"{prefix}/layer{i}/qkv"),
+                        kernel_op(f"{prefix}/layer{i}/prepare_full"),
+                        kernel_op(f"{prefix}/layer{i}/attention"),
+                        kernel_op(f"{prefix}/layer{i}/gate"),
+                    ]
+                )
+            ops.extend(
+                [
+                    kernel_op(f"{prefix}/layer{i}/quantize_out"),
+                    kernel_op(f"{prefix}/layer{i}/out"),
+                    kernel_op(f"{prefix}/layer{i}/post_norm_rotate"),
+                    kernel_op(f"{prefix}/layer{i}/gate_up"),
+                    kernel_op(f"{prefix}/layer{i}/swiglu_rotate"),
+                    kernel_op(f"{prefix}/layer{i}/down"),
+                ]
+            )
+
+        ops.extend(
+            [
+                kernel_op(f"{prefix}/end/final_norm"),
+                kernel_op(f"{prefix}/end/readout"),
             ]
         )
 
-    ops.extend(
-        [
-            kernel_op(f"{prefix}/end/final_norm"),
-            kernel_op(f"{prefix}/end/readout"),
-        ]
-    )
+        programs = {"decision": ops}
+        prog_caps = {"decision": chunk}
 
-    programs: dict[str, list[dict]] = {"decision": ops}
-    prog_caps: dict[str, int] = {"decision": chunk}
     capacity = chunk
-    if metadata.get("vision"):
+    if has_vision:
         vision_cfg = config["vision_config"]
         quantized = config.get("quantization_config", {}).get("vision") == "e8p_q4"
+        fused_vision = packed and "VProduct" not in buf_names
         programs["vision"] = _vision_program(
-            prefix, metadata, buf_names, vision_cfg["depth"], quantized
+            prefix, metadata, buf_names, vision_cfg["depth"], quantized, fused_bias=fused_vision
         )
         patches = metadata["vision"]["max_patches"]
         prog_caps["vision"] = patches
@@ -310,7 +401,7 @@ def decision_plan(config: dict, metadata: dict, kernels: list[dict]) -> dict:
         [k["name"] for k in kernels],
         capacity=capacity,
         program_capacities=prog_caps,
-        parse_choice=False,
+        parse_choice=packed,
     )
     return dict(programs=programs, row_execution=row_execution)
 
@@ -338,12 +429,26 @@ def _buffer_row_stride(buf: dict) -> int:
 
 
 def _vision_program(
-    prefix: str, metadata: dict, buffers: set[str], depth: int, quantized: bool
+    prefix: str,
+    metadata: dict,
+    buffers: set[str],
+    depth: int,
+    quantized: bool,
+    *,
+    fused_bias: bool = False,
 ) -> list[dict]:
     ops = kernel_ops(f"{prefix}/vision/begin", ["patch", "position"])
 
     def append_op(section: str, role: str, weight: str | None = None):
         if quantized and weight and f"model.visual.{weight}.weight.packed" in buffers:
+            if fused_bias:
+                ops.extend(
+                    kernel_ops(
+                        f"{prefix}/vision/{section}",
+                        [f"{role}_rotate", f"{role}_unpack", role],
+                    )
+                )
+                return
             ops.extend(
                 kernel_ops(f"{prefix}/vision/{section}", [f"{role}_rotate", f"{role}_project"])
             )

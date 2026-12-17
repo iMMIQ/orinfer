@@ -132,6 +132,72 @@ class Qwen35DecisionConfigTest(unittest.TestCase):
         self.assertEqual(plan["row_execution"]["program_capacities"]["decision"], 8192)
         self.assertEqual(plan["row_execution"]["program_capacities"]["vision"], 8192)
 
+    def test_packed_decision_plan_supports_prefix_split_choices_and_fused_vision(self):
+        cfg = _sample_config(quantized=True)
+        metadata = {
+            "chunk_tokens": 8192,
+            "buffers": [
+                {"name": "model.visual.blocks.0.attn.qkv.weight.packed"},
+            ],
+            "vision": {"max_patches": 8192},
+            "decision": {
+                "rows": {
+                    "ranges": "RowRanges",
+                    "segments": "Segments",
+                    "count": "SequenceCount",
+                    "max_sequences": 128,
+                    "alignment": 32,
+                },
+                "prefix_split": {
+                    "prefix_program": "decision_prefix",
+                    "suffix_program": "decision_suffix",
+                    "tail_program": "decision_tail",
+                    "merge_source": "MergeSource",
+                    "split_layers": 3,
+                },
+            },
+        }
+        kernels = [
+            {"name": "qwen_decision/layer0/gate_up/choice/512-8192/1/k0"},
+            {"name": "qwen_decision/layer0/gate_up/choice/512-8192/1/k1"},
+            {"name": "qwen_decision/vision/layer0/qkv/choice/256-8192/1/k0"},
+            {"name": "qwen_decision/vision/layer0/qkv/choice/256-8192/1/k1"},
+        ]
+        plan = decision_plan(cfg, metadata, kernels=kernels)
+        self.assertEqual(
+            set(plan["programs"]),
+            {"decision", "decision_prefix", "decision_suffix", "decision_tail", "vision"},
+        )
+        # Packed GDN eliminates all 24 zero_op(GdnState) and fuses gated_norm_a8 / gate_a8 / qkv_z.
+        self.assertEqual([op for op in plan["programs"]["decision"] if op["kind"] == "zero"], [])
+        dec_names = [op["name"] for op in plan["programs"]["decision"]]
+        self.assertIn("qwen_decision/layer0/qkv_z", dec_names)
+        self.assertIn("qwen_decision/layer0/gated_norm_a8", dec_names)
+        self.assertIn("qwen_decision/layer3/gate_a8", dec_names)
+        self.assertNotIn("qwen_decision/layer0/quantize_out", dec_names)
+        # Vision fuses bias+activation via unpack + swiz_bias when VProduct is absent.
+        vis_names = [op["name"] for op in plan["programs"]["vision"]]
+        self.assertIn("qwen_decision/vision/layer0/qkv_rotate", vis_names)
+        self.assertIn("qwen_decision/vision/layer0/qkv_unpack", vis_names)
+        self.assertIn("qwen_decision/vision/layer0/qkv", vis_names)
+        self.assertNotIn("qwen_decision/vision/layer0/qkv_project", vis_names)
+        # Multi-step /choice/ unpack+swiz variants are registered for both text and vision.
+        variants = plan["row_execution"]["variants"]
+        self.assertEqual(
+            variants["qwen_decision/layer0/gate_up"][0]["kernels"],
+            [
+                "qwen_decision/layer0/gate_up/choice/512-8192/1/k0",
+                "qwen_decision/layer0/gate_up/choice/512-8192/1/k1",
+            ],
+        )
+        self.assertEqual(
+            variants["qwen_decision/vision/layer0/qkv"][0]["kernels"],
+            [
+                "qwen_decision/vision/layer0/qkv/choice/256-8192/1/k0",
+                "qwen_decision/vision/layer0/qkv/choice/256-8192/1/k1",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
