@@ -28,6 +28,9 @@ mod disabled {
         pub fn spec(&self) -> &Spec {
             unreachable!()
         }
+        pub fn vision(&self) -> Option<&crate::vision::VisionSpec> {
+            None
+        }
         pub fn max_context(&self) -> usize {
             0
         }

@@ -5,6 +5,7 @@ use crate::{
     encoder_rows::LoadedEncoder,
     execution::{ExecutionPhase, LoadOptions},
 };
+use orinfer_model_sdk::{architecture::ImageGrid, vision::VisionSpec};
 use std::{collections::BTreeMap, path::Path};
 
 pub use orinfer_model_sdk::embedding::Spec;
@@ -24,6 +25,9 @@ impl Model {
     }
     pub fn spec(&self) -> &Spec {
         &self.0.spec
+    }
+    pub fn vision(&self) -> Option<&VisionSpec> {
+        self.0.vision.as_ref()
     }
     pub fn max_context(&self) -> usize {
         self.0.context
@@ -149,11 +153,128 @@ impl Model {
         }
         Ok(())
     }
+    fn upload_qwen_images(
+        &self,
+        v: &VisionSpec,
+        images: &[crate::vision::ImageInput],
+        offset: &mut usize,
+    ) -> Result<Vec<ImageGrid>> {
+        let e = &self.0.execution;
+        let mut grids = Vec::with_capacity(images.len());
+        for image in images {
+            let count = v.feature_count(image)?;
+            let next_offset = offset
+                .checked_add(count)
+                .filter(|&n| n <= v.max_features)
+                .ok_or("Embedding image features exceed vision capacity")?;
+            let patches = image.grid_height * image.grid_width;
+            let plan = v
+                .plans
+                .iter()
+                .filter(|p| p.patches >= patches && p.min_patches <= patches)
+                .min_by_key(|p| p.patches)
+                .ok_or("No matching vision plan for embedding image patches")?;
+            let raw = crate::vision::encode_pixels(image, v)?;
+            e.upload_bytes(&v.pixels, &raw)?;
+            e.upload_ids(
+                &v.grid,
+                &[image.grid_height as u32, image.grid_width as u32],
+            )?;
+            e.upload_ids(&v.length, &[patches as u32])?;
+            e.submit_program_rows(&plan.program, patches, ExecutionPhase::Vision)?;
+            e.copy_range_async(
+                &v.output,
+                0,
+                &v.features,
+                *offset * v.hidden * 2,
+                count * v.hidden * 2,
+            )?;
+            grids.push(ImageGrid {
+                grid_height: image.grid_height,
+                grid_width: image.grid_width,
+            });
+            *offset = next_offset;
+        }
+        Ok(grids)
+    }
+
+    fn embed_many_qwen_vision(
+        &mut self,
+        v: &VisionSpec,
+        inputs: &[(&[u32], &[crate::vision::ImageInput], &[i32])],
+        dimensions: Option<usize>,
+    ) -> Result<Vec<Vec<f32>>> {
+        let rows = self
+            .0
+            .spec
+            .rows
+            .clone()
+            .ok_or("Qwen-vision embedding requires packed row execution")?;
+        let dimension = dimensions.unwrap_or(self.0.spec.dimension);
+        if dimension == 0 || dimension > self.0.spec.dimension {
+            return Err("Invalid embedding dimensions".into());
+        }
+        for &(tokens, images, _) in inputs {
+            if !self.0.tokens_valid(tokens) {
+                return Err("Invalid embedding length or token IDs".into());
+            }
+            for image in images {
+                v.feature_count(image)?;
+            }
+        }
+        let packets = rows.packets(
+            &inputs.iter().map(|t| t.0.len()).collect::<Vec<_>>(),
+            self.0.context,
+        )?;
+        let mut output = Vec::with_capacity(inputs.len());
+        for packet in packets {
+            let mut tokens = vec![0u32; packet.rows];
+            let mut indices = vec![-1i32; packet.rows];
+            let mut mrope = vec![0u32; packet.rows * 3];
+            let mut offset = 0usize;
+            for (owner, &[start, end]) in packet.segments.iter().enumerate() {
+                let (ids, images, _) = inputs[packet.first + owner];
+                let (st, en) = (start as usize, end as usize);
+                tokens[st..en].copy_from_slice(ids);
+                let feat_base = offset as i32;
+                let grids = self.upload_qwen_images(v, images, &mut offset)?;
+                let (idx, pos) = orinfer_models::vision::layout(v, ids, &grids, self.0.context)?;
+                for (k, &fi) in idx[..ids.len()].iter().enumerate() {
+                    indices[st + k] = if fi >= 0 { fi + feat_base } else { -1 };
+                }
+                mrope[st * 3..en * 3].copy_from_slice(&pos[..ids.len() * 3]);
+            }
+            let e = &self.0.execution;
+            e.upload_ids(&self.0.input, &tokens)?;
+            e.upload_bytes(
+                &v.feature_index,
+                &indices
+                    .iter()
+                    .flat_map(|val| val.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )?;
+            e.upload_ids(&v.mrope_positions, &mrope)?;
+            crate::encoder_rows::upload(e, &rows, &packet)?;
+            e.submit_program_rows(&self.0.spec.program, packet.rows, ExecutionPhase::Prefill)?;
+            let bytes = e.download_bytes(
+                &self.0.spec.output,
+                packet.segments.len() * self.0.spec.dimension * 4,
+            )?;
+            for item in bytes.chunks_exact(self.0.spec.dimension * 4) {
+                output.push(vector(item, dimension)?);
+            }
+        }
+        Ok(output)
+    }
+
     pub fn embed_many(
         &mut self,
         inputs: &[(&[u32], &[crate::vision::ImageInput], &[i32])],
         dimensions: Option<usize>,
     ) -> Result<Vec<Vec<f32>>> {
+        if let Some(v) = self.0.vision.clone() {
+            return self.embed_many_qwen_vision(&v, inputs, dimensions);
+        }
         let Some(rows) = self.0.spec.rows.clone() else {
             return inputs
                 .iter()

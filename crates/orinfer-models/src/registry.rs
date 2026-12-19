@@ -34,7 +34,7 @@ pub(crate) fn validate_config_signature(
     has_vision: bool,
 ) -> Result<()> {
     match architecture {
-        "nemotron_embed" | "qwen3_reranker" | "qwen35_decision" => {
+        "nemotron_embed" | "qwen3_reranker" | "qwen35_decision" | "wemm_embed" => {
             let mut actual = config
                 .as_object()
                 .ok_or_else(|| format!("Invalid {architecture} config"))?
@@ -163,6 +163,10 @@ pub(crate) fn create(request: CreateRequest) -> Result<Built> {
             request,
             "Embedding requests execute complete bidirectional sequences independently",
         ),
+        "wemm_embed" => create_static(
+            request,
+            "WeMM multimodal embedding requests execute complete causal sequences independently",
+        ),
         "qwen3_reranker" => create_static(
             request,
             "Reranking executes independent complete causal sequences",
@@ -217,5 +221,6 @@ mod tests {
         let expected = json!({"model_type": "qwen3", "hidden_size": 1024});
         assert!(validate_config_signature("qwen3_reranker", &cfg, &expected, false).is_ok());
         assert!(validate_config_signature("nemotron_embed", &cfg, &expected, false).is_ok());
+        assert!(validate_config_signature("wemm_embed", &cfg, &expected, true).is_ok());
     }
 }

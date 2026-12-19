@@ -7,6 +7,7 @@ from orinfer_build.contracts.plan import (
     encoder_plan,
     qwen_rows_plan,
     refresh_row_variants,
+    wemm_embed_plan,
 )
 
 
@@ -71,6 +72,39 @@ class CompiledPlanTests(unittest.TestCase):
         )
         self.assertEqual(sorted(reranker["programs"]), ["rerank"])
         self.assertEqual(reranker["row_execution"]["capacity"], 2048)
+
+    def test_wemm_embed_plan_emits_split_kv_and_w8_vision(self):
+        cfg = {
+            "text_config": {
+                "layer_types": ["linear_attention", "full_attention", "full_attention"]
+            },
+            "vision_config": {"depth": 1},
+            "quantization_config": {"vision": "w8-rotated", "rotated_w8_layers": [0, 2]},
+        }
+        metadata = {
+            "chunk_tokens": 1024,
+            "vision": {"max_patches": 2048},
+            "buffers": [
+                {"name": "model.visual.blocks.0.attn.qkv.weight.int8"},
+                {"name": "model.visual.blocks.0.attn.proj.weight.int8"},
+                {"name": "model.visual.blocks.0.mlp.linear_fc1.weight.int8"},
+                {"name": "model.visual.blocks.0.mlp.linear_fc2.weight.int8"},
+                {"name": "model.visual.merger.linear_fc1.weight.int8"},
+                {"name": "model.visual.merger.linear_fc2.weight.int8"},
+            ],
+        }
+        plan = wemm_embed_plan(cfg, metadata, [])
+        self.assertEqual(sorted(plan["programs"]), ["embed", "vision"])
+        embed_ops = [op["name"] for op in plan["programs"]["embed"]]
+        self.assertIn("wemm_embed/begin/special_embed", embed_ops)
+        self.assertIn("wemm_embed/layer0/gated_norm_rotate_a8", embed_ops)
+        self.assertIn("wemm_embed/layer1/q", embed_ops)
+        self.assertIn("wemm_embed/layer1/kv", embed_ops)
+        self.assertIn("wemm_embed/layer2/qkv", embed_ops)
+        self.assertIn("wemm_embed/end/final_norm_l2", embed_ops)
+        vis_ops = [op["name"] for op in plan["programs"]["vision"]]
+        self.assertIn("wemm_embed/vision/layer0/qkv_rotate", vis_ops)
+        self.assertNotIn("wemm_embed/vision/layer0/qkv_unpack", vis_ops)
 
     def test_qwen_rows_plan_emits_programs_stages_kv_growth_and_refresh(self):
         config = {

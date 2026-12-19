@@ -163,19 +163,42 @@ def canonical_name(name, model_type=None):
     return name
 
 
-def encode(args):
+def encode(
+    args,
+    *,
+    policy_fn=None,
+    policy_name=None,
+    protected_layers_override=None,
+    quant_config_overrides=None,
+    extra_copy_files=(),
+):
     source_dir, out = args.source_dir.resolve(), args.output.resolve()
     if source_dir == out:
         raise ValueError("Source and encoded directories must differ")
     config = json.loads((source_dir / "config.json").read_text())
     t = text_configuration(config)
-    protected_layers = rotated_w8_layers(config)
-    model_policy = {
+    protected_layers = (
+        list(protected_layers_override)
+        if protected_layers_override is not None
+        else rotated_w8_layers(config)
+    )
+    model_policy = policy_name or {
         "mistral3": "nemotron35-embed-e8p-q4a8-v1",
         "qwen3": "qwen3-reranker-e8p-q4a8-v1",
     }.get(config["model_type"], "qwen35-dense-e8p-q4a8-v2")
     origin = json.loads((source_dir / "source.json").read_text())
-    source = Source(source_dir / "model.safetensors.index.json", directory=source_dir)
+    index_path = source_dir / "model.safetensors.index.json"
+    if index_path.is_file():
+        source = Source(index_path, directory=source_dir)
+        shards = sorted(set(source.weight_map.values()))
+        source_index_hash = file_hash(index_path)
+    elif (source_dir / "model.safetensors").is_file():
+        shards = ["model.safetensors"]
+        source_index_hash = file_hash(source_dir / "model.safetensors")
+    else:
+        raise FileNotFoundError(
+            "Expected model.safetensors.index.json or single-shard model.safetensors"
+        )
     out.mkdir(parents=True, exist_ok=True)
     payloads = out / ".payloads"
     payloads.mkdir(exist_ok=True)
@@ -194,7 +217,7 @@ def encode(args):
     contract = json.dumps(
         dict(
             source=origin,
-            source_index=file_hash(source_dir / "model.safetensors.index.json"),
+            source_index=source_index_hash,
             encoder=implementation.hexdigest(),
             seed=20261002,
             coefficients=[4, 1],
@@ -245,7 +268,6 @@ def encode(args):
     from orinfer_build.quantization.e8p_q4_gpu import Encoder
     from orinfer_build.quantization.vq import rotate
 
-    shards = sorted(set(source.weight_map.values()))
     if args.shard and args.shard not in shards:
         raise ValueError("Unknown source shard")
     for shard in shards:
@@ -264,8 +286,14 @@ def encode(args):
                 continue
             name = canonical_name(name, config["model_type"])
             shape = info["shape"]
+            kind = (
+                policy_fn(name, info)
+                if policy_fn is not None
+                else policy(name, info, protected_layers=protected_layers)
+            )
+            if kind == "skip":
+                continue
             parameters += math.prod(shape)
-            kind = policy(name, info, protected_layers=protected_layers)
             first, last = info["data_offsets"]
             if kind == "original":
                 segments = [(path, begin + first, last - first)]
@@ -465,10 +493,11 @@ def encode(args):
                 "config_sentence_transformers.json",
                 "sentence_bert_config.json",
                 "modules.json",
+                *extra_copy_files,
             )
         ):
             shutil.copyfile(path, out / path.name)
-    config["quantization_config"] = dict(
+    qcfg = dict(
         quant_method="orinfer_e8p_q4_int8",
         version=1,
         coefficients=[4, 1],
@@ -485,6 +514,9 @@ def encode(args):
         source=origin["repo"],
         source_revision=origin["revision"],
     )
+    if quant_config_overrides:
+        qcfg.update(quant_config_overrides)
+    config["quantization_config"] = qcfg
     write_json(out / "config.json", config)
     state.update(
         complete=True,

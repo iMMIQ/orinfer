@@ -690,7 +690,7 @@ impl Manifest {
                 let allocation = self
                     .embedding
                     .as_ref()
-                    .filter(|e| &e.vision_program == program)
+                    .filter(|e| !e.vision_program.is_empty() && &e.vision_program == program)
                     .map(|e| e.max_patches)
                     .or_else(|| {
                         self.vision

@@ -17,6 +17,7 @@ pub struct Statistics {
 pub(crate) struct LoadedEncoder<S> {
     pub(crate) execution: Executor,
     pub(crate) spec: S,
+    pub(crate) vision: Option<orinfer_model_sdk::vision::VisionSpec>,
     pub(crate) context: usize,
     pub(crate) vocab: usize,
     pub(crate) input: String,
@@ -51,6 +52,7 @@ impl<S> LoadedEncoder<S> {
         Ok(Self {
             execution,
             spec,
+            vision: m.vision.clone(),
             context: m.max_context,
             vocab: m.vocab,
             input: m.input.clone(),

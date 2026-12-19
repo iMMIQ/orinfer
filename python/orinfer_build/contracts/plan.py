@@ -406,6 +406,85 @@ def decision_plan(config: dict, metadata: dict, kernels: list[dict]) -> dict:
     return dict(programs=programs, row_execution=row_execution)
 
 
+def wemm_embed_plan(config: dict, metadata: dict, kernels: list[dict]) -> dict:
+    """Build a Schema-3 CompiledPlan for WeMM-Embedding-2B S3 multimodal embedding."""
+    prefix = "wemm_embed"
+    text = config["text_config"]
+    layers = list(text["layer_types"])
+    buf_names = {b["name"] for b in metadata["buffers"]}
+    chunk = metadata["chunk_tokens"]
+    protected = set(config.get("quantization_config", {}).get("rotated_w8_layers", []))
+
+    ops = [
+        kernel_op(f"{prefix}/begin/prepare"),
+        kernel_op(f"{prefix}/begin/embedding"),
+        kernel_op(f"{prefix}/begin/special_embed"),
+        kernel_op(f"{prefix}/begin/overlay"),
+    ]
+    for i, kind in enumerate(layers):
+        ops.append(kernel_op(f"{prefix}/layer{i}/norm_rotate"))
+        if kind == "linear_attention":
+            ops.extend(
+                [
+                    kernel_op(f"{prefix}/layer{i}/qkv_z"),
+                    kernel_op(f"{prefix}/layer{i}/ab"),
+                    kernel_op(f"{prefix}/layer{i}/gates"),
+                    kernel_op(f"{prefix}/layer{i}/conv"),
+                    kernel_op(f"{prefix}/layer{i}/recurrent_prepare"),
+                    kernel_op(f"{prefix}/layer{i}/recurrent_chunk"),
+                    kernel_op(f"{prefix}/layer{i}/gated_norm_rotate_a8"),
+                ]
+            )
+        else:
+            if i in protected:
+                ops.append(kernel_op(f"{prefix}/layer{i}/qkv"))
+            else:
+                ops.extend(
+                    [
+                        kernel_op(f"{prefix}/layer{i}/q"),
+                        kernel_op(f"{prefix}/layer{i}/kv"),
+                    ]
+                )
+            ops.extend(
+                [
+                    kernel_op(f"{prefix}/layer{i}/prepare_full"),
+                    kernel_op(f"{prefix}/layer{i}/attention"),
+                    kernel_op(f"{prefix}/layer{i}/gate_rotate_a8"),
+                ]
+            )
+        ops.extend(
+            [
+                kernel_op(f"{prefix}/layer{i}/out"),
+                kernel_op(f"{prefix}/layer{i}/post_norm_rotate"),
+                kernel_op(f"{prefix}/layer{i}/gate_up"),
+                kernel_op(f"{prefix}/layer{i}/swiglu_rotate"),
+                kernel_op(f"{prefix}/layer{i}/down"),
+            ]
+        )
+    ops.append(kernel_op(f"{prefix}/end/final_norm_l2"))
+
+    programs: dict[str, list[dict]] = {"embed": ops}
+    prog_caps: dict[str, int] = {"embed": chunk}
+
+    vision_cfg = config["vision_config"]
+    vis_quant = config.get("quantization_config", {}).get("vision") in ("e8p_q4", "w8-rotated")
+    programs["vision"] = _vision_program(
+        prefix, metadata, buf_names, vision_cfg["depth"], vis_quant, fused_bias=True
+    )
+    patches = metadata["vision"]["max_patches"]
+    prog_caps["vision"] = patches
+    capacity = max(chunk, patches)
+
+    row_execution = build_row_variants(
+        programs,
+        [k["name"] for k in kernels],
+        capacity=capacity,
+        program_capacities=prog_caps,
+        parse_choice=True,
+    )
+    return dict(programs=programs, row_execution=row_execution)
+
+
 def _dtype_bytes(dtype: str) -> int:
     return {
         "i8": 1,
@@ -448,6 +527,13 @@ def _vision_program(
                         [f"{role}_rotate", f"{role}_unpack", role],
                     )
                 )
+                return
+            ops.extend(
+                kernel_ops(f"{prefix}/vision/{section}", [f"{role}_rotate", f"{role}_project"])
+            )
+        elif quantized and weight and f"model.visual.{weight}.weight.int8" in buffers:
+            if fused_bias:
+                ops.extend(kernel_ops(f"{prefix}/vision/{section}", [f"{role}_rotate", role]))
                 return
             ops.extend(
                 kernel_ops(f"{prefix}/vision/{section}", [f"{role}_rotate", f"{role}_project"])

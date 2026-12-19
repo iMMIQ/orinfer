@@ -10,16 +10,29 @@ pub struct Spec {
     pub output: String,
     pub program: String,
     pub length: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matryoshka_dimensions: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub feature_index: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vision_program: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pixels: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub grid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vision_length: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vision_output: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub features: String,
+    #[serde(default)]
     pub image_token_id: u32,
+    #[serde(default)]
     pub max_patches: usize,
+    #[serde(default)]
     pub patch_size: usize,
+    #[serde(default)]
     pub merge_size: usize,
 }
 
@@ -31,27 +44,67 @@ impl Spec {
         }
         if self.dimension == 0
             || self.dimension > 16384
-            || !(1..=64).contains(&self.patch_size)
-            || !(1..=8).contains(&self.merge_size)
-            || !(4..=32768).contains(&self.max_patches)
-            || !self.max_patches.is_multiple_of(self.merge_size.pow(2))
-            || self.image_token_id as usize >= manifest.vocab
             || manifest.kv_cache.is_some()
             || manifest.mtp.is_some()
-            || manifest.vision.is_some()
             || manifest.audio.is_some()
             || manifest.reranking.is_some()
             || manifest.decision.is_some()
         {
             return Err("Invalid independent embedding contract".into());
         }
+        if let Some(dims) = &self.matryoshka_dimensions
+            && (dims.is_empty()
+                || dims.iter().any(|&d| d == 0 || d > self.dimension)
+                || !dims.windows(2).all(|w| w[0] < w[1]))
+        {
+            return Err("Invalid embedding matryoshka_dimensions".into());
+        }
+        let check_buffer =
+            |name: &str, dtype: Dtype, elements: usize| -> crate::artifact::Result<()> {
+                let buffer = manifest
+                    .buffers
+                    .iter()
+                    .find(|b| b.name == name)
+                    .ok_or("Missing embedding buffer")?;
+                if buffer.dtype != dtype
+                    || buffer.bytes()? != elements * dtype.bytes()
+                    || buffer.access == Access::Read
+                    || buffer.data.is_some()
+                {
+                    return Err(format!("Invalid embedding buffer {name}"));
+                }
+                Ok(())
+            };
+        check_buffer(
+            &self.output,
+            Dtype::F32,
+            self.dimension * self.rows.as_ref().map_or(1, |r| r.max_sequences),
+        )?;
+        check_buffer(&self.length, Dtype::I32, 1)?;
+        if manifest
+            .programs
+            .get(&self.program)
+            .is_none_or(Vec::is_empty)
+        {
+            return Err("Missing embedding execution program".into());
+        }
+        if let Some(v) = &manifest.vision {
+            if v.hidden != self.dimension {
+                return Err(
+                    "Embedding vision hidden width differs from embedding dimension".into(),
+                );
+            }
+            return Ok(());
+        }
+        if !(1..=64).contains(&self.patch_size)
+            || !(1..=8).contains(&self.merge_size)
+            || !(4..=32768).contains(&self.max_patches)
+            || !self.max_patches.is_multiple_of(self.merge_size.pow(2))
+            || self.image_token_id as usize >= manifest.vocab
+        {
+            return Err("Invalid independent embedding contract".into());
+        }
         for (name, dtype, elements) in [
-            (
-                &self.output,
-                Dtype::F32,
-                self.dimension * self.rows.as_ref().map_or(1, |r| r.max_sequences),
-            ),
-            (&self.length, Dtype::I32, 1),
             (&self.feature_index, Dtype::I32, manifest.chunk_tokens),
             (&self.grid, Dtype::I32, 2),
             (&self.vision_length, Dtype::I32, 1),
@@ -71,23 +124,14 @@ impl Spec {
                 self.max_patches * 3 * self.patch_size.pow(2),
             ),
         ] {
-            let buffer = manifest
-                .buffers
-                .iter()
-                .find(|b| b.name == *name)
-                .ok_or("Missing embedding buffer")?;
-            if buffer.dtype != dtype
-                || buffer.bytes()? != elements * dtype.bytes()
-                || buffer.access == Access::Read
-                || buffer.data.is_some()
-            {
-                return Err(format!("Invalid embedding buffer {name}"));
-            }
+            check_buffer(name, dtype, elements)?;
         }
-        for program in [&self.program, &self.vision_program] {
-            if manifest.programs.get(program).is_none_or(Vec::is_empty) {
-                return Err("Missing embedding execution program".into());
-            }
+        if manifest
+            .programs
+            .get(&self.vision_program)
+            .is_none_or(Vec::is_empty)
+        {
+            return Err("Missing embedding execution program".into());
         }
         Ok(())
     }
@@ -205,6 +249,60 @@ mod tests {
             .as_mut()
             .unwrap()
             .alignment = 16;
+        assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn qwen_vision_embedding_uses_shared_vision_spec_and_matryoshka_dims() {
+        let buffers: Vec<_> = [
+            ("Input", "i32", vec![512]),
+            ("Control", "i32", vec![1]),
+            ("Output", "f32", vec![128, 8]),
+            ("Length", "i32", vec![1]),
+            ("Ranges", "i32", vec![512, 2]),
+            ("Segments", "i32", vec![128, 2]),
+            ("Count", "i32", vec![1]),
+            ("FeatureIndex", "i32", vec![512]),
+            ("MRope", "i32", vec![512, 3]),
+            ("VGrid", "i32", vec![2]),
+            ("VLength", "i32", vec![1]),
+            ("Features", "f16", vec![512, 8]),
+            ("VOutput", "f16", vec![1, 8]),
+            ("VPixels", "f16", vec![4, 1536]),
+        ]
+        .into_iter()
+        .map(|(name, dtype, shape)| {
+            json!({"name":name,"dtype":dtype,"shape":shape,
+            "layout":"native_contiguous","alignment":256,"access":"read_write"})
+        })
+        .collect();
+        let vision = json!({
+            "dtype":"f16","hidden":8,"patch_size":16,"temporal_patch_size":2,"merge_size":2,
+            "max_patches":4,"max_features":512,"pixels":"VPixels","grid":"VGrid",
+            "length":"VLength","output":"VOutput","features":"Features",
+            "feature_index":"FeatureIndex","mrope_positions":"MRope",
+            "image_token_id":10,"vision_start_token_id":11,"vision_end_token_id":12,
+            "plans":[{"patches":4,"min_patches":0,"program":"vision"}]
+        });
+        let embedding = json!({
+            "rows":{"ranges":"Ranges","segments":"Segments","count":"Count","max_sequences":128,"alignment":32},
+            "dimension":8,"output":"Output","program":"embed","length":"Length",
+            "matryoshka_dimensions":[2,4,8]
+        });
+        let mut m: crate::model::Manifest = serde_json::from_value(json!({
+            "schema_version":2,"target":"sm_87","model":"wemm-test","chunk_tokens":512,
+            "max_context":512,"vocab":16,"toolchain":{"test":"1"},"buffers":buffers,
+            "reset_buffers":[],"input":"Input","token":"Control","status":"Control",
+            "logits":"Output","position":"Control","weight_bytes":0,"weight_parameters":1,
+            "weight_scope":"test","kernels":[],
+            "programs":{"embed":[{"kind":"zero","destination":"Output","bytes":32}],
+                        "vision":[{"kind":"zero","destination":"VOutput","bytes":16}]},
+            "vision":vision,
+            "embedding":embedding
+        }))
+        .unwrap();
+        m.validate().unwrap();
+        m.embedding.as_mut().unwrap().matryoshka_dimensions = Some(vec![8, 4]);
         assert!(m.validate().is_err());
     }
 }

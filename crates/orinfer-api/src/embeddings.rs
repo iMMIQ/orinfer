@@ -1,7 +1,11 @@
 //! Embeddings protocol, retrieval prefixes, and Pixtral image preparation.
-use crate::server::{decode_rgb, load_source as load_image, resize_rgb8_catmull_rom};
+use crate::server::{decode_rgb, load_source as load_image, resize_rgb8_catmull_rom, resize_shape};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use orinfer_engine::{embedding::Model, execution::LoadOptions, vision::ImageInput};
+use orinfer_engine::{
+    embedding::Model,
+    execution::LoadOptions,
+    vision::{ImageInput, VisionSpec},
+};
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,11 +17,29 @@ use std::{
 use tokenizers::Tokenizer;
 type Result<T> = std::result::Result<T, String>;
 
+struct WemmTokens {
+    im_start: u32,
+    im_end: u32,
+    user: u32,
+    newline: u32,
+    embedding: u32,
+}
+
+enum EmbeddingMode {
+    Nemotron {
+        patches: usize,
+    },
+    Wemm {
+        vision: Box<VisionSpec>,
+        tokens: WemmTokens,
+    },
+}
+
 struct Codec {
     tokenizer: Tokenizer,
     hashes: BTreeMap<String, String>,
     context: usize,
-    patches: usize,
+    mode: EmbeddingMode,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,20 +70,137 @@ impl Codec {
     fn load(root: &Path) -> Result<Self> {
         let frontend = crate::encoder_service::load_frontend_descriptor(root)?;
         let tokenizer = crate::encoder_service::unbounded_tokenizer(frontend.tokenizer)?;
-        for (token, id) in [("[IMG]", 10), ("[IMG_BREAK]", 12), ("[IMG_END]", 13)] {
-            if tokenizer.token_to_id(token) != Some(id) {
-                return Err(format!("Unexpected image token {token}"));
+        let mode = if !frontend.metadata["vision"].is_null() {
+            let vision: VisionSpec = serde_json::from_value(frontend.metadata["vision"].clone())
+                .map_err(|e| format!("Invalid embedding vision metadata: {e}"))?;
+            let token_id = |name: &str| -> Result<u32> {
+                tokenizer
+                    .token_to_id(name)
+                    .ok_or_else(|| format!("Missing WeMM token {name}"))
+            };
+            let tokens = WemmTokens {
+                im_start: token_id("<|im_start|>")?,
+                im_end: token_id("<|im_end|>")?,
+                user: token_id("user")?,
+                newline: token_id("Ċ")?,
+                embedding: token_id("<embedding>")?,
+            };
+            if token_id("<|vision_start|>")? != vision.vision_start_token_id
+                || token_id("<|vision_end|>")? != vision.vision_end_token_id
+                || token_id("<|image_pad|>")? != vision.image_token_id
+            {
+                return Err("WeMM tokenizer vision token IDs disagree with manifest".into());
             }
-        }
+            EmbeddingMode::Wemm {
+                vision: Box::new(vision),
+                tokens,
+            }
+        } else {
+            for (token, id) in [("[IMG]", 10), ("[IMG_BREAK]", 12), ("[IMG_END]", 13)] {
+                if tokenizer.token_to_id(token) != Some(id) {
+                    return Err(format!("Unexpected image token {token}"));
+                }
+            }
+            let patches = frontend.metadata["embedding"]["max_patches"]
+                .as_u64()
+                .ok_or("Missing vision capacity")? as usize;
+            EmbeddingMode::Nemotron { patches }
+        };
         Ok(Self {
             tokenizer,
             hashes: frontend.hashes,
             context: frontend.context,
-            patches: frontend.metadata["embedding"]["max_patches"]
-                .as_u64()
-                .ok_or("Missing vision capacity")? as usize,
+            mode,
         })
     }
+
+    fn default_model_id(&self) -> &'static str {
+        match &self.mode {
+            EmbeddingMode::Nemotron { .. } => "nemotron-3.5-embed-1b",
+            EmbeddingMode::Wemm { .. } => "wemm-embedding-2b",
+        }
+    }
+
+    fn prepare_batch_wemm(
+        &self,
+        vision: &VisionSpec,
+        tok: &WemmTokens,
+        inputs: &[Value],
+        local: bool,
+        prefetched: &HashMap<String, Result<Vec<u8>>>,
+    ) -> Result<Vec<Prepared>> {
+        let factor = vision.patch_size * vision.merge_size;
+        let max_pixels =
+            16_777_216usize.min(vision.max_patches * vision.patch_size * vision.patch_size);
+        let mut prepared = Vec::with_capacity(inputs.len());
+        let mut prepared_bytes = 0usize;
+        for input in inputs {
+            let (text, sources) = if let Some(text) = input.as_str() {
+                (text, vec![])
+            } else {
+                if !input.is_object() {
+                    return Err("Embedding input must be text or a text/images object".into());
+                }
+                let input = MultimodalInput::deserialize(input)
+                    .map_err(|e| format!("Invalid multimodal embedding input: {e}"))?;
+                if input.images.len() > 8 {
+                    return Err("Embedding images must be a list of at most eight URLs".into());
+                }
+                (input.text, input.images)
+            };
+            let trimmed = text.trim();
+            if text.len() > 4 * 1024 * 1024 || (trimmed.is_empty() && sources.is_empty()) {
+                return Err("Embedding input is empty or exceeds the text limit".into());
+            }
+            let mut images = Vec::with_capacity(sources.len());
+            let mut tokens = Vec::new();
+            tokens.push(tok.im_start);
+            tokens.push(tok.user);
+            tokens.push(tok.newline);
+            for source in sources {
+                let raw_bytes = match prefetched.get(source) {
+                    Some(Ok(bytes)) => bytes.as_slice(),
+                    Some(Err(err)) => return Err(err.clone()),
+                    None => &load_image(source, local)?,
+                };
+                let image = preprocess_qwen_embedding_image(raw_bytes, vision, factor, max_pixels)?;
+                let features = vision.feature_count(&image)?;
+                prepared_bytes += image.rgb.len();
+                if prepared_bytes > 256 * 1024 * 1024 {
+                    return Err("Embedding batch exceeds the 256 MiB preparation budget".into());
+                }
+                tokens.push(vision.vision_start_token_id);
+                tokens.extend(std::iter::repeat_n(vision.image_token_id, features));
+                tokens.push(vision.vision_end_token_id);
+                images.push(image);
+            }
+            if !trimmed.is_empty() {
+                let safe_text = trimmed.replace("<|", "<\u{200c}|");
+                let encoded = self
+                    .tokenizer
+                    .encode(safe_text, false)
+                    .map_err(|e| e.to_string())?;
+                tokens.extend_from_slice(encoded.get_ids());
+            }
+            tokens.push(tok.im_end);
+            tokens.push(tok.newline);
+            tokens.push(tok.embedding);
+            if tokens.is_empty() || tokens.len() > self.context {
+                return Err("Embedding input exceeds model context".into());
+            }
+            prepared_bytes += tokens.len() * 8;
+            if prepared_bytes > 256 * 1024 * 1024 {
+                return Err("Embedding batch exceeds the 256 MiB preparation budget".into());
+            }
+            prepared.push(Prepared {
+                tokens,
+                images,
+                index: Vec::new(),
+            });
+        }
+        Ok(prepared)
+    }
+
     fn prepare_batch(
         &self,
         inputs: &[Value],
@@ -69,6 +208,12 @@ impl Codec {
         local: bool,
         prefetched: &HashMap<String, Result<Vec<u8>>>,
     ) -> Result<Vec<Prepared>> {
+        let patches = match &self.mode {
+            EmbeddingMode::Wemm { vision, tokens } => {
+                return self.prepare_batch_wemm(vision, tokens, inputs, local, prefetched);
+            }
+            EmbeddingMode::Nemotron { patches } => *patches,
+        };
         let mut prompts = Vec::with_capacity(inputs.len());
         let mut all_images = Vec::with_capacity(inputs.len());
         let mut prepared_image_bytes = 0usize;
@@ -100,9 +245,9 @@ impl Codec {
             };
             for source in sources {
                 let raw = match prefetched.get(source) {
-                    Some(Ok(bytes)) => preprocess(bytes, self.patches)?,
+                    Some(Ok(bytes)) => preprocess(bytes, patches)?,
                     Some(Err(err)) => return Err(err.clone()),
-                    None => preprocess(&load_image(source, local)?, self.patches)?,
+                    None => preprocess(&load_image(source, local)?, patches)?,
                 };
                 prepared_image_bytes += raw.pixels.len() * 4;
                 if prepared_image_bytes > 256 * 1024 * 1024 {
@@ -177,6 +322,33 @@ impl Codec {
             .next()
             .expect("single prepared item"))
     }
+}
+
+fn preprocess_qwen_embedding_image(
+    bytes: &[u8],
+    v: &VisionSpec,
+    factor: usize,
+    max_pixels: usize,
+) -> Result<ImageInput> {
+    let rgb = decode_rgb(bytes, 32768)?;
+    let (height, width) = (rgb.height() as usize, rgb.width() as usize);
+    if height == 0 || width == 0 {
+        return Err("Empty embedding image".into());
+    }
+    let (target_h, target_w) = resize_shape(height, width, factor, max_pixels)?;
+    let resized = resize_rgb8_catmull_rom(
+        rgb.as_raw(),
+        rgb.width(),
+        rgb.height(),
+        target_w as u32,
+        target_h as u32,
+    );
+    Ok(ImageInput {
+        rgb: resized.into_raw(),
+        grid_height: target_h / v.patch_size,
+        grid_width: target_w / v.patch_size,
+        pixels: Vec::new(),
+    })
 }
 
 fn preprocess(bytes: &[u8], max_patches: usize) -> Result<ImageInput> {
@@ -382,7 +554,7 @@ pub fn run_model(root: &Path, requests: &Path, options: LoadOptions) -> Result<V
     let id = request
         .get("model")
         .and_then(Value::as_str)
-        .unwrap_or("nemotron-3.5-embed-1b")
+        .unwrap_or(codec.default_model_id())
         .to_owned();
     let started = Instant::now();
     let prepared = prepare_request(
@@ -609,7 +781,7 @@ mod tests {
             tokenizer: Tokenizer::from_file(root.join("tokenizer.json")).unwrap(),
             hashes: BTreeMap::new(),
             context: 32768,
-            patches: 6400,
+            mode: EmbeddingMode::Nemotron { patches: 6400 },
         };
         let query = codec
             .prepare(&json!("Orin 有多少内存？"), "query", false)
