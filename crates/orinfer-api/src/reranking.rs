@@ -309,6 +309,15 @@ impl crate::encoder_service::Pipeline for RerankExecutor {
     fn format_response(output: Self::Output) -> Value {
         format_rerank_output(&output)
     }
+
+    fn health_metadata(frontend: &Self::Frontend) -> Value {
+        json!({
+            "task": "rerank",
+            "modalities": ["text"],
+            "images": false,
+            "max_context": frontend.codec.context,
+        })
+    }
 }
 pub(crate) fn serve(settings: crate::ServerConfig) -> Result<()> {
     crate::encoder_service::serve::<RerankExecutor, _>(

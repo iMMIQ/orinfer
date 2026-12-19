@@ -689,6 +689,22 @@ impl crate::encoder_service::Pipeline for EmbeddingExecutor {
     fn format_response(output: Self::Output) -> Value {
         format_embedding_output(output)
     }
+
+    fn health_metadata(frontend: &Self::Frontend) -> Value {
+        let family = match &frontend.codec.mode {
+            EmbeddingMode::Wemm { .. } => "wemm",
+            EmbeddingMode::Nemotron { .. } => "nemotron",
+        };
+        json!({
+            "task": "embedding",
+            "embedding_family": family,
+            "modalities": ["text", "image"],
+            "images": true,
+            "max_context": frontend.codec.context,
+            "max_dimension": frontend.max_dimension,
+            "dimensions": crate::ui::matryoshka_dimensions(frontend.max_dimension),
+        })
+    }
 }
 
 pub(crate) fn serve(settings: crate::ServerConfig) -> Result<()> {

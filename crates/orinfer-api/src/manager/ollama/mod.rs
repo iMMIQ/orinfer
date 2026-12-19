@@ -46,7 +46,6 @@ async fn infer(manager: Arc<Manager>, headers: HeaderMap, body: Body, kind: Kind
 
 pub(super) fn router() -> Router<Arc<Manager>> {
     Router::new()
-        .route("/", get(|| async { "Orinfer is running" }))
         .route("/api/version", get(metadata::version))
         .route("/api/tags", get(metadata::tags))
         .route("/api/show", post(metadata::show))

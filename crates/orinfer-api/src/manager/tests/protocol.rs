@@ -350,3 +350,115 @@ async fn manager_forwards_24mib_raw_audio_retry_after_metrics_and_fallbacks() {
 
     fixture.unload().await;
 }
+
+#[tokio::test]
+async fn embedded_web_studio_negotiates_root_serves_assets_and_guards_admin() {
+    let fixture = Fixture::new();
+    let http = Http::new(Arc::clone(&fixture.manager)).await;
+
+    // Non-browser probe keeps plain-text Ollama compatibility.
+    let plain = http
+        .client
+        .get(format!("{}/", http.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plain.status(), 200);
+    assert_eq!(plain.text().await.unwrap(), "Orinfer is running");
+
+    // Browser Accept: text/html receives Orinfer Studio HTML.
+    let html = http
+        .client
+        .get(format!("{}/", http.url))
+        .header("accept", "text/html,application/xhtml+xml")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html.status(), 200);
+    assert!(
+        html.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    assert!(html.text().await.unwrap().contains("Orinfer Studio"));
+
+    // Static assets are served from an explicit allowlist.
+    for (asset, mime) in [
+        ("styles.css", "text/css"),
+        ("app.js", "application/javascript"),
+        ("views.js", "application/javascript"),
+    ] {
+        let resp = http
+            .client
+            .get(format!("{}/ui/assets/{asset}", http.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{asset}");
+        assert!(
+            resp.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with(mime)
+        );
+    }
+    let bad_asset = http
+        .client
+        .get(format!("{}/ui/assets/missing.js", http.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_asset.status(), 404);
+
+    // Unified state telemetry endpoint does not start workers.
+    let state: Value = http
+        .client
+        .get(format!("{}/ui/api/state", http.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(state["mode"], "managed");
+    assert_eq!(state["admin_enabled"], false);
+    assert_eq!(state["models"][0]["id"], "fixture:2b");
+    assert_eq!(fixture.starts(), 0);
+
+    // Admin actions are disabled by default.
+    let forbidden = http
+        .client
+        .post(format!("{}/ui/api/admin/load", http.url))
+        .json(&json!({"name": "fixture:2b"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), 403);
+    assert_eq!(fixture.starts(), 0);
+
+    // Enabling ui_admin unlocks admin load/stop.
+    let admin_fixture = Fixture::with_config(ManagerConfig {
+        ui_admin: true,
+        ..Default::default()
+    });
+    let admin_http = Http::new(Arc::clone(&admin_fixture.manager)).await;
+    let loaded = admin_http
+        .client
+        .post(format!("{}/ui/api/admin/load", admin_http.url))
+        .json(&json!({"name": "fixture:2b"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(loaded.status(), 200);
+    assert_eq!(loaded.json::<Value>().await.unwrap()["state"], "ready");
+    let stopped = admin_http
+        .client
+        .post(format!("{}/ui/api/admin/stop", admin_http.url))
+        .json(&json!({"name": "fixture:2b", "force": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stopped.status(), 200);
+    admin_fixture.unload().await;
+}

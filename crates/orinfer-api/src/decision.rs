@@ -1072,6 +1072,15 @@ impl crate::encoder_service::Pipeline for DecisionExecutor {
     fn format_response(output: Self::Output) -> Value {
         output
     }
+
+    fn health_metadata(frontend: &Self::Frontend) -> Value {
+        json!({
+            "task": "decision",
+            "modalities": ["text", "image"],
+            "images": true,
+            "max_context": frontend.codec.context,
+        })
+    }
 }
 
 pub(crate) fn serve(settings: crate::ServerConfig) -> Result<()> {

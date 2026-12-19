@@ -87,6 +87,33 @@ impl Measurements {
         self.cached_tokens += prefix.cached_tokens as u64;
         self.output_tokens += timing.output_tokens as u64;
     }
+    pub fn snapshot(&self) -> Value {
+        let avg_ms = |idx: usize| -> f64 {
+            let h = &self.histograms[idx];
+            if h.count == 0 {
+                0.0
+            } else {
+                (h.sum / h.count as f64) * 1000.0
+            }
+        };
+        let hit_ratio = if self.prompt_tokens == 0 {
+            0.0
+        } else {
+            self.cached_tokens as f64 / self.prompt_tokens as f64
+        };
+        json!({
+            "completed_requests": self.histograms[5].count,
+            "prompt_tokens_total": self.prompt_tokens,
+            "cached_prompt_tokens_total": self.cached_tokens,
+            "generated_tokens_total": self.output_tokens,
+            "prefix_cache_hit_ratio": hit_ratio,
+            "queue_avg_ms": avg_ms(0),
+            "prefill_avg_ms": avg_ms(1),
+            "decode_avg_ms": avg_ms(2),
+            "ttft_avg_ms": avg_ms(4),
+            "latency_avg_ms": avg_ms(5),
+        })
+    }
     fn render(
         &self,
         model: &str,

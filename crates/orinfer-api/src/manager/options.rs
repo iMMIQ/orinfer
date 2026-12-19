@@ -181,6 +181,7 @@ pub struct ManagerConfig {
     pub memory_reserve_mib: usize,
     pub load_timeout_s: u64,
     pub gpu_lock: PathBuf,
+    pub ui_admin: bool,
 }
 impl Default for ManagerConfig {
     fn default() -> Self {
@@ -193,6 +194,7 @@ impl Default for ManagerConfig {
             memory_reserve_mib: 2048,
             load_timeout_s: 120,
             gpu_lock: "artifacts/gpu-experiment.lock".into(),
+            ui_admin: false,
         }
     }
 }

@@ -9,6 +9,7 @@ pub mod reranking;
 mod server;
 #[cfg(test)]
 mod test_fixtures;
+pub(crate) mod ui;
 pub use config::{BatchConfig, BatchOrder, PreprocessingLimits, ServerConfig};
 pub use server::batch::{BatchReport, run as run_batch};
 pub use server::run;

@@ -2,6 +2,8 @@ mod args;
 mod client;
 mod diag;
 mod serve;
+mod top;
+mod ui;
 
 use args::{Cli, Command};
 use std::process::ExitCode;
@@ -36,8 +38,8 @@ fn main() -> ExitCode {
         .command
         .unwrap_or(Command::Diagnostics(diag::Command::Info))
     {
-        Command::Client(command) => client::run(command, &cli.data_dir),
-        Command::Diagnostics(command) => diag::run(command),
+        Command::Client(command) => client::run(command, &cli.data_dir, cli.json),
+        Command::Diagnostics(command) => diag::run(command, cli.json),
         Command::Service(command) => serve::run(command, &cli.data_dir),
     };
     match result {

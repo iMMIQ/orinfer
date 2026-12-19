@@ -97,6 +97,11 @@ pub(crate) trait Pipeline: 'static {
 
     /// Format GPU output into the HTTP JSON response off the GPU thread.
     fn format_response(output: Self::Output) -> Value;
+
+    /// Read-only capability metadata surfaced by `/health` and `/ui/api/state`.
+    fn health_metadata(_frontend: &Self::Frontend) -> Value {
+        json!({})
+    }
 }
 
 struct Service<P: Pipeline> {
@@ -325,6 +330,16 @@ where
         http_counters,
     };
     let mut router = Router::new()
+        .route(
+            "/",
+            get(|headers: axum::http::HeaderMap| async move {
+                crate::ui::root_or_text(&headers, "Orinfer is running")
+            }),
+        )
+        .route("/ui", get(|| async { crate::ui::studio_page() }))
+        .route("/ui/", get(|| async { crate::ui::studio_page() }))
+        .route("/ui/assets/{name}", get(crate::ui::studio_asset))
+        .route("/ui/api/state", get(ui_state::<P>))
         .route("/health", get(health::<P>))
         .route("/metrics", get(metrics::<P>))
         .route("/v1/models", get(models::<P>));
@@ -388,11 +403,49 @@ async fn health<P: Pipeline>(
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    (
-        status,
-        axum::Json(json!({"status":state.lifecycle.name(),"model":state.model.as_ref()})),
-    )
-        .into_response()
+    let mut payload = json!({
+        "status": state.lifecycle.name(),
+        "model": state.model.as_ref(),
+    });
+    if let (Some(dst), Some(extra)) = (
+        payload.as_object_mut(),
+        P::health_metadata(&state.frontend).as_object(),
+    ) {
+        for (k, v) in extra {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    (status, axum::Json(payload)).into_response()
+}
+
+async fn ui_state<P: Pipeline>(
+    axum::extract::State(state): axum::extract::State<Service<P>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let meta = P::health_metadata(&state.frontend);
+    let task = meta["task"].as_str().unwrap_or("encoder");
+    let max_context = meta["max_context"].as_u64().unwrap_or(0);
+    axum::Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "mode": "single_encoder",
+        "auth_required": state.key.is_some(),
+        "admin_enabled": false,
+        "system": crate::ui::system_memory_snapshot(),
+        "models": [{
+            "id": state.model.as_ref(),
+            "task": task,
+            "state": state.lifecycle.name(),
+            "max_context": max_context,
+            "capabilities": meta,
+            "active_requests": 0,
+            "queued_requests": 0,
+        }],
+        "telemetry": {
+            "active_requests": 0,
+            "queued_requests": 0,
+        }
+    }))
+    .into_response()
 }
 
 async fn metrics<P: Pipeline>(

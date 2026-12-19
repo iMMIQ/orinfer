@@ -878,8 +878,222 @@ async fn batch(State(manager): State<Arc<Manager>>, Json(input): Json<Batch>) ->
     }
 }
 
+async fn ui_state(State(manager): State<Arc<Manager>>) -> Response {
+    let records: Vec<ModelRecord> = manager.records.read().await.values().cloned().collect();
+    let runners: Vec<Arc<Runner>> = manager.runners.read().await.values().cloned().collect();
+    let (req_bytes, load_bytes) = {
+        let total = manager.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        (total.requests, total.loading)
+    };
+
+    // Query ready workers in parallel with a tight timeout for live telemetry.
+    let mut worker_telemetry = std::collections::HashMap::<String, Value>::new();
+    let probes = futures_util::future::join_all(runners.iter().map(|runner| async move {
+        if runner.loading.load(Ordering::Acquire) || runner.draining.load(Ordering::Acquire) {
+            return (runner.key.clone(), None);
+        }
+        let resp = runner
+            .client
+            .get("http://localhost/ui/api/state")
+            .timeout(Duration::from_millis(150))
+            .send()
+            .await
+            .ok();
+        let body = match resp {
+            Some(r) if r.status().is_success() => r.json::<Value>().await.ok(),
+            _ => None,
+        };
+        (runner.key.clone(), body)
+    }))
+    .await;
+    for (key, body) in probes {
+        if let Some(val) = body {
+            worker_telemetry.insert(key, val);
+        }
+    }
+
+    let mut total_active = 0usize;
+    let mut total_queued = 0usize;
+    let mut prompt_tokens = 0u64;
+    let mut cached_tokens = 0u64;
+    let mut generated_tokens = 0u64;
+    let mut device_prefix_bytes = 0u64;
+    let mut host_prefix_bytes = 0u64;
+    let mut models_out = Vec::with_capacity(records.len());
+
+    for record in &records {
+        let key = runner_key(record);
+        let runner = runners.iter().find(|r| r.key == key);
+        let probe = worker_telemetry.get(&key);
+        let worker_model = probe
+            .and_then(|v| v["models"].as_array())
+            .and_then(|a| a.first());
+        let worker_tel = probe.and_then(|v| v.get("telemetry"));
+
+        let caps = worker_model
+            .and_then(|m| m.get("capabilities"))
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or_else(|| {
+                crate::ui::inspect_model_capabilities(&record.path, &record.architecture)
+            });
+        let task = caps["task"].as_str().unwrap_or("chat").to_owned();
+
+        let (state, active, queued, idle_s, keep_alive_s, pid) = if let Some(r) = runner {
+            let st = if r.draining.load(Ordering::Acquire) {
+                "draining"
+            } else if r.loading.load(Ordering::Acquire) {
+                "loading"
+            } else if r.batch {
+                "batch"
+            } else {
+                "ready"
+            };
+            let act = r.active.load(Ordering::Acquire);
+            let q = worker_tel
+                .and_then(|t| t["queued_requests"].as_u64())
+                .unwrap_or(0) as usize;
+            let idle = r
+                .last_used
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .elapsed()
+                .as_secs_f64();
+            let ka = r.keep_alive_s.load(Ordering::Relaxed);
+            total_active += act;
+            total_queued += q;
+            (st, act, q, Some(idle), Some(ka), Some(r.pid))
+        } else {
+            ("idle", 0, 0, None, None, None)
+        };
+
+        if let Some(tel) = worker_tel {
+            if let Some(m) = tel.get("measurements") {
+                prompt_tokens += m["prompt_tokens_total"].as_u64().unwrap_or(0);
+                cached_tokens += m["cached_prompt_tokens_total"].as_u64().unwrap_or(0);
+                generated_tokens += m["generated_tokens_total"].as_u64().unwrap_or(0);
+            }
+            device_prefix_bytes += tel["device_prefix_bytes"].as_u64().unwrap_or(0);
+            host_prefix_bytes += tel["host_prefix_bytes"].as_u64().unwrap_or(0);
+        }
+
+        models_out.push(json!({
+            "id": record.name,
+            "task": task,
+            "architecture": record.architecture,
+            "state": state,
+            "max_context": record.max_context,
+            "weight_bytes": record.weight_bytes,
+            "load_bytes": record.load_bytes,
+            "active_requests": active,
+            "queued_requests": queued,
+            "idle_s": idle_s,
+            "keep_alive_s": keep_alive_s,
+            "pid": pid,
+            "capabilities": caps,
+            "default_request_params": record.options.default_request_params,
+            "telemetry": worker_tel,
+        }));
+    }
+
+    let hit_ratio = if prompt_tokens == 0 {
+        0.0
+    } else {
+        cached_tokens as f64 / prompt_tokens as f64
+    };
+
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "mode": "managed",
+        "auth_required": manager.api_key.is_some(),
+        "admin_enabled": manager.config.ui_admin,
+        "system": crate::ui::system_memory_snapshot(),
+        "models": models_out,
+        "telemetry": {
+            "loaded_models": runners.len(),
+            "registered_models": records.len(),
+            "active_requests": total_active,
+            "queued_requests": total_queued,
+            "request_budget_bytes": req_bytes,
+            "loading_budget_bytes": load_bytes,
+            "device_prefix_bytes": device_prefix_bytes,
+            "host_prefix_bytes": host_prefix_bytes,
+            "measurements": {
+                "prompt_tokens_total": prompt_tokens,
+                "cached_prompt_tokens_total": cached_tokens,
+                "generated_tokens_total": generated_tokens,
+                "prefix_cache_hit_ratio": hit_ratio,
+            }
+        }
+    }))
+    .into_response()
+}
+
+fn require_ui_admin(manager: &Manager, headers: &HeaderMap) -> Option<Response> {
+    if !manager.config.ui_admin {
+        return Some(error(
+            StatusCode::FORBIDDEN,
+            "Web UI admin actions are disabled; restart with `orinfer serve --ui-admin` or use the CLI",
+        ));
+    }
+    if !authorized(manager, headers) {
+        return Some(counted_error(
+            manager,
+            StatusCode::UNAUTHORIZED,
+            "Invalid API key",
+        ));
+    }
+    None
+}
+
+async fn ui_admin_load(
+    State(manager): State<Arc<Manager>>,
+    headers: HeaderMap,
+    Json(input): Json<Load>,
+) -> Response {
+    if let Some(resp) = require_ui_admin(&manager, &headers) {
+        return resp;
+    }
+    load(State(manager), Json(input)).await
+}
+
+async fn ui_admin_stop(
+    State(manager): State<Arc<Manager>>,
+    headers: HeaderMap,
+    Json(input): Json<Stop>,
+) -> Response {
+    if let Some(resp) = require_ui_admin(&manager, &headers) {
+        return resp;
+    }
+    stop(State(manager), Json(input)).await
+}
+
+async fn ui_admin_logs(
+    State(manager): State<Arc<Manager>>,
+    headers: HeaderMap,
+    Json(input): Json<Logs>,
+) -> Response {
+    if let Some(resp) = require_ui_admin(&manager, &headers) {
+        return resp;
+    }
+    logs(State(manager), Json(input)).await
+}
+
 pub(super) fn public_router(manager: Arc<Manager>) -> Router {
     Router::new()
+        .route(
+            "/",
+            get(|headers: HeaderMap| async move {
+                crate::ui::root_or_text(&headers, "Orinfer is running")
+            }),
+        )
+        .route("/ui", get(|| async { crate::ui::studio_page() }))
+        .route("/ui/", get(|| async { crate::ui::studio_page() }))
+        .route("/ui/assets/{name}", get(crate::ui::studio_asset))
+        .route("/ui/api/state", get(ui_state))
+        .route("/ui/api/admin/load", post(ui_admin_load))
+        .route("/ui/api/admin/stop", post(ui_admin_stop))
+        .route("/ui/api/admin/logs", post(ui_admin_logs))
         .route(
             "/health",
             get(|| async {
@@ -920,6 +1134,7 @@ pub(super) async fn serve(manager: Arc<Manager>) -> Result<()> {
         .route("/models", get(list))
         .route("/ps", get(ps))
         .route("/show", get(show))
+        .route("/ui/api/state", get(ui_state))
         .route("/v1/chat/completions", post(completions))
         .route("/v1/chat/completions/render", post(render))
         .route("/v1/embeddings", post(embeddings))

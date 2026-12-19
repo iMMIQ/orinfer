@@ -134,6 +134,16 @@ fn router(state: Service) -> Router {
     let limits = state.limits;
     let ids = Arc::clone(&state.ids);
     Router::new()
+        .route(
+            "/",
+            get(|headers: HeaderMap| async move {
+                crate::ui::root_or_text(&headers, "Orinfer is running")
+            }),
+        )
+        .route("/ui", get(|| async { crate::ui::studio_page() }))
+        .route("/ui/", get(|| async { crate::ui::studio_page() }))
+        .route("/ui/assets/{name}", get(crate::ui::studio_asset))
+        .route("/ui/api/state", get(ui_state))
         .route("/health", get(health))
         .route("/metrics", get(metrics::endpoint))
         .route("/v1/models", get(models))
@@ -284,6 +294,86 @@ async fn health(State(state): State<Service>) -> Response {
         "active_requests":state.activity.active.load(Ordering::Relaxed),
         "queued_requests":state.activity.queued.load(Ordering::Relaxed)}),
     )).into_response()
+}
+async fn ui_state(State(state): State<Service>) -> Response {
+    let task = if state.codec.audio.is_some() {
+        "asr"
+    } else if state.vision.is_some() {
+        "vision"
+    } else {
+        "chat"
+    };
+    let modalities = match task {
+        "asr" => json!(["audio", "text"]),
+        "vision" => json!(["text", "image"]),
+        _ => json!(["text"]),
+    };
+    let active = state.activity.active.load(Ordering::Relaxed);
+    let queued = state.activity.queued.load(Ordering::Relaxed);
+    let measurements = state
+        .activity
+        .measurements
+        .lock()
+        .map(|m| m.snapshot())
+        .unwrap_or_else(|_| json!({}));
+    let stats = state
+        .activity
+        .statistics
+        .lock()
+        .ok()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    let backend_health = stats.backend_health.as_ref();
+    let img_cache = state.preparation.images.snapshot();
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "mode": "single_chat",
+        "auth_required": state.api_key.is_some(),
+        "admin_enabled": false,
+        "system": crate::ui::system_memory_snapshot(),
+        "models": [{
+            "id": state.model.as_ref(),
+            "task": task,
+            "state": state.activity.lifecycle.name(),
+            "max_context": state.context,
+            "active_requests": active,
+            "queued_requests": queued,
+            "capabilities": {
+                "task": task,
+                "modalities": modalities,
+                "streaming": true,
+                "images": state.vision.is_some(),
+                "audio": state.codec.audio.is_some(),
+                "tools": state.codec.tools_supported,
+                "logprobs": true,
+                "thinking_token_budget": true,
+                "response_formats": ["text", "json_object", "json_schema"],
+                "default_max_completion_tokens": state.default_max_completion_tokens,
+            },
+            "default_request_params": state.default_request_params.as_ref(),
+        }],
+        "telemetry": {
+            "active_requests": active,
+            "queued_requests": queued,
+            "measurements": measurements,
+            "mtp": {"enabled": state.mtp_drafts > 0, "max_drafts": state.mtp_drafts},
+            "prompt_lookup": state.prompt_lookup && state.mtp_drafts > 0,
+            "scheduler": state.scheduler,
+            "scheduler_statistics": stats,
+            "image_cache": {
+                "resident_bytes": img_cache.resident_bytes,
+                "entries": img_cache.entries,
+                "hits": img_cache.hits,
+                "misses": img_cache.misses,
+                "reference_hits": img_cache.reference_hits,
+            },
+            "device_prefix_bytes": backend_health.map(|h| h.device_prefix_bytes).unwrap_or(0),
+            "device_prefix_entries": backend_health.map(|h| h.device_prefix_entries).unwrap_or(0),
+            "host_prefix_bytes": backend_health.map(|h| h.host_prefix_bytes).unwrap_or(0),
+            "host_prefix_entries": backend_health.map(|h| h.host_prefix_entries).unwrap_or(0),
+        }
+    }))
+    .into_response()
 }
 async fn models(State(state): State<Service>, headers: HeaderMap) -> Response {
     if !authorized(&state, &headers) {

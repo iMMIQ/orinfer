@@ -118,6 +118,9 @@ pub(crate) struct ServeArgs {
     max_loaded_models: ModelLimit,
     #[arg(long, default_value_t = 120)]
     load_timeout_s: u64,
+    /// Allow load/stop/logs admin actions from the embedded Web Studio.
+    #[arg(long)]
+    ui_admin: bool,
 }
 #[derive(Args)]
 pub(crate) struct BatchArgs {
@@ -250,6 +253,7 @@ pub(crate) fn run(command: Command, data_dir: &Path) -> Result<(), String> {
                 load_timeout_s: args.load_timeout_s,
                 gpu_lock: settings.gpu_lock,
                 memory_reserve_mib: settings.scheduler.memory_reserve_bytes >> 20,
+                ui_admin: args.ui_admin,
             })
         }
 

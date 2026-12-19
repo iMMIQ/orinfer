@@ -258,6 +258,7 @@ curl http://127.0.0.1:8088/api/chat -d '{
 | `--keep-alive` | `5m` | Idle model lifetime in managed mode |
 | `--max-loaded-models` | `auto` | Max concurrently loaded models in managed mode |
 | `--load-timeout-s` | `120` | Worker load timeout in managed mode |
+| `--ui-admin` | off | Enable load/stop/logs admin endpoints in the embedded Web Studio |
 | `--gpu-lock` | `artifacts/gpu-experiment.lock` | Shared device lock path |
 
 ---
@@ -310,3 +311,21 @@ Ready-to-use client templates live in `examples/` (see [examples/README.md](../e
 | `orinfer run-model MODEL_DIR REQ.json` | GPU | Fixed-length token-ID execution diagnostic (resets state per request) |
 | `orinfer score-model MODEL_DIR REQ.json` | GPU | Teacher-forced token probability scoring against frozen histories ([Quality Eval](../tools/eval/README.md)) |
 | `orinfer embed-model` / `rerank-model` | GPU | Offline JSON execution for embedding and reranking models |
+
+---
+
+## 10. Embedded Web Studio & Modern CLI
+
+Every `orinfer serve` instance (single-model chat/VLM/ASR, encoder embedding/reranking, and managed multi-model mode) embeds a zero-dependency Web Studio directly inside the Rust binary:
+
+- **Access**: Open `http://<host>:8088/` in a browser (content-negotiated via `Accept: text/html`; non-HTML clients continue receiving `"Orinfer is running"`) or visit `http://<host>:8088/ui`.
+- **Workspaces**:
+  - **Chat & Vision Lab**: Streaming Markdown, collapsible `reasoning_content` with `thinking_token_budget` progress, drag-and-drop / paste multi-image upload with automatic UUID reuse, per-turn TTFT / TPS / Prefix Cache telemetry, token-level `logprobs` heatmap, strict `json_schema` controls, and `/v1/chat/completions/render` prompt inspection.
+  - **Multimodal Retrieval Lab**: Text, image, and interleaved query/corpus scoring via `/v1/embeddings` with live Matryoshka dimension slicing (`64..2048`), pairwise cosine similarity heatmap, and optional `/v1/rerank` comparison deltas.
+  - **Audio Studio**: Drag-and-drop audio upload or direct browser microphone recording (encoded to 16 kHz WAV) targeting `/v1/audio/transcriptions`.
+  - **Telemetry & Memory Deck**: Real-time unified/host memory bar, decode throughput, active requests, and prefix cache hit-rate charts via `GET /ui/api/state`.
+  - **Model Fleet**: Registered and loaded model overview; pass `--ui-admin` (with `ORINFER_API_KEY` recommended on shared networks) to enable browser-side load, unload, and worker log inspection.
+- **Terminal UX**:
+  - `orinfer list`, `ps`, `show`, `load`, `stop`, `rm`, and `validate-model` render aligned ANSI tables on TTY stdout and fall back to JSON automatically when piped or passed `--json`.
+  - `orinfer run <model> [--url http://127.0.0.1:8088]` streams separated thinking output, per-turn TTFT/TPS/prefix-cache metrics, and interactive slash commands (`/image`, `/think`, `/system`, `/stats`, `/clear`, `/bye`).
+  - `orinfer top [--url http://127.0.0.1:8088] [--once]` provides a live ANSI terminal monitor for headless SSH hosts.

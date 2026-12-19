@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Orinfer Studio</title>
+  <link rel="stylesheet" href="/ui/assets/styles.css" />
+</head>
+<body>
+  <div id="app" class="shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">◈</span>
+          <span class="brand-name">ORINFER</span>
+          <span class="brand-tag">STUDIO</span>
+        </div>
+        <div id="conn-pill" class="pill pill-muted" title="Server status">
+          <span class="dot"></span>
+          <span id="conn-label">Connecting…</span>
+        </div>
+        <span id="mode-badge" class="badge">—</span>
+      </div>
+      <div class="topbar-center">
+        <div class="mem-mini" id="mem-mini" title="Unified / Host Memory">
+          <span class="mem-mini-label">MEM</span>
+          <div class="mem-mini-bar"><div class="mem-mini-fill" id="mem-mini-fill"></div></div>
+          <span class="mem-mini-text mono" id="mem-mini-text">—</span>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <button id="btn-apikey" class="btn btn-ghost btn-sm" title="Configure API Key">
+          <span class="icon">⚿</span><span id="apikey-label">API Key</span>
+        </button>
+        <button id="btn-theme" class="btn btn-ghost btn-sm" title="Toggle theme">◐</button>
+        <span id="version-tag" class="mono muted small">v—</span>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <nav class="rail" aria-label="Workspaces">
+        <button class="rail-btn active" data-tab="chat" title="Chat & Vision Lab">
+          <span class="rail-icon">⌘</span>
+          <span class="rail-label">Chat</span>
+        </button>
+        <button class="rail-btn" data-tab="retrieval" title="Multimodal Embedding & Rerank Lab">
+          <span class="rail-icon">❖</span>
+          <span class="rail-label">Retrieval</span>
+        </button>
+        <button class="rail-btn" data-tab="audio" title="Audio Transcription Studio">
+          <span class="rail-icon">◉</span>
+          <span class="rail-label">Audio</span>
+        </button>
+        <button class="rail-btn" data-tab="telemetry" title="Engine Telemetry & Memory">
+          <span class="rail-icon">∿</span>
+          <span class="rail-label">Telemetry</span>
+        </button>
+        <button class="rail-btn" data-tab="fleet" title="Model Fleet & Logs">
+          <span class="rail-icon">◫</span>
+          <span class="rail-label">Models</span>
+        </button>
+      </nav>
+
+      <main id="main-view" class="main-view"></main>
+    </div>
+  </div>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-head">
+        <h3 id="modal-title">Dialog</h3>
+        <button id="modal-close" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-foot" class="modal-foot"></div>
+    </div>
+  </div>
+
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <script type="module" src="/ui/assets/app.js"></script>
+</body>
+</html>

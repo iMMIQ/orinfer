@@ -130,7 +130,7 @@ pub(crate) struct ModelArgs {
     load: LoadArgs,
 }
 
-pub(crate) fn run(command: Command) -> Result<(), String> {
+pub(crate) fn run(command: Command, force_json: bool) -> Result<(), String> {
     match command {
         Command::Package {
             command: PackageCommand::Install { archive, cache },
@@ -288,7 +288,14 @@ pub(crate) fn run(command: Command) -> Result<(), String> {
             }
         }
         Command::ValidateModel { model_dir } => {
-            print_json(orinfer_engine::model::validate_model(&model_dir)?)
+            let value = serde_json::to_value(orinfer_engine::model::validate_model(&model_dir)?)
+                .map_err(|e| e.to_string())?;
+            if crate::ui::use_pretty(force_json) {
+                crate::ui::print_validate_model(&value);
+                Ok(())
+            } else {
+                print_json(value)
+            }
         }
         Command::RerankModel(args) => print_json(orinfer_api::reranking::run_model(
             &args.model_dir,

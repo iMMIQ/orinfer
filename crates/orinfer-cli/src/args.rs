@@ -13,6 +13,9 @@ use crate::{client, diag, serve};
 pub(crate) struct Cli {
     #[arg(long, global = true, default_value_os_t = orinfer_api::manager::default_data_dir())]
     pub data_dir: PathBuf,
+    /// Force machine-readable JSON output even when stdout is a terminal.
+    #[arg(long, global = true)]
+    pub json: bool,
     #[command(subcommand)]
     pub command: Option<Command>,
 }

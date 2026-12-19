@@ -1,10 +1,230 @@
 //! Local management uses a private Unix socket; inference keeps Chat/SSE semantics.
 use super::{Result, runtime_dir};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, Write},
     path::Path,
+    time::Instant,
 };
+
+fn http_client() -> Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .timeout(None)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+pub struct ChatTurn {
+    pub message: Value,
+    pub ttft_ms: f64,
+    pub total_ms: f64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub finish_reason: Option<String>,
+}
+
+pub fn fetch_ui_state(data: &Path, url: Option<&str>) -> Result<Value> {
+    let (client, target) = if let Some(base) = url {
+        let base = base.trim_end_matches('/');
+        (http_client()?, format!("{base}/ui/api/state"))
+    } else {
+        (client(data)?, "http://localhost/ui/api/state".to_owned())
+    };
+    let mut req = client.get(&target);
+    if let Ok(key) = std::env::var("ORINFER_API_KEY") {
+        req = req.bearer_auth(key);
+    }
+    let response = req.send().map_err(|e| format!("Telemetry request: {e}"))?;
+    let status = response.status();
+    let value: Value = response.json().map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(value["error"]["message"]
+            .as_str()
+            .unwrap_or("Failed to fetch service state")
+            .to_owned());
+    }
+    Ok(value)
+}
+
+pub fn encode_image_data_url(path: &Path) -> Result<String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() == 0 || meta.len() > 24 * 1024 * 1024 {
+        return Err("Image file must be 1..24 MiB".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        return Err("Unsupported image format (expected PNG, JPEG, or WebP)".into());
+    };
+    Ok(format!("data:{mime};base64,{}", STANDARD.encode(&bytes)))
+}
+
+pub fn chat_turn(
+    data: &Path,
+    url: Option<&str>,
+    mut body: Value,
+    show_thinking: bool,
+    color: bool,
+) -> Result<ChatTurn> {
+    body["stream"] = json!(true);
+    body["stream_options"] = json!({"include_usage": true});
+    let (client, target) = if let Some(base) = url {
+        let base = base.trim_end_matches('/');
+        (http_client()?, format!("{base}/v1/chat/completions"))
+    } else {
+        (
+            client(data)?,
+            "http://localhost/v1/chat/completions".to_owned(),
+        )
+    };
+    let mut request = client.post(&target).json(&body);
+    if let Ok(key) = std::env::var("ORINFER_API_KEY") {
+        request = request.bearer_auth(key);
+    }
+    let started = Instant::now();
+    let response = request.send().map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(response.text().map_err(|e| e.to_string())?);
+    }
+    read_chat_turn(
+        std::io::BufReader::new(response),
+        &mut std::io::stdout().lock(),
+        started,
+        show_thinking,
+        color,
+    )
+}
+
+fn read_chat_turn(
+    reader: impl BufRead,
+    output: &mut impl Write,
+    started: Instant,
+    show_thinking: bool,
+    color: bool,
+) -> Result<ChatTurn> {
+    let mut data = String::new();
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut finish_reason: Option<String> = None;
+    let mut prompt_tokens = 0u64;
+    let mut cached_tokens = 0u64;
+    let mut completion_tokens = 0u64;
+    let mut first_at: Option<Instant> = None;
+    let mut in_thinking = false;
+
+    for line in reader.lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if let Some(value) = line.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n');
+            }
+            data.push_str(value.strip_prefix(' ').unwrap_or(value));
+        } else if line.is_empty() && !data.is_empty() {
+            if data == "[DONE]" {
+                if finish_reason.is_none() {
+                    return Err("Stream ended without a finish reason".into());
+                }
+                if in_thinking && color {
+                    output.write_all(b"\x1b[0m").map_err(|e| e.to_string())?;
+                }
+                output.write_all(b"\n").map_err(|e| e.to_string())?;
+                output.flush().map_err(|e| e.to_string())?;
+                let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let ttft_ms = first_at
+                    .map(|t| t.saturating_duration_since(started).as_secs_f64() * 1000.0)
+                    .unwrap_or(total_ms);
+                return Ok(ChatTurn {
+                    message: json!({
+                        "role": "assistant",
+                        "content": content,
+                        "reasoning_content": reasoning,
+                    }),
+                    ttft_ms,
+                    total_ms,
+                    prompt_tokens,
+                    cached_tokens,
+                    completion_tokens,
+                    finish_reason,
+                });
+            }
+            let value: Value = serde_json::from_str(&data).map_err(|e| e.to_string())?;
+            data.clear();
+            if let Some(error) = value.get("error") {
+                return Err(error.to_string());
+            }
+            if let Some(usage) = value.get("usage").filter(|u| u.is_object()) {
+                prompt_tokens = usage["prompt_tokens"].as_u64().unwrap_or(prompt_tokens);
+                cached_tokens = usage["prompt_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap_or(cached_tokens);
+                completion_tokens = usage["completion_tokens"]
+                    .as_u64()
+                    .unwrap_or(completion_tokens);
+            }
+            for choice in value["choices"].as_array().into_iter().flatten() {
+                if let Some(fr) = choice["finish_reason"].as_str() {
+                    finish_reason = Some(fr.to_owned());
+                }
+                if let Some(text) = choice["delta"]["reasoning_content"].as_str()
+                    && !text.is_empty()
+                {
+                    if first_at.is_none() {
+                        first_at = Some(Instant::now());
+                    }
+                    reasoning.push_str(text);
+                    if show_thinking {
+                        if !in_thinking {
+                            in_thinking = true;
+                            if color {
+                                output
+                                    .write_all(b"\x1b[2;33mthinking > \x1b[0m\x1b[2;3m")
+                                    .map_err(|e| e.to_string())?;
+                            } else {
+                                output
+                                    .write_all(b"[thinking] ")
+                                    .map_err(|e| e.to_string())?;
+                            }
+                        }
+                        output
+                            .write_all(text.as_bytes())
+                            .map_err(|e| e.to_string())?;
+                        output.flush().map_err(|e| e.to_string())?;
+                    }
+                }
+                if let Some(text) = choice["delta"]["content"].as_str()
+                    && !text.is_empty()
+                {
+                    if first_at.is_none() {
+                        first_at = Some(Instant::now());
+                    }
+                    if in_thinking {
+                        in_thinking = false;
+                        if color {
+                            output
+                                .write_all(b"\x1b[0m\n\n")
+                                .map_err(|e| e.to_string())?;
+                        } else {
+                            output.write_all(b"\n\n").map_err(|e| e.to_string())?;
+                        }
+                    }
+                    content.push_str(text);
+                    output
+                        .write_all(text.as_bytes())
+                        .map_err(|e| e.to_string())?;
+                    output.flush().map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+    Err("Incomplete Chat response".into())
+}
 
 fn client(data: &Path) -> Result<reqwest::blocking::Client> {
     let data = data
