@@ -5,7 +5,11 @@ use crate::{
     encoder_rows::LoadedEncoder,
     execution::{ExecutionPhase, LoadOptions},
 };
-use orinfer_model_sdk::{architecture::ImageGrid, vision::VisionSpec};
+use orinfer_model_sdk::{
+    architecture::ImageGrid,
+    vision::{VisionBatchSpec, VisionSpec},
+};
+use rayon::prelude::*;
 use std::{collections::BTreeMap, path::Path};
 
 pub use orinfer_model_sdk::embedding::Spec;
@@ -198,6 +202,109 @@ impl Model {
         Ok(grids)
     }
 
+    fn upload_qwen_images_batched(
+        &self,
+        v: &VisionSpec,
+        batch: &VisionBatchSpec,
+        images: &[(&crate::vision::ImageInput, usize, usize)],
+    ) -> Result<()> {
+        if images.is_empty() {
+            return Ok(());
+        }
+        let e = &self.0.execution;
+        let stride = v.encoder_patch_values()? * 2;
+        let align = batch.alignment;
+        let mut cursor = 0usize;
+        while cursor < images.len() {
+            // Greedily pack consecutive images into one Vision packet up to `v.max_patches`.
+            let mut entries: Vec<(&crate::vision::ImageInput, usize, usize, usize, usize)> =
+                Vec::new();
+            let mut total_rows = 0usize;
+            while cursor < images.len() {
+                let (image, feat_offset, feat_count) = images[cursor];
+                let patches = image.grid_height * image.grid_width;
+                let start = if entries.is_empty() {
+                    0
+                } else {
+                    total_rows.div_ceil(align) * align
+                };
+                let end = start + patches;
+                if !entries.is_empty() && end > v.max_patches {
+                    break;
+                }
+                entries.push((image, feat_offset, feat_count, start, end));
+                total_rows = end;
+                cursor += 1;
+            }
+            let plan = v
+                .plans
+                .iter()
+                .filter(|p| p.patches >= total_rows && p.min_patches <= total_rows)
+                .min_by_key(|p| p.patches)
+                .ok_or("No matching vision plan for batched embedding image patches")?;
+
+            // Encode each image in parallel across CPU cores when multiple images share a packet.
+            let encoded: Vec<Vec<u8>> = if entries.len() > 1 {
+                entries
+                    .par_iter()
+                    .map(|(img, ..)| crate::vision::encode_pixels(img, v))
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                vec![crate::vision::encode_pixels(entries[0].0, v)?]
+            };
+
+            if entries.len() == 1 {
+                e.upload_bytes(&v.pixels, &encoded[0])?;
+            } else {
+                let mut packed_pixels = vec![0u8; total_rows * stride];
+                for ((_, _, _, start, end), raw) in entries.iter().zip(encoded.iter()) {
+                    packed_pixels[start * stride..end * stride].copy_from_slice(raw);
+                }
+                e.upload_bytes(&v.pixels, &packed_pixels)?;
+            }
+
+            let mut ranges = vec![0u32; total_rows * 2];
+            let mut grids = vec![0u32; total_rows * 2];
+            let (first_h, first_w) = (
+                entries[0].0.grid_height as u32,
+                entries[0].0.grid_width as u32,
+            );
+            for r in 0..total_rows {
+                ranges[r * 2] = r as u32;
+                ranges[r * 2 + 1] = r as u32;
+                grids[r * 2] = first_h;
+                grids[r * 2 + 1] = first_w;
+            }
+            for &(image, _, _, start, end) in &entries {
+                let gh = image.grid_height as u32;
+                let gw = image.grid_width as u32;
+                let st = start as u32;
+                let en = end as u32;
+                for r in start..end {
+                    ranges[r * 2] = st;
+                    ranges[r * 2 + 1] = en;
+                    grids[r * 2] = gh;
+                    grids[r * 2 + 1] = gw;
+                }
+            }
+            e.upload_ids(&batch.ranges, &ranges)?;
+            e.upload_ids(&batch.grids, &grids)?;
+            e.upload_ids(&v.grid, &[first_h, first_w])?;
+            e.upload_ids(&v.length, &[total_rows as u32])?;
+            e.submit_program_rows(&plan.program, total_rows, ExecutionPhase::Vision)?;
+            for &(_, feat_offset, feat_count, start, _) in &entries {
+                e.copy_range_async(
+                    &v.output,
+                    (start / 4) * v.hidden * 2,
+                    &v.features,
+                    feat_offset * v.hidden * 2,
+                    feat_count * v.hidden * 2,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn embed_many_qwen_vision(
         &mut self,
         v: &VisionSpec,
@@ -229,30 +336,63 @@ impl Model {
         let mut output = Vec::with_capacity(inputs.len());
         for packet in packets {
             let mut tokens = vec![0u32; packet.rows];
-            let mut indices = vec![-1i32; packet.rows];
+            let mut indices = vec![u32::MAX; packet.rows];
             let mut mrope = vec![0u32; packet.rows * 3];
             let mut offset = 0usize;
+            let mut batched_images: Vec<(&crate::vision::ImageInput, usize, usize)> = Vec::new();
             for (owner, &[start, end]) in packet.segments.iter().enumerate() {
                 let (ids, images, _) = inputs[packet.first + owner];
                 let (st, en) = (start as usize, end as usize);
                 tokens[st..en].copy_from_slice(ids);
+                if images.is_empty() {
+                    if ids.contains(&v.image_token_id) {
+                        return Err("Unbound image tokens".into());
+                    }
+                    for k in 0..ids.len() {
+                        let p = k as u32;
+                        let dst = (st + k) * 3;
+                        mrope[dst] = p;
+                        mrope[dst + 1] = p;
+                        mrope[dst + 2] = p;
+                    }
+                    continue;
+                }
                 let feat_base = offset as i32;
-                let grids = self.upload_qwen_images(v, images, &mut offset)?;
+                let grids = if v.batch.is_some() {
+                    let mut grids = Vec::with_capacity(images.len());
+                    for image in images {
+                        let count = v.feature_count(image)?;
+                        let next_offset = offset
+                            .checked_add(count)
+                            .filter(|&n| n <= v.max_features)
+                            .ok_or("Embedding image features exceed vision capacity")?;
+                        batched_images.push((image, offset, count));
+                        grids.push(ImageGrid {
+                            grid_height: image.grid_height,
+                            grid_width: image.grid_width,
+                        });
+                        offset = next_offset;
+                    }
+                    grids
+                } else {
+                    self.upload_qwen_images(v, images, &mut offset)?
+                };
                 let (idx, pos) = orinfer_models::vision::layout(v, ids, &grids, self.0.context)?;
                 for (k, &fi) in idx[..ids.len()].iter().enumerate() {
-                    indices[st + k] = if fi >= 0 { fi + feat_base } else { -1 };
+                    indices[st + k] = if fi >= 0 {
+                        (fi + feat_base) as u32
+                    } else {
+                        u32::MAX
+                    };
                 }
                 mrope[st * 3..en * 3].copy_from_slice(&pos[..ids.len() * 3]);
             }
+            if let Some(batch) = &v.batch {
+                self.upload_qwen_images_batched(v, batch, &batched_images)?;
+            }
             let e = &self.0.execution;
             e.upload_ids(&self.0.input, &tokens)?;
-            e.upload_bytes(
-                &v.feature_index,
-                &indices
-                    .iter()
-                    .flat_map(|val| val.to_le_bytes())
-                    .collect::<Vec<_>>(),
-            )?;
+            e.upload_ids(&v.feature_index, &indices)?;
             e.upload_ids(&v.mrope_positions, &mrope)?;
             crate::encoder_rows::upload(e, &rows, &packet)?;
             e.submit_program_rows(&self.0.spec.program, packet.rows, ExecutionPhase::Prefill)?;

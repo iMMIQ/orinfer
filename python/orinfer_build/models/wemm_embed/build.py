@@ -96,7 +96,7 @@ class Builder:
         self.aot.identity["weights"] = hashlib.sha256(self.state["contract"].encode()).hexdigest()
         self.aot.identity["context"] = str(self.capacity)
         self.aot.identity["patches"] = str(self.patches)
-        self.aot.identity["wemm_s3"] = "v1"
+        self.aot.identity["wemm_s3"] = "v8"
         self.tuned = {}
         self.arena = WorkspaceArena("Workspace")
 
@@ -135,13 +135,15 @@ class Builder:
             ("FeatureIndex", "i32", [c]),
             ("Features", "f16", [c, vout]),
             ("Hidden", "f16", [c, self.h]),
-            ("R0", "f32", [c, self.h]),
-            ("R1", "f32", [c, self.h]),
+            ("R0", "u16", [c, self.h]),
+            ("R1", "u16", [c, self.h]),
             ("Norm", "f16", [c, self.h]),
             ("Embedding", "f32", [MAX_SEQUENCES, self.h]),
             ("VPixels", "f16", [p, 1536]),
             ("VGrid", "i32", [2]),
             ("VLength", "i32", [1]),
+            ("VRowRanges", "i32", [p, 2]),
+            ("VRowGrids", "i32", [p, 2]),
             ("VOutput", "f16", [p // 4, vout]),
         ]:
             w.fixed(name, dtype, shape)
@@ -195,6 +197,9 @@ class Builder:
 
         # Full Attention transient slices
         sz_fx = _align256(c * self.fullx * 2)
+        sz_fqraw = _align256(c * self.qproj * 2)
+        sz_fkvraw = _align256(c * 2 * self.kv_width * 2)
+        sz_fx_union = max(sz_fx, sz_fqraw + sz_fkvraw)
         sz_fq = _align256(c * self.qh * self.dim * 2)
         sz_fk = _align256(c * self.kv_width * 2)
         sz_fv = _align256(c * self.kv_width * 2)
@@ -202,23 +207,21 @@ class Builder:
         sz_fa = _align256(c * self.qh * self.dim * 2)
 
         assert sz_fq <= sz_a8, "FullQ must fit inside dead A8 slot"
-        assert sz_fa <= sz_fx, "FullAtt must fit inside dead FullX slot"
-        assert (self.qproj * 2) % 256 == 0, "FullX KV slice offset must be 256-byte aligned"
+        assert sz_fa <= sz_fx_union, "FullAtt must fit inside dead FullX slot"
 
         a.define("FullX", base_mid, sz_fx)
-        self.fullx_kv_slice = dict(
-            kind="buffer_slice", name=a.name, offset=base_mid + self.qproj * 2
-        )
+        a.define("FullQRaw", base_mid, sz_fqraw)
+        a.define("FullKVRaw", base_mid + sz_fqraw, sz_fkvraw)
         a.define("FullQ", 0, sz_fq)
-        a.define("FullK", base_mid + sz_fx, sz_fk)
-        a.define("FullV", base_mid + sz_fx + sz_fk, sz_fv)
-        a.define("FullGate", base_mid + sz_fx + sz_fk + sz_fv, sz_fg)
+        a.define("FullK", base_mid + sz_fx_union, sz_fk)
+        a.define("FullV", base_mid + sz_fx_union + sz_fk, sz_fv)
+        a.define("FullGate", base_mid + sz_fx_union + sz_fk + sz_fv, sz_fg)
         a.define("FullAtt", base_mid, sz_fa)
-        full_end = base_mid + sz_fx + sz_fk + sz_fv + sz_fg
+        full_end = base_mid + sz_fx_union + sz_fk + sz_fv + sz_fg
 
-        # Common output + MLP slices
+        # Common output + MLP slices (GateUp stores post-SwiGLU [M, F] FP16!)
         sz_mix = _align256(c * self.h * 2)
-        sz_gu = _align256(c * 2 * self.f * 2)
+        sz_gu = _align256(c * self.f * 2)
         a.define("Mix", base_mid, sz_mix)
         a.define("GateUp", base_mid, sz_gu)
         mlp_end = base_mid + sz_gu
@@ -228,9 +231,9 @@ class Builder:
         for role, nbytes in [
             ("VHidden", p * vh * 2),
             ("VNorm", p * vh * 2),
+            ("VCosSin", p * (vh // v["num_heads"]) * 4),
             ("VActivationA8", p * max(vh, vf, 4 * vh)),
             ("VActivationScale", p * 2),
-            ("VQKV", p * 3 * vh * 2),
             ("VQ", p * vh * 2),
             ("VK", p * vh * 2),
             ("VV", p * vh * 2),
@@ -381,7 +384,7 @@ class Builder:
         dest2=None,
         unpack_min_rows=None,
     ):
-        from kernels.cuda.model import e8p_q4
+        from kernels.cuda.model import e8p_q4, wemm_embed as wemm
         from kernels.cuda.model.int8_projection import int8_projection_swiz
 
         w = self.w
@@ -429,16 +432,78 @@ class Builder:
                 ),
                 bindings,
             )
+            max_small_hi = 0
             for row_suffix, config, _ in choices:
                 lo, hi = map(int, row_suffix.removeprefix("/rows/").split("-"))
                 if swiz_min is not None:
                     if lo >= swiz_min:
                         continue
                     hi = min(hi, swiz_min - 1)
+                if hi < 128:
+                    max_small_hi = max(max_small_hi, hi)
+                if compressed and lo <= 64 <= hi and hi <= 112:
+                    cfg64 = dict(
+                        algorithm="tensor_core",
+                        block_m=64,
+                        block_n=128 if (n >= 4096 and split_n % 128 == 0) else 64,
+                        block_k=128,
+                        stages=1,
+                    )
+                    hi64 = min(hi, 64)
+                    self.emit(
+                        f"{name}/rows/{lo}-{hi64}",
+                        f"{key}-{json.dumps(cfg64, sort_keys=True)}",
+                        lambda kind=kind, n=n, k=k, split_n=split_n, cfg=cfg64: self._compile_split(
+                            kind, n, k, split_n, cfg
+                        ),
+                        bindings,
+                    )
+                    if hi > 64:
+                        cfg128 = dict(
+                            algorithm="tensor_core",
+                            block_m=128,
+                            block_n=128 if split_n % 128 == 0 else 64,
+                            block_k=128,
+                            stages=1,
+                        )
+                        self.emit(
+                            f"{name}/rows/65-{hi}",
+                            f"{key}-{json.dumps(cfg128, sort_keys=True)}",
+                            lambda kind=kind, n=n, k=k, split_n=split_n, cfg=cfg128: (
+                                self._compile_split(kind, n, k, split_n, cfg)
+                            ),
+                            bindings,
+                        )
+                    continue
                 self.emit(
                     f"{name}/rows/{lo}-{hi}",
                     f"{key}-{json.dumps(config, sort_keys=True)}",
                     lambda kind=kind, n=n, k=k, split_n=split_n, cfg=config: self._compile_split(
+                        kind, n, k, split_n, cfg
+                    ),
+                    bindings,
+                )
+            if (
+                compressed
+                and 64 <= max_small_hi < 128
+                and (swiz_min is None or 128 < swiz_min)
+                and not any(
+                    int(rc[0].removeprefix("/rows/").split("-")[0]) <= 128
+                    and int(rc[0].removeprefix("/rows/").split("-")[1]) > max_small_hi
+                    for rc in choices
+                )
+            ):
+                mid_cfg = dict(
+                    algorithm="tensor_core",
+                    block_m=128,
+                    block_n=128 if split_n % 128 == 0 else 64,
+                    block_k=128,
+                    stages=1,
+                )
+                self.emit(
+                    f"{name}/rows/{max_small_hi + 1}-128",
+                    f"{key}-{json.dumps(mid_cfg, sort_keys=True)}",
+                    lambda kind=kind, n=n, k=k, split_n=split_n, cfg=mid_cfg: self._compile_split(
                         kind, n, k, split_n, cfg
                     ),
                     bindings,
@@ -448,8 +513,10 @@ class Builder:
                 if compressed:
                     self.emit(
                         f"{choice_base}/k0",
-                        f"e8p-unpack-{n}-{k}-k128",
-                        lambda n=n, k=k: primitive(e8p_q4.unpack, n, k, packed_k=128),
+                        f"e8p-unpack-fast-{n}-{k}-k128-r64",
+                        lambda n=n, k=k: primitive(
+                            wemm.e8p_q4_unpack_fast, n, k, rows_per_blk=64, packed_k=128
+                        ),
                         dict(W=data, Book=self.book, Output="UnpackedW8"),
                         dynamic=False,
                     )
@@ -460,7 +527,7 @@ class Builder:
                     step_name = f"{choice_base}/k0"
                 self.emit(
                     step_name,
-                    f"int8-swiz-split{split_n}-{n}-{k}-{self.capacity}-128x128x128-s2-g4",
+                    f"int8-swiz-v2-split{split_n}-{n}-{k}-{self.capacity}-128x128x128-s2-g8",
                     lambda n=n, k=k, split_n=split_n: primitive(
                         int8_projection_swiz,
                         self.capacity,
@@ -470,7 +537,7 @@ class Builder:
                         block_n=128,
                         block_k=128,
                         stages=2,
-                        group_m=4,
+                        group_m=8,
                         threads=128,
                         dynamic_rows=True,
                         split_n=split_n,
@@ -494,16 +561,100 @@ class Builder:
         stride_tag = f"-st{stride}" if stride is not None else ""
         key = f"proj-{kind}-{n}-{k}{stride_tag}-{self.capacity}"
         self.emit(name, key, lambda kernel=kernel: kernel, bindings)
+        max_small_hi = 0
         for row_suffix, config, compiled in choices:
             lo, hi = map(int, row_suffix.removeprefix("/rows/").split("-"))
             if swiz_min is not None:
                 if lo >= swiz_min:
                     continue
                 hi = min(hi, swiz_min - 1)
+            if hi < 128:
+                max_small_hi = max(max_small_hi, hi)
+            if compressed and stride is None and lo <= 64 <= hi and hi <= 112:
+                fast_cfg = dict(
+                    algorithm="tensor_core",
+                    block_m=64,
+                    block_n=128 if n >= 4096 else 64,
+                    block_k=128,
+                    stages=1,
+                )
+                hi64 = min(hi, 64)
+                self.emit(
+                    f"{name}/rows/{lo}-{hi64}",
+                    f"{key}-{json.dumps(fast_cfg, sort_keys=True)}",
+                    lambda n=n, k=k, cfg=fast_cfg: primitive(
+                        e8p_q4.projection,
+                        self.capacity,
+                        n,
+                        k,
+                        packed_k=128,
+                        dynamic_rows=True,
+                        output_dtype="float16",
+                        **{ck: cv for ck, cv in cfg.items() if ck != "algorithm"},
+                    ),
+                    bindings,
+                )
+                if hi > 64:
+                    cfg128 = dict(
+                        algorithm="tensor_core",
+                        block_m=128,
+                        block_n=128,
+                        block_k=128,
+                        stages=1,
+                    )
+                    self.emit(
+                        f"{name}/rows/65-{hi}",
+                        f"{key}-{json.dumps(cfg128, sort_keys=True)}",
+                        lambda n=n, k=k, cfg=cfg128: primitive(
+                            e8p_q4.projection,
+                            self.capacity,
+                            n,
+                            k,
+                            packed_k=128,
+                            dynamic_rows=True,
+                            output_dtype="float16",
+                            **{ck: cv for ck, cv in cfg.items() if ck != "algorithm"},
+                        ),
+                        bindings,
+                    )
+                continue
             self.emit(
                 f"{name}/rows/{lo}-{hi}",
                 f"{key}-{json.dumps(config, sort_keys=True)}",
                 lambda compiled=compiled: compiled,
+                bindings,
+            )
+        if (
+            compressed
+            and stride is None
+            and 64 <= max_small_hi < 128
+            and (swiz_min is None or 128 < swiz_min)
+            and not any(
+                int(rc[0].removeprefix("/rows/").split("-")[0]) <= 128
+                and int(rc[0].removeprefix("/rows/").split("-")[1]) > max_small_hi
+                for rc in choices
+            )
+        ):
+            mid_cfg = dict(
+                algorithm="tensor_core",
+                block_m=128,
+                block_n=128,
+                block_k=128,
+                stages=1,
+            )
+            self.emit(
+                f"{name}/rows/{max_small_hi + 1}-128",
+                f"{key}-{json.dumps(mid_cfg, sort_keys=True)}",
+                lambda n=n, k=k, cfg=mid_cfg: primitive(
+                    e8p_q4.projection,
+                    self.capacity,
+                    n,
+                    k,
+                    packed_k=128,
+                    dynamic_rows=True,
+                    output_dtype="float16",
+                    **{ck: cv for ck, cv in cfg.items() if ck != "algorithm"},
+                ),
                 bindings,
             )
         if swiz_min is not None:
@@ -511,8 +662,10 @@ class Builder:
             if compressed:
                 self.emit(
                     f"{choice_base}/k0",
-                    f"e8p-unpack-{n}-{k}-k128",
-                    lambda n=n, k=k: primitive(e8p_q4.unpack, n, k, packed_k=128),
+                    f"e8p-unpack-fast-{n}-{k}-k128-r64",
+                    lambda n=n, k=k: primitive(
+                        wemm.e8p_q4_unpack_fast, n, k, rows_per_blk=64, packed_k=128
+                    ),
                     dict(W=data, Book=self.book, Output="UnpackedW8"),
                     dynamic=False,
                 )
@@ -523,7 +676,7 @@ class Builder:
                 step_name = f"{choice_base}/k0"
             self.emit(
                 step_name,
-                f"int8-swiz-{n}-{k}-{self.capacity}-128x128x128-s2-g4",
+                f"int8-swiz-v2-{n}-{k}-{self.capacity}-128x128x128-s2-g8",
                 lambda n=n, k=k: primitive(
                     int8_projection_swiz,
                     self.capacity,
@@ -533,7 +686,7 @@ class Builder:
                     block_n=128,
                     block_k=128,
                     stages=2,
-                    group_m=4,
+                    group_m=8,
                     threads=128,
                     dynamic_rows=True,
                 ),
@@ -546,10 +699,189 @@ class Builder:
                 ),
             )
 
+    def interleaved_swiglu_projection(self, name, gate_src, up_src):
+        """Interleave gate and up weight rows in 32-row blocks: [32 gate, 32 up] per 64 rows."""
+        w = self.w
+        suffixes = [
+            ".int8" if p + ".int8" in w.index["weight_map"] else ".packed"
+            for p in (gate_src, up_src)
+        ]
+        if len(set(suffixes)) != 1:
+            raise ValueError("Interleaved SwiGLU projections require the same integer codec")
+        suffix = suffixes[0]
+        wg = w.array(gate_src + suffix)
+        wu = w.array(up_src + suffix)
+        sg = w.array(gate_src + ".scale")
+        su = w.array(up_src + ".scale")
+        f_dim = sg.shape[0]
+        if f_dim % 32 != 0:
+            raise ValueError("Interleaved SwiGLU requires F divisible by 32")
+        if suffix == ".packed":
+            if w.packed_k != 128 or wg.ndim != 3 or wu.ndim != 3:
+                raise ValueError("Interleaved compressed SwiGLU requires K128 E8P banks")
+            k_blocks = wg.shape[0]
+            packed = np.stack(
+                [
+                    wg.reshape(k_blocks, f_dim // 32, 32, 16),
+                    wu.reshape(k_blocks, f_dim // 32, 32, 16),
+                ],
+                axis=2,
+            ).reshape(k_blocks, 2 * f_dim, 16)
+            target = w.constant(name + suffix, np.ascontiguousarray(packed))
+            w.buffers[target]["layout"] = "e8p-q4-k128-u32"
+        else:
+            k_dim = wg.shape[1]
+            dense = np.stack(
+                [wg.reshape(f_dim // 32, 32, k_dim), wu.reshape(f_dim // 32, 32, k_dim)],
+                axis=1,
+            ).reshape(2 * f_dim, k_dim)
+            w.constant(name + suffix, np.ascontiguousarray(dense))
+        scales = np.stack(
+            [sg.reshape(f_dim // 32, 32), su.reshape(f_dim // 32, 32)], axis=1
+        ).reshape(2 * f_dim)
+        w.constant(name + ".scale", np.ascontiguousarray(scales))
+        return name
+
+    def swiglu_projection(self, name, weight, f_dim, k_dim, dest, *, unpack_min_rows=1025):
+        """Emit interleaved-32 fused SwiGLU projection (W8 or E8P-Q4 + unpack/swiz)."""
+        from kernels.cuda.model import wemm_embed as wemm
+
+        w = self.w
+        compressed = weight + ".packed" in w.index["weight_map"] or weight + ".packed" in w.buffers
+        suffix = ".packed" if compressed else ".int8"
+        data = w.immutable(weight + suffix)
+        scale = w.immutable(weight + ".scale")
+        if not compressed:
+            bindings = dict(A="A8", Weight=data, WeightScale=scale, TokenScale="AS", Output=dest)
+            self.emit(
+                name,
+                f"int8-swiz-swiglu-i32-{f_dim}-{k_dim}-{self.capacity}-128x128x128-s2-g8",
+                lambda: primitive(
+                    wemm.int8_projection_swiz_swiglu,
+                    self.capacity,
+                    f_dim,
+                    k_dim,
+                    block_m=128,
+                    block_n=128,
+                    block_k=128,
+                    stages=2,
+                    group_m=8,
+                ),
+                bindings,
+            )
+            if 64 < self.capacity:
+                self.emit(
+                    f"{name}/rows/1-64",
+                    f"int8-swiz-swiglu-i32-ex2-{f_dim}-{k_dim}-{self.capacity}-64x128x128-s2-g8",
+                    lambda: primitive(
+                        wemm.int8_projection_swiz_swiglu,
+                        self.capacity,
+                        f_dim,
+                        k_dim,
+                        block_m=64,
+                        block_n=128,
+                        block_k=128,
+                        stages=2,
+                        group_m=8,
+                    ),
+                    bindings,
+                )
+                self.emit(
+                    f"{name}/rows/65-{self.capacity}",
+                    f"int8-swiz-swiglu-i32-ex2-{f_dim}-{k_dim}-{self.capacity}-128x128x128-s2-g8",
+                    lambda: primitive(
+                        wemm.int8_projection_swiz_swiglu,
+                        self.capacity,
+                        f_dim,
+                        k_dim,
+                        block_m=128,
+                        block_n=128,
+                        block_k=128,
+                        stages=2,
+                        group_m=8,
+                    ),
+                    bindings,
+                )
+            return
+
+        q4_bindings = dict(A="A8", W=data, Book=self.book, S=scale, AS="AS", Out=dest)
+        self.emit(
+            name,
+            f"e8p-swiglu-i32-{f_dim}-{k_dim}-{self.capacity}-256x64-s1",
+            lambda: primitive(
+                wemm.e8p_q4_swiglu_fast,
+                self.capacity,
+                f_dim,
+                k_dim,
+                block_m=256,
+                block_n=64,
+                block_k=128,
+                stages=1,
+            ),
+            q4_bindings,
+        )
+        self.emit(
+            f"{name}/rows/1-64",
+            f"e8p-swiglu-i32-{f_dim}-{k_dim}-{self.capacity}-64x128-s1",
+            lambda: primitive(
+                wemm.e8p_q4_swiglu_fast,
+                self.capacity,
+                f_dim,
+                k_dim,
+                block_m=64,
+                block_n=128,
+                block_k=128,
+                stages=1,
+            ),
+            q4_bindings,
+        )
+        self.emit(
+            f"{name}/rows/65-128",
+            f"e8p-swiglu-i32-{f_dim}-{k_dim}-{self.capacity}-128x128-s1",
+            lambda: primitive(
+                wemm.e8p_q4_swiglu_fast,
+                self.capacity,
+                f_dim,
+                k_dim,
+                block_m=128,
+                block_n=128,
+                block_k=128,
+                stages=1,
+            ),
+            q4_bindings,
+        )
+        swiz_min = unpack_min_rows if unpack_min_rows <= self.capacity else None
+        if swiz_min is not None:
+            choice_base = f"{name}/choice/{swiz_min}-{self.capacity}/1"
+            self.emit(
+                f"{choice_base}/k0",
+                f"e8p-unpack-fast-{2 * f_dim}-{k_dim}-k128-r64",
+                lambda: primitive(
+                    wemm.e8p_q4_unpack_fast, 2 * f_dim, k_dim, rows_per_blk=64, packed_k=128
+                ),
+                dict(W=data, Book=self.book, Output="UnpackedW8"),
+                dynamic=False,
+            )
+            self.emit(
+                f"{choice_base}/k1",
+                f"int8-swiz-swiglu-i32-ex2-{f_dim}-{k_dim}-{self.capacity}-128x128x128-s2-g8",
+                lambda: primitive(
+                    wemm.int8_projection_swiz_swiglu,
+                    self.capacity,
+                    f_dim,
+                    k_dim,
+                    block_m=128,
+                    block_n=128,
+                    block_k=128,
+                    stages=2,
+                    group_m=8,
+                ),
+                dict(A="A8", Weight="UnpackedW8", WeightScale=scale, TokenScale="AS", Output=dest),
+            )
+
     def build_vision(self):
+        from kernels.cuda.model import wemm_embed as wemm
         from kernels.cuda.model.int8_projection import int8_projection_swiz_bias
-        from kernels.cuda.model.rotation_a8 import rotate_activation_a8
-        from kernels.cuda.vision import encoder as ve
         from kernels.cuda.vision.features import overlay
 
         v = self.vision_cfg
@@ -571,48 +903,88 @@ class Builder:
                 dynamic=dynamic,
             )
 
-        def dense(
+        def dense_w8(
             section,
             role,
             n,
             k,
-            inp,
             dest,
             prefix,
+            *,
+            inp=None,
             activation="none",
             divisor=1,
-            separate_bias=False,
         ):
+            """Emit W8 swiz_bias projection; emits fast 256-thread rotate if `inp` is provided."""
             source_weight = "model.visual." + prefix + ".weight"
-            if source_weight + ".int8" in w.index["weight_map"]:
-                cap = patches // divisor
-                if separate_bias:
-                    raise ValueError("Quantized patch embedding needs an explicit conv boundary")
+            cap = patches // divisor
+            if inp is not None:
                 vemit(
                     section,
                     role + "_rotate",
-                    f"rotation-a8-reg-{k}",
-                    lambda k=k: primitive(
-                        rotate_activation_a8, patches, k, dynamic_rows=True, registers=True
-                    ),
+                    f"rotate-a8-fast-{k}",
+                    lambda k=k: primitive(wemm.vision_rotate_a8_fast, width=k, threads=256),
                     dict(X=inp, Signs=self.signs[k], Q="VActivationA8", S="VActivationScale"),
                     divisor=divisor,
                 )
-                int8_w = w.immutable(source_weight + ".int8")
-                scale_w = w.immutable(source_weight + ".scale")
-                bias_w = vweight(prefix + ".bias")
-                proj_bindings = dict(
-                    A="VActivationA8",
-                    Weight=int8_w,
-                    WeightScale=scale_w,
-                    TokenScale="VActivationScale",
-                    Bias=bias_w,
-                    Output=dest,
+            int8_w = w.immutable(source_weight + ".int8")
+            scale_w = w.immutable(source_weight + ".scale")
+            bias_w = vweight(prefix + ".bias")
+            proj_bindings = dict(
+                A="VActivationA8",
+                Weight=int8_w,
+                WeightScale=scale_w,
+                TokenScale="VActivationScale",
+                Bias=bias_w,
+                Output=dest,
+            )
+            vemit(
+                section,
+                role,
+                f"swiz-v2-bias-{cap}-{n}-{k}-{activation}-128x128x128-s2-g8",
+                lambda cap=cap, n=n, k=k, act=activation: primitive(
+                    int8_projection_swiz_bias,
+                    cap,
+                    n,
+                    k,
+                    activation=act,
+                    block_m=128,
+                    block_n=128,
+                    block_k=128,
+                    stages=2,
+                    group_m=8,
+                    threads=128,
+                    dynamic_rows=True,
+                ),
+                proj_bindings,
+                divisor=divisor,
+            )
+            if 256 < cap:
+                vemit(
+                    section,
+                    f"{role}/rows/1-256",
+                    f"swiz-v2-bias-{cap}-{n}-{k}-{activation}-64x128x128-s2-g8",
+                    lambda cap=cap, n=n, k=k, act=activation: primitive(
+                        int8_projection_swiz_bias,
+                        cap,
+                        n,
+                        k,
+                        activation=act,
+                        block_m=64,
+                        block_n=128,
+                        block_k=128,
+                        stages=2,
+                        group_m=8,
+                        threads=128,
+                        dynamic_rows=True,
+                    ),
+                    proj_bindings,
+                    divisor=divisor,
                 )
                 vemit(
                     section,
-                    role,
-                    f"swiz-bias-{cap}-{n}-{k}-{activation}-128x128x128-s2-g4",
+                    f"{role}/rows/257-{cap}",
+                    f"swiz-v2-bias-{cap}-{n}-{k}-{activation}-128x128x128-s2-g8",
                     lambda cap=cap, n=n, k=k, act=activation: primitive(
                         int8_projection_swiz_bias,
                         cap,
@@ -623,165 +995,283 @@ class Builder:
                         block_n=128,
                         block_k=128,
                         stages=2,
-                        group_m=4,
+                        group_m=8,
                         threads=128,
                         dynamic_rows=True,
                     ),
                     proj_bindings,
                     divisor=divisor,
                 )
-                if 256 < cap:
-                    vemit(
-                        section,
-                        f"{role}/rows/1-256",
-                        f"swiz-bias-{cap}-{n}-{k}-{activation}-64x128x128-s2-g4",
-                        lambda cap=cap, n=n, k=k, act=activation: primitive(
-                            int8_projection_swiz_bias,
-                            cap,
-                            n,
-                            k,
-                            activation=act,
-                            block_m=64,
-                            block_n=128,
-                            block_k=128,
-                            stages=2,
-                            group_m=4,
-                            threads=128,
-                            dynamic_rows=True,
-                        ),
-                        proj_bindings,
-                        divisor=divisor,
-                    )
-                    vemit(
-                        section,
-                        f"{role}/rows/257-{cap}",
-                        f"swiz-bias-{cap}-{n}-{k}-{activation}-128x128x128-s2-g4",
-                        lambda cap=cap, n=n, k=k, act=activation: primitive(
-                            int8_projection_swiz_bias,
-                            cap,
-                            n,
-                            k,
-                            activation=act,
-                            block_m=128,
-                            block_n=128,
-                            block_k=128,
-                            stages=2,
-                            group_m=4,
-                            threads=128,
-                            dynamic_rows=True,
-                        ),
-                        proj_bindings,
-                        divisor=divisor,
-                    )
-                return
-            vemit(
-                section,
-                role,
-                f"linear-{n}-{k}-{activation}-{separate_bias}",
-                lambda n=n, k=k, act=activation, sb=separate_bias: primitive(
-                    ve.linear, n, k, act, separate_bias=sb
-                ),
-                dict(
-                    X=inp,
-                    W=vweight(prefix + ".weight", [n, k]),
-                    Bias=vweight(prefix + ".bias"),
-                    Y=dest,
-                ),
-                divisor=divisor,
-            )
 
-        def vnorm(section, role, inp, dest, prefix):
-            vemit(
-                section,
-                role,
-                f"norm-{vh}",
-                lambda: primitive(ve.layer_norm, vh),
-                dict(X=inp, W=vweight(prefix + ".weight"), B=vweight(prefix + ".bias"), Y=dest),
-            )
-
-        dense(
-            "begin", "patch", vh, 1536, "VPixels", "VNorm", "patch_embed.proj", separate_bias=True
+        vemit(
+            "begin",
+            "patch",
+            f"patch-linear-fast-{vh}-1536-128x128x64-s2",
+            lambda: primitive(
+                wemm.vision_patch_linear_fast, vh, 1536, bm=128, bn=128, bk=64, stages=2
+            ),
+            dict(
+                X="VPixels",
+                W=vweight("patch_embed.proj.weight", [vh, 1536]),
+                Bias=vweight("patch_embed.proj.bias"),
+                Y="VNorm",
+            ),
         )
         vemit(
             "begin",
             "position",
-            f"position-{vh}",
-            lambda: primitive(ve.position, vh, math.isqrt(v["num_position_embeddings"])),
+            f"position-rope-packed-{vh}-{v['num_heads']}",
+            lambda: primitive(
+                wemm.vision_position_rope_packed,
+                vh,
+                v["num_heads"],
+                math.isqrt(v["num_position_embeddings"]),
+            ),
             dict(
                 X="VNorm",
                 W=vweight("pos_embed.weight"),
-                Grid="VGrid",
-                Length="VLength",
+                Ranges="VRowRanges",
+                Grids="VRowGrids",
                 Y="VHidden",
+                CosSin="VCosSin",
             ),
         )
         for i in range(v["depth"]):
             s = f"layer{i}"
             p = f"blocks.{i}"
-            vnorm(s, "norm1", "VHidden", "VNorm", p + ".norm1")
-            dense(s, "qkv", 3 * vh, vh, "VNorm", "VQKV", p + ".attn.qkv")
+            if i == 0:
+                vemit(
+                    s,
+                    "norm1_rotate",
+                    f"ln-rotate-{vh}",
+                    lambda: primitive(
+                        wemm.vision_layernorm_rotate_a8, vh, with_residual=False, threads=256
+                    ),
+                    dict(
+                        X="VHidden",
+                        W=vweight(p + ".norm1.weight"),
+                        B=vweight(p + ".norm1.bias"),
+                        Signs=self.signs[vh],
+                        Q="VActivationA8",
+                        S="VActivationScale",
+                    ),
+                )
+            else:
+                vemit(
+                    s,
+                    "res2_norm1_rotate",
+                    f"res-ln-rotate-{vh}",
+                    lambda: primitive(
+                        wemm.vision_layernorm_rotate_a8, vh, with_residual=True, threads=256
+                    ),
+                    dict(
+                        X="VProjection",
+                        R="VHidden",
+                        W=vweight(p + ".norm1.weight"),
+                        B=vweight(p + ".norm1.bias"),
+                        Signs=self.signs[vh],
+                        Q="VActivationA8",
+                        S="VActivationScale",
+                    ),
+                )
+            qkv_prefix = p + ".attn.qkv"
+            qkv_bindings = dict(
+                A="VActivationA8",
+                Weight=w.immutable("model.visual." + qkv_prefix + ".weight.int8"),
+                WeightScale=w.immutable("model.visual." + qkv_prefix + ".weight.scale"),
+                TokenScale="VActivationScale",
+                Bias=vweight(qkv_prefix + ".bias"),
+                Ranges="VRowRanges",
+                CosSin="VCosSin",
+                Q="VQ",
+                K="VK",
+                V="VV",
+            )
             vemit(
                 s,
-                "rope",
-                f"rope-{vh}-{v['num_heads']}",
-                lambda: primitive(ve.qkv_rope, vh, v["num_heads"]),
-                dict(X="VQKV", Grid="VGrid", Length="VLength", Q="VQ", K="VK", V="VV"),
+                "qkv",
+                f"qkv-rope-gemm-{patches}-{vh}-{v['num_heads']}-128x128x128-s2-g8",
+                lambda: primitive(
+                    wemm.vision_qkv_rope_gemm,
+                    patches,
+                    vh,
+                    v["num_heads"],
+                    block_m=128,
+                    block_n=128,
+                    block_k=128,
+                    stages=2,
+                    group_m=8,
+                    threads=128,
+                ),
+                qkv_bindings,
+            )
+            if 256 < patches:
+                vemit(
+                    s,
+                    "qkv/rows/1-256",
+                    f"qkv-rope-gemm-{patches}-{vh}-{v['num_heads']}-64x128x128-s2-g8",
+                    lambda: primitive(
+                        wemm.vision_qkv_rope_gemm,
+                        patches,
+                        vh,
+                        v["num_heads"],
+                        block_m=64,
+                        block_n=128,
+                        block_k=128,
+                        stages=2,
+                        group_m=8,
+                        threads=128,
+                    ),
+                    qkv_bindings,
+                )
+                vemit(
+                    s,
+                    f"qkv/rows/257-{patches}",
+                    f"qkv-rope-gemm-{patches}-{vh}-{v['num_heads']}-128x128x128-s2-g8",
+                    lambda: primitive(
+                        wemm.vision_qkv_rope_gemm,
+                        patches,
+                        vh,
+                        v["num_heads"],
+                        block_m=128,
+                        block_n=128,
+                        block_k=128,
+                        stages=2,
+                        group_m=8,
+                        threads=128,
+                    ),
+                    qkv_bindings,
+                )
+            vattn_args = dict(
+                Q="VQ",
+                K="VK",
+                V="VV",
+                Ranges="VRowRanges",
+                Y="VAttention",
             )
             vemit(
                 s,
                 "attention",
-                f"attention-{vh}-{v['num_heads']}-b128x64-s1",
+                f"flash-attn-packed-{vh}-{v['num_heads']}-b64x64-fp16-ps",
                 lambda: primitive(
-                    ve.attention,
+                    wemm.vision_attention_packed,
                     vh,
                     v["num_heads"],
-                    bm=128,
+                    bm=64,
                     bn=64,
-                    stages=1,
-                    base2=True,
-                    full_row=True,
+                    threads=128,
+                    fp16_acc=True,
+                    prescale_q=True,
+                ),
+                vattn_args,
+            )
+            if patches >= 4096:
+                vemit(
+                    s,
+                    "attention/rows/1-2048",
+                    f"flash-attn-packed-{vh}-{v['num_heads']}-b64x64-fp16-ps",
+                    lambda: primitive(
+                        wemm.vision_attention_packed,
+                        vh,
+                        v["num_heads"],
+                        bm=64,
+                        bn=64,
+                        threads=128,
+                        fp16_acc=True,
+                        prescale_q=True,
+                    ),
+                    vattn_args,
+                )
+                vemit(
+                    s,
+                    "attention/rows/2049-4096",
+                    f"flash-attn-packed-{vh}-{v['num_heads']}-b128x64-ch64-s2-ps",
+                    lambda: primitive(
+                        wemm.vision_attention_packed_128_s2,
+                        vh,
+                        v["num_heads"],
+                        bm=128,
+                        bn=64,
+                        threads=128,
+                        chunk=64,
+                        stages=2,
+                    ),
+                    vattn_args,
+                )
+                if patches > 4096:
+                    vemit(
+                        s,
+                        f"attention/rows/4097-{patches}",
+                        f"flash-attn-packed-{vh}-{v['num_heads']}-b64x64-fp16-ps",
+                        lambda: primitive(
+                            wemm.vision_attention_packed,
+                            vh,
+                            v["num_heads"],
+                            bm=64,
+                            bn=64,
+                            threads=128,
+                            fp16_acc=True,
+                            prescale_q=True,
+                        ),
+                        vattn_args,
+                    )
+            dense_w8(s, "projection", vh, vh, "VProjection", p + ".attn.proj", inp="VAttention")
+            vemit(
+                s,
+                "res1_norm2_rotate",
+                f"res-ln-rotate-{vh}",
+                lambda: primitive(
+                    wemm.vision_layernorm_rotate_a8, vh, with_residual=True, threads=256
                 ),
                 dict(
-                    Q="VQ",
-                    K="VK",
-                    V="VV",
-                    live_k="VK",
-                    live_v="VV",
-                    Length="VLength",
-                    Y="VAttention",
+                    X="VProjection",
+                    R="VHidden",
+                    W=vweight(p + ".norm2.weight"),
+                    B=vweight(p + ".norm2.bias"),
+                    Signs=self.signs[vh],
+                    Q="VActivationA8",
+                    S="VActivationScale",
                 ),
             )
-            dense(s, "projection", vh, vh, "VAttention", "VProjection", p + ".attn.proj")
-            vemit(
-                s,
-                "residual1",
-                f"add-{vh}",
-                lambda: primitive(ve.add, vh),
-                dict(X="VProjection", Residual="VHidden", Y="VHidden"),
-            )
-            vnorm(s, "norm2", "VHidden", "VNorm", p + ".norm2")
-            dense(s, "fc1", vf, vh, "VNorm", "VFFN", p + ".mlp.linear_fc1", "gelu_tanh")
-            dense(s, "fc2", vh, vf, "VFFN", "VProjection", p + ".mlp.linear_fc2")
-            vemit(
-                s,
-                "residual2",
-                f"add-{vh}",
-                lambda: primitive(ve.add, vh),
-                dict(X="VProjection", Residual="VHidden", Y="VHidden"),
-            )
-        vnorm("end", "norm", "VHidden", "VNorm", "merger.norm")
-        dense(
+            dense_w8(s, "fc1", vf, vh, "VFFN", p + ".mlp.linear_fc1", activation="gelu_tanh")
+            dense_w8(s, "fc2", vh, vf, "VProjection", p + ".mlp.linear_fc2", inp="VFFN")
+
+        vemit(
+            "end",
+            "merger_res2_norm_rotate",
+            f"merger-res-ln-rotate-{vh}",
+            lambda: primitive(wemm.vision_merger_residual_norm_rotate_a8, vh),
+            dict(
+                X="VProjection",
+                R="VHidden",
+                W=vweight("merger.norm.weight"),
+                B=vweight("merger.norm.bias"),
+                Signs=self.signs[4 * vh],
+                Q="VActivationA8",
+                S="VActivationScale",
+            ),
+            divisor=4,
+        )
+        dense_w8(
             "end",
             "merge1",
             4 * vh,
             4 * vh,
-            "VNorm",
             "VMerged",
             "merger.linear_fc1",
-            "gelu",
+            activation="gelu",
             divisor=4,
         )
-        dense("end", "merge2", out, 4 * vh, "VMerged", "VOutput", "merger.linear_fc2", divisor=4)
+        dense_w8(
+            "end",
+            "merge2",
+            out,
+            4 * vh,
+            "VOutput",
+            "merger.linear_fc2",
+            inp="VMerged",
+            divisor=4,
+        )
 
         self.emit(
             "begin/overlay",
@@ -806,6 +1296,7 @@ class Builder:
             features="Features",
             feature_index="FeatureIndex",
             mrope_positions="MRopePositions",
+            batch=dict(alignment=64, ranges="VRowRanges", grids="VRowGrids"),
             plans=[dict(patches=patches, min_patches=4, program="vision")],
             **{
                 k: self.config[k]
@@ -816,17 +1307,15 @@ class Builder:
     def build_text(self):
         import tilelang.language as T
 
-        from kernels.cuda.model import decision as dec, e8p_q4, wemm_embed as wemm
-        from kernels.cuda.model.rotation_a8 import residual_norm_rotate_a8
+        from kernels.cuda.model import e8p_q4, wemm_embed as wemm
         from kernels.cuda.operators.op07_gdn_ab import gdn_ab_tensorcore
         from kernels.cuda.operators.op09_gdn_gates import _compile_gates
-        from kernels.cuda.vision import encoder as ve
 
         w = self.w
         self.emit(
             "begin/prepare",
-            f"prepare-packed-{self.h}",
-            lambda: primitive(dec.prepare_decision_packed, self.capacity, self.h),
+            f"prepare-packed-bf16-{self.h}",
+            lambda: primitive(wemm.prepare_decision_packed_bf16, self.capacity, self.h),
             dict(Step="Step", Residual="R0"),
         )
         embed = "model.language_model.embed_tokens.weight"
@@ -860,27 +1349,49 @@ class Builder:
         for i, kind in enumerate(self.text["layer_types"]):
             p = f"model.language_model.layers.{i}"
             sec = f"layer{i}"
-            self.emit(
-                f"{sec}/norm_rotate",
-                f"norm-rotate-{self.h}",
-                lambda: primitive(
-                    residual_norm_rotate_a8,
-                    self.capacity,
-                    self.h,
-                    dynamic_rows=True,
-                    zero_centered=True,
-                ),
-                dict(
-                    X="Hidden",
-                    R="R0",
-                    W=w.immutable(p + ".input_layernorm.weight", cast="float16"),
-                    Y="Norm",
-                    RO="R1",
-                    Signs=self.signs[self.h],
-                    Q="A8",
-                    S="AS",
-                ),
-            )
+            if kind == "linear_attention":
+                self.emit(
+                    f"{sec}/norm_rotate",
+                    f"norm-rotate-bf16-{self.h}",
+                    lambda: primitive(
+                        wemm.residual_norm_rotate_a8_bf16,
+                        self.capacity,
+                        self.h,
+                        write_norm=True,
+                        zero_centered=True,
+                    ),
+                    dict(
+                        X="Hidden",
+                        R="R0",
+                        W=w.immutable(p + ".input_layernorm.weight", cast="float16"),
+                        Y="Norm",
+                        RO="R1",
+                        Signs=self.signs[self.h],
+                        Q="A8",
+                        S="AS",
+                    ),
+                )
+            else:
+                self.emit(
+                    f"{sec}/norm_rotate",
+                    f"norm-rotate-bf16-nonorm-{self.h}",
+                    lambda: primitive(
+                        wemm.residual_norm_rotate_a8_bf16,
+                        self.capacity,
+                        self.h,
+                        write_norm=False,
+                        zero_centered=True,
+                    ),
+                    dict(
+                        X="Hidden",
+                        R="R0",
+                        W=w.immutable(p + ".input_layernorm.weight", cast="float16"),
+                        RO="R1",
+                        Signs=self.signs[self.h],
+                        Q="A8",
+                        S="AS",
+                    ),
+                )
             if kind == "linear_attention":
                 base = p + ".linear_attn"
                 combined_qkv_z = w.combined_projection(
@@ -895,7 +1406,7 @@ class Builder:
                     "QKV",
                     split_n=self.qkv,
                     dest2="Zout",
-                    unpack_min_rows=2049 if i not in self.protected else 257,
+                    unpack_min_rows=768 if i not in self.protected else 129,
                 )
                 ab = w.combined(
                     f"L{i}_AB", [base + ".in_proj_a.weight", base + ".in_proj_b.weight"]
@@ -932,13 +1443,12 @@ class Builder:
                 conv_w = w.immutable(base + ".conv1d.weight", cast="float16", shape=[self.qkv, 4])
                 self.emit(
                     f"{sec}/conv",
-                    f"gdn-conv-packed-{self.hk}-{self.hv}-none",
+                    f"gdn-conv-fast-{self.hk}-{self.hv}",
                     lambda: primitive(
-                        dec.gdn_conv_prep_packed,
+                        wemm.gdn_conv_prep_fast,
                         key_heads=self.hk,
                         value_heads=self.hv,
                         tile_tokens=16,
-                        history_mode="none",
                     ),
                     dict(X="QKV", W=conv_w, Ranges="RowRanges", Q="Q", K="K", V="V"),
                 )
@@ -952,30 +1462,26 @@ class Builder:
                 )
                 self.emit(
                     f"{sec}/recurrent_prepare",
-                    f"gdn-wy-prepare-packed-{self.hk}-{self.hv}-c{GDN_CHUNK_C}",
+                    f"gdn-wy-prepare-tcopy-{self.hk}-{self.hv}-c{GDN_CHUNK_C}",
                     lambda: primitive(
-                        dec.gdn_chunk_prepare_packed,
+                        wemm.gdn_chunk_prepare_fast,
                         self.capacity,
                         HK=self.hk,
                         HV=self.hv,
                         C=GDN_CHUNK_C,
-                        dynamic_rows=True,
                     ),
                     dict(common, V="V", G="g", Beta="Beta", Ranges="RowRanges"),
                 )
                 self.emit(
                     f"{sec}/recurrent_chunk",
-                    f"gdn-wy-rec-packed-flat-{self.hk}-{self.hv}-c{GDN_CHUNK_C}-bv{GDN_CHUNK_BV}-zero",
+                    f"gdn-wy-rec-tcopy-{self.hk}-{self.hv}-c{GDN_CHUNK_C}-bv64",
                     lambda: primitive(
-                        dec.gdn_chunk_recurrent_packed,
+                        wemm.gdn_chunk_recurrent_inplace,
                         self.capacity,
                         HK=self.hk,
                         HV=self.hv,
                         C=GDN_CHUNK_C,
-                        BV=GDN_CHUNK_BV,
-                        max_sequences=MAX_SEQUENCES,
-                        state_mode="zero",
-                        dynamic_rows=True,
+                        BV=64,
                     ),
                     dict(common, Ranges="RowRanges", Out="Y"),
                 )
@@ -1006,7 +1512,35 @@ class Builder:
                         self.fullx,
                         self.h,
                         "FullX",
-                        unpack_min_rows=257,
+                        unpack_min_rows=129,
+                    )
+                    self.emit(
+                        f"{sec}/prepare_full",
+                        f"full-prepare-fast-{self.capacity}-{self.qh}-{self.kvh}-{self.dim}",
+                        lambda: primitive(
+                            wemm.full_prepare_mrope_fp16_fast,
+                            self.capacity,
+                            (11, 11, 10),
+                            max_position=self.capacity,
+                            query_heads=self.qh,
+                            kv_heads=self.kvh,
+                            dimension=self.dim,
+                            rotary_dim=64,
+                            gated=True,
+                            zero_centered=True,
+                            split_qkv=False,
+                        ),
+                        dict(
+                            X="FullX",
+                            WQ=w.immutable(base + ".q_norm.weight", cast="float16"),
+                            WK=w.immutable(base + ".k_norm.weight", cast="float16"),
+                            Cache="Rotary",
+                            MRope="MRopePositions",
+                            Q="FullQ",
+                            Gate="FullGate",
+                            K="FullK",
+                            V="FullV",
+                        ),
                     )
                 else:
                     self.projection(
@@ -1014,8 +1548,8 @@ class Builder:
                         base + ".q_proj.weight",
                         self.qproj,
                         self.h,
-                        "FullX",
-                        stride=self.fullx,
+                        "FullQRaw",
+                        unpack_min_rows=1025,
                     )
                     combined_kv = w.combined_projection(
                         base + ".kv_proj.weight",
@@ -1026,63 +1560,88 @@ class Builder:
                         combined_kv,
                         2 * self.kv_width,
                         self.h,
-                        self.fullx_kv_slice,
-                        stride=self.fullx,
+                        "FullKVRaw",
+                        unpack_min_rows=129,
                     )
-                self.emit(
-                    f"{sec}/prepare_full",
-                    f"full-prepare-{self.capacity}-{self.qh}-{self.kvh}-{self.dim}",
-                    lambda: primitive(
-                        dec.full_prepare_mrope_fp16,
-                        self.capacity,
-                        (11, 11, 10),
-                        max_position=self.capacity,
-                        query_heads=self.qh,
-                        kv_heads=self.kvh,
-                        dimension=self.dim,
-                        rotary_dim=64,
-                        gated=True,
-                        zero_centered=True,
-                    ),
-                    dict(
-                        X="FullX",
-                        WQ=w.immutable(base + ".q_norm.weight", cast="float16"),
-                        WK=w.immutable(base + ".k_norm.weight", cast="float16"),
-                        Cache="Rotary",
-                        MRope="MRopePositions",
-                        Q="FullQ",
-                        Gate="FullGate",
-                        K="FullK",
-                        V="FullV",
-                    ),
+                    self.emit(
+                        f"{sec}/prepare_full",
+                        f"full-prepare-fast-split-{self.capacity}-{self.qh}-{self.kvh}-{self.dim}",
+                        lambda: primitive(
+                            wemm.full_prepare_mrope_fp16_fast,
+                            self.capacity,
+                            (11, 11, 10),
+                            max_position=self.capacity,
+                            query_heads=self.qh,
+                            kv_heads=self.kvh,
+                            dimension=self.dim,
+                            rotary_dim=64,
+                            gated=True,
+                            zero_centered=True,
+                            split_qkv=True,
+                        ),
+                        dict(
+                            QIn="FullQRaw",
+                            KVIn="FullKVRaw",
+                            WQ=w.immutable(base + ".q_norm.weight", cast="float16"),
+                            WK=w.immutable(base + ".k_norm.weight", cast="float16"),
+                            Cache="Rotary",
+                            MRope="MRopePositions",
+                            Q="FullQ",
+                            Gate="FullGate",
+                            K="FullK",
+                            V="FullV",
+                        ),
+                    )
+                attn_bindings = dict(
+                    Q="FullQ",
+                    K="FullK",
+                    V="FullV",
+                    Ranges="RowRanges",
+                    Y="FullAtt",
                 )
                 self.emit(
                     f"{sec}/attention",
-                    f"full-att-seg-{self.qh}-{self.kvh}-{self.dim}-causalTrue-s1",
+                    f"full-att-gqa-{self.qh}-{self.kvh}-{self.dim}-b128x32-t256",
                     lambda: primitive(
-                        ve.attention,
-                        self.qh * self.dim,
-                        self.qh,
-                        bm=16,
+                        wemm.full_attention_gqa_packed,
+                        qh=self.qh,
+                        kvh=self.kvh,
+                        dim=self.dim,
+                        bm=128,
                         bn=32,
-                        kv_heads=self.kvh,
-                        causal=True,
-                        segmented=True,
-                        head_group=self.qh // self.kvh,
-                        stages=1,
-                        base2=True,
-                        full_row=True,
+                        threads=256,
                     ),
-                    dict(
-                        Q="FullQ",
-                        K="FullK",
-                        V="FullV",
-                        live_k="FullK",
-                        live_v="FullV",
-                        Length="RowRanges",
-                        Y="FullAtt",
-                    ),
+                    attn_bindings,
                 )
+                if 512 < self.capacity:
+                    self.emit(
+                        f"{sec}/attention/rows/1-512",
+                        f"full-att-gqa-{self.qh}-{self.kvh}-{self.dim}-b64x32-t128",
+                        lambda: primitive(
+                            wemm.full_attention_gqa_packed,
+                            qh=self.qh,
+                            kvh=self.kvh,
+                            dim=self.dim,
+                            bm=64,
+                            bn=32,
+                            threads=128,
+                        ),
+                        attn_bindings,
+                    )
+                    self.emit(
+                        f"{sec}/attention/rows/513-{self.capacity}",
+                        f"full-att-gqa-{self.qh}-{self.kvh}-{self.dim}-b128x32-t256",
+                        lambda: primitive(
+                            wemm.full_attention_gqa_packed,
+                            qh=self.qh,
+                            kvh=self.kvh,
+                            dim=self.dim,
+                            bm=128,
+                            bn=32,
+                            threads=256,
+                        ),
+                        attn_bindings,
+                    )
                 self.emit(
                     f"{sec}/gate_rotate_a8",
                     f"full-gate-rot-a8-{self.qh * self.dim}",
@@ -1104,45 +1663,45 @@ class Builder:
                 self.mixdim,
                 "Mix",
                 kind="w8",
-                unpack_min_rows=257,
+                unpack_min_rows=129,
             )
             self.emit(
                 f"{sec}/post_norm_rotate",
-                f"norm-rotate-{self.h}",
+                f"norm-rotate-bf16-nonorm-{self.h}",
                 lambda: primitive(
-                    residual_norm_rotate_a8,
+                    wemm.residual_norm_rotate_a8_bf16,
                     self.capacity,
                     self.h,
-                    dynamic_rows=True,
+                    write_norm=False,
                     zero_centered=True,
                 ),
                 dict(
                     X="Mix",
                     R="R1",
                     W=w.immutable(p + ".post_attention_layernorm.weight", cast="float16"),
-                    Y="Norm",
                     RO="R0",
                     Signs=self.signs[self.h],
                     Q="A8",
                     S="AS",
                 ),
             )
-            combined_mlp = w.combined_projection(
-                p + ".mlp.gate_up_proj.weight",
-                [p + ".mlp.gate_proj.weight", p + ".mlp.up_proj.weight"],
+            interleaved_mlp = self.interleaved_swiglu_projection(
+                p + ".mlp.gate_up_swiglu.weight",
+                p + ".mlp.gate_proj.weight",
+                p + ".mlp.up_proj.weight",
             )
-            self.projection(
+            self.swiglu_projection(
                 f"{sec}/gate_up",
-                combined_mlp,
-                2 * self.f,
+                interleaved_mlp,
+                self.f,
                 self.h,
                 "GateUp",
-                unpack_min_rows=2049 if i not in self.protected else 257,
+                unpack_min_rows=640,
             )
             self.emit(
                 f"{sec}/swiglu_rotate",
-                f"swiglu-rotate-smem-{self.f}",
-                lambda: primitive(dec.swiglu_rotate_a8, self.capacity, self.f, threads=256),
+                f"rotate-a8-fast-{self.f}",
+                lambda: primitive(wemm.vision_rotate_a8_fast, self.f, threads=256),
                 dict(X="GateUp", Signs=self.signs[self.f], Q="A8", S="AS"),
             )
             self.projection(
@@ -1151,7 +1710,7 @@ class Builder:
                 self.h,
                 self.f,
                 "Hidden",
-                unpack_min_rows=1281 if i not in self.protected else 257,
+                unpack_min_rows=768 if i not in self.protected else 129,
             )
             print(
                 "BOUND wemm_embed layer", i, kind, "w8" if i in self.protected else "q4", flush=True
@@ -1159,9 +1718,9 @@ class Builder:
 
         self.emit(
             "end/final_norm_l2",
-            f"last-norm-l2-fp32-packed-{self.capacity}-{self.h}-s{MAX_SEQUENCES}",
+            f"last-norm-l2-bf16-packed-{self.capacity}-{self.h}-s{MAX_SEQUENCES}",
             lambda: primitive(
-                wemm.last_norm_l2_fp32_packed,
+                wemm.last_norm_l2_bf16_packed,
                 self.capacity,
                 self.h,
                 max_sequences=MAX_SEQUENCES,

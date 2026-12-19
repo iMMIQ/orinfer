@@ -69,12 +69,7 @@ impl<S> LoadedEncoder<S> {
 }
 
 pub(crate) fn upload(e: &Executor, spec: &Spec, packet: &Packet) -> Result<()> {
-    let encode = |rows: &[[u32; 2]]| -> Vec<u8> {
-        rows.iter()
-            .flat_map(|r| r.iter().flat_map(|v| v.to_le_bytes()))
-            .collect()
-    };
-    e.upload_bytes(&spec.ranges, &encode(&packet.ranges))?;
-    e.upload_bytes(&spec.segments, &encode(&packet.segments))?;
+    e.upload_ids(&spec.ranges, packet.ranges.as_flattened())?;
+    e.upload_ids(&spec.segments, packet.segments.as_flattened())?;
     e.upload_ids(&spec.count, &[packet.segments.len() as u32])
 }

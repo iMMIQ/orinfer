@@ -34,6 +34,17 @@
         }
       }
     },
+    "wemm_embed": {
+      "release_variants": {
+        "wemm-embedding-2b": {
+          "hidden_size": 2048,
+          "intermediate_size": 6144,
+          "num_hidden_layers": 24,
+          "num_attention_heads": 8,
+          "num_key_value_heads": 2
+        }
+      }
+    },
     "qwen3_5": {
       "text_keys": [
         "hidden_size",

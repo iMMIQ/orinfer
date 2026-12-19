@@ -121,6 +121,89 @@ impl Codec {
         }
     }
 
+    fn prepare_one_wemm(
+        &self,
+        vision: &VisionSpec,
+        tok: &WemmTokens,
+        input: &Value,
+        local: bool,
+        prefetched: &HashMap<String, Result<Vec<u8>>>,
+    ) -> Result<(Prepared, usize)> {
+        let factor = vision.patch_size * vision.merge_size;
+        let max_pixels =
+            16_777_216usize.min(vision.max_patches * vision.patch_size * vision.patch_size);
+        let (text, sources) = if let Some(text) = input.as_str() {
+            (text, vec![])
+        } else {
+            if !input.is_object() {
+                return Err("Embedding input must be text or a text/images object".into());
+            }
+            let input = MultimodalInput::deserialize(input)
+                .map_err(|e| format!("Invalid multimodal embedding input: {e}"))?;
+            if input.images.len() > 8 {
+                return Err("Embedding images must be a list of at most eight URLs".into());
+            }
+            (input.text, input.images)
+        };
+        let trimmed = text.trim();
+        if text.len() > 4 * 1024 * 1024 || (trimmed.is_empty() && sources.is_empty()) {
+            return Err("Embedding input is empty or exceeds the text limit".into());
+        }
+        let mut images = Vec::with_capacity(sources.len());
+        let mut tokens = Vec::new();
+        let mut item_bytes = 0usize;
+        tokens.push(tok.im_start);
+        tokens.push(tok.user);
+        tokens.push(tok.newline);
+        for source in sources {
+            let owned;
+            let raw_bytes = match prefetched.get(source) {
+                Some(Ok(bytes)) => bytes.as_slice(),
+                Some(Err(err)) => return Err(err.clone()),
+                None => {
+                    owned = load_image(source, local)?;
+                    owned.as_slice()
+                }
+            };
+            let image = preprocess_qwen_embedding_image(raw_bytes, vision, factor, max_pixels)?;
+            let features = vision.feature_count(&image)?;
+            item_bytes += image.rgb.len();
+            if item_bytes > 256 * 1024 * 1024 {
+                return Err("Embedding batch exceeds the 256 MiB preparation budget".into());
+            }
+            tokens.push(vision.vision_start_token_id);
+            tokens.extend(std::iter::repeat_n(vision.image_token_id, features));
+            tokens.push(vision.vision_end_token_id);
+            images.push(image);
+        }
+        if !trimmed.is_empty() {
+            let safe_text = trimmed.replace("<|", "<\u{200c}|");
+            let encoded = self
+                .tokenizer
+                .encode(safe_text, false)
+                .map_err(|e| e.to_string())?;
+            tokens.extend_from_slice(encoded.get_ids());
+        }
+        tokens.push(tok.im_end);
+        tokens.push(tok.newline);
+        tokens.push(tok.embedding);
+        if tokens.is_empty() || tokens.len() > self.context {
+            return Err("Embedding input exceeds model context".into());
+        }
+        item_bytes += tokens.len() * 8;
+        if item_bytes > 256 * 1024 * 1024 {
+            return Err("Embedding batch exceeds the 256 MiB preparation budget".into());
+        }
+        Ok((
+            Prepared {
+                tokens,
+                images,
+                index: Vec::new(),
+            },
+            item_bytes,
+        ))
+    }
+
     fn prepare_batch_wemm(
         &self,
         vision: &VisionSpec,
@@ -129,74 +212,25 @@ impl Codec {
         local: bool,
         prefetched: &HashMap<String, Result<Vec<u8>>>,
     ) -> Result<Vec<Prepared>> {
-        let factor = vision.patch_size * vision.merge_size;
-        let max_pixels =
-            16_777_216usize.min(vision.max_patches * vision.patch_size * vision.patch_size);
-        let mut prepared = Vec::with_capacity(inputs.len());
+        let items: Vec<(Prepared, usize)> = if inputs.len() > 1 {
+            inputs
+                .par_iter()
+                .map(|input| self.prepare_one_wemm(vision, tok, input, local, prefetched))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            inputs
+                .iter()
+                .map(|input| self.prepare_one_wemm(vision, tok, input, local, prefetched))
+                .collect::<Result<Vec<_>>>()?
+        };
+        let mut prepared = Vec::with_capacity(items.len());
         let mut prepared_bytes = 0usize;
-        for input in inputs {
-            let (text, sources) = if let Some(text) = input.as_str() {
-                (text, vec![])
-            } else {
-                if !input.is_object() {
-                    return Err("Embedding input must be text or a text/images object".into());
-                }
-                let input = MultimodalInput::deserialize(input)
-                    .map_err(|e| format!("Invalid multimodal embedding input: {e}"))?;
-                if input.images.len() > 8 {
-                    return Err("Embedding images must be a list of at most eight URLs".into());
-                }
-                (input.text, input.images)
-            };
-            let trimmed = text.trim();
-            if text.len() > 4 * 1024 * 1024 || (trimmed.is_empty() && sources.is_empty()) {
-                return Err("Embedding input is empty or exceeds the text limit".into());
-            }
-            let mut images = Vec::with_capacity(sources.len());
-            let mut tokens = Vec::new();
-            tokens.push(tok.im_start);
-            tokens.push(tok.user);
-            tokens.push(tok.newline);
-            for source in sources {
-                let raw_bytes = match prefetched.get(source) {
-                    Some(Ok(bytes)) => bytes.as_slice(),
-                    Some(Err(err)) => return Err(err.clone()),
-                    None => &load_image(source, local)?,
-                };
-                let image = preprocess_qwen_embedding_image(raw_bytes, vision, factor, max_pixels)?;
-                let features = vision.feature_count(&image)?;
-                prepared_bytes += image.rgb.len();
-                if prepared_bytes > 256 * 1024 * 1024 {
-                    return Err("Embedding batch exceeds the 256 MiB preparation budget".into());
-                }
-                tokens.push(vision.vision_start_token_id);
-                tokens.extend(std::iter::repeat_n(vision.image_token_id, features));
-                tokens.push(vision.vision_end_token_id);
-                images.push(image);
-            }
-            if !trimmed.is_empty() {
-                let safe_text = trimmed.replace("<|", "<\u{200c}|");
-                let encoded = self
-                    .tokenizer
-                    .encode(safe_text, false)
-                    .map_err(|e| e.to_string())?;
-                tokens.extend_from_slice(encoded.get_ids());
-            }
-            tokens.push(tok.im_end);
-            tokens.push(tok.newline);
-            tokens.push(tok.embedding);
-            if tokens.is_empty() || tokens.len() > self.context {
-                return Err("Embedding input exceeds model context".into());
-            }
-            prepared_bytes += tokens.len() * 8;
+        for (item, item_bytes) in items {
+            prepared_bytes = prepared_bytes.saturating_add(item_bytes);
             if prepared_bytes > 256 * 1024 * 1024 {
                 return Err("Embedding batch exceeds the 256 MiB preparation budget".into());
             }
-            prepared.push(Prepared {
-                tokens,
-                images,
-                index: Vec::new(),
-            });
+            prepared.push(item);
         }
         Ok(prepared)
     }
@@ -336,15 +370,20 @@ fn preprocess_qwen_embedding_image(
         return Err("Empty embedding image".into());
     }
     let (target_h, target_w) = resize_shape(height, width, factor, max_pixels)?;
-    let resized = resize_rgb8_catmull_rom(
-        rgb.as_raw(),
-        rgb.width(),
-        rgb.height(),
-        target_w as u32,
-        target_h as u32,
-    );
+    let raw = if target_h == height && target_w == width {
+        rgb.into_raw()
+    } else {
+        resize_rgb8_catmull_rom(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            target_w as u32,
+            target_h as u32,
+        )
+        .into_raw()
+    };
     Ok(ImageInput {
-        rgb: resized.into_raw(),
+        rgb: raw,
         grid_height: target_h / v.patch_size,
         grid_width: target_w / v.patch_size,
         pixels: Vec::new(),

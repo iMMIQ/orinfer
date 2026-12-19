@@ -106,6 +106,17 @@ class CompiledPlanTests(unittest.TestCase):
         self.assertIn("wemm_embed/vision/layer0/qkv_rotate", vis_ops)
         self.assertNotIn("wemm_embed/vision/layer0/qkv_unpack", vis_ops)
 
+        batched_meta = dict(
+            metadata,
+            vision={"max_patches": 2048, "batch": {"alignment": 64, "ranges": "VR", "grids": "VG"}},
+        )
+        batched_plan = wemm_embed_plan(cfg, batched_meta, [])
+        bvis_ops = [op["name"] for op in batched_plan["programs"]["vision"]]
+        self.assertIn("wemm_embed/vision/layer0/norm1_rotate", bvis_ops)
+        self.assertIn("wemm_embed/vision/end/merger_res2_norm_rotate", bvis_ops)
+        self.assertNotIn("wemm_embed/vision/layer0/residual1", bvis_ops)
+        self.assertNotIn("wemm_embed/vision/layer0/rope", bvis_ops)
+
     def test_qwen_rows_plan_emits_programs_stages_kv_growth_and_refresh(self):
         config = {
             "model_type": "qwen3_5_text",

@@ -43,6 +43,16 @@ pub struct VisionPlan {
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct VisionBatchSpec {
+    /// Patch start alignment for packed multi-image packets (multiple of merge_size^2).
+    pub alignment: usize,
+    /// Per-patch `[start, end)` range of the owning image (`[max_patches, 2]`, i32).
+    pub ranges: String,
+    /// Per-patch `[grid_height, grid_width]` of the owning image (`[max_patches, 2]`, i32).
+    pub grids: String,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct VisionSpec {
     #[serde(default, skip_serializing_if = "ImageLayout::is_qwen")]
     pub layout: ImageLayout,
@@ -54,6 +64,8 @@ pub struct VisionSpec {
     /// Physical encoder K stride; logical image data retains patch_values().
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pixel_stride: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<VisionBatchSpec>,
     #[serde(default)]
     pub dtype: Precision,
     pub hidden: usize,
@@ -294,8 +306,20 @@ impl VisionSpec {
             &self.feature_index,
             &self.mrope_positions,
         ];
-        if names.into_iter().collect::<BTreeSet<_>>().len() != 7 {
+        let mut all_names: BTreeSet<&String> = names.into_iter().collect();
+        if all_names.len() != 7 {
             return Err("Vision control and feature buffers must not alias".into());
+        }
+        if let Some(batch) = &self.batch {
+            if batch.alignment == 0
+                || !batch.alignment.is_multiple_of(alignment)
+                || !self.max_patches.is_multiple_of(batch.alignment)
+            {
+                return Err("Invalid vision batch alignment".into());
+            }
+            if !all_names.insert(&batch.ranges) || !all_names.insert(&batch.grids) {
+                return Err("Vision batch control buffers must not alias".into());
+            }
         }
         let ids = [
             self.image_token_id,
@@ -368,6 +392,22 @@ impl VisionSpec {
                 || b.bytes()? != product(count, dtype.bytes())?
             {
                 return Err(format!("Invalid vision buffer {name}"));
+            }
+        }
+        if let Some(batch) = &self.batch {
+            let count = product(self.max_patches, 2)?;
+            for name in [&batch.ranges, &batch.grids] {
+                let b = m
+                    .buffers
+                    .iter()
+                    .find(|b| &b.name == name)
+                    .ok_or("Missing vision batch buffer")?;
+                if b.dtype != Dtype::I32
+                    || b.access == Access::Read
+                    || b.bytes()? != product(count, Dtype::I32.bytes())?
+                {
+                    return Err(format!("Invalid vision batch buffer {name}"));
+                }
             }
         }
         Ok(())

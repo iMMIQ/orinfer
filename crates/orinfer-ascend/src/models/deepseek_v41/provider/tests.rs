@@ -823,6 +823,7 @@ fn request_input_contract_rejects_empty_prompts_and_preserves_visual_images() {
         features: "features".into(),
         feature_index: "feature_index".into(),
         mrope_positions: "mrope".into(),
+        batch: None,
         plans: vec![crate::vision::VisionPlan {
             patches: 64,
             min_patches: 0,

@@ -468,9 +468,12 @@ def wemm_embed_plan(config: dict, metadata: dict, kernels: list[dict]) -> dict:
 
     vision_cfg = config["vision_config"]
     vis_quant = config.get("quantization_config", {}).get("vision") in ("e8p_q4", "w8-rotated")
-    programs["vision"] = _vision_program(
-        prefix, metadata, buf_names, vision_cfg["depth"], vis_quant, fused_bias=True
-    )
+    if metadata["vision"].get("batch"):
+        programs["vision"] = _wemm_fused_vision_program(prefix, vision_cfg["depth"])
+    else:
+        programs["vision"] = _vision_program(
+            prefix, metadata, buf_names, vision_cfg["depth"], vis_quant, fused_bias=True
+        )
     patches = metadata["vision"]["max_patches"]
     prog_caps["vision"] = patches
     capacity = max(chunk, patches)
@@ -505,6 +508,36 @@ def _buffer_row_stride(buf: dict) -> int:
     for dim in buf["shape"][1:]:
         prod *= dim
     return prod * _dtype_bytes(buf["dtype"])
+
+
+def _wemm_fused_vision_program(prefix: str, depth: int) -> list[dict]:
+    """Fused batched Vision program for WeMM-Embedding-2B S3 (residual+LN+rotate & QKV+RoPE fused)."""
+    ops = kernel_ops(f"{prefix}/vision/begin", ["patch", "position"])
+    for layer in range(depth):
+        norm_in = "norm1_rotate" if layer == 0 else "res2_norm1_rotate"
+        ops.extend(
+            kernel_ops(
+                f"{prefix}/vision/layer{layer}",
+                [
+                    norm_in,
+                    "qkv",
+                    "attention",
+                    "projection_rotate",
+                    "projection",
+                    "res1_norm2_rotate",
+                    "fc1",
+                    "fc2_rotate",
+                    "fc2",
+                ],
+            )
+        )
+    ops.extend(
+        kernel_ops(
+            f"{prefix}/vision/end",
+            ["merger_res2_norm_rotate", "merge1", "merge2_rotate", "merge2"],
+        )
+    )
+    return ops
 
 
 def _vision_program(
