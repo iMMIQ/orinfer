@@ -47,6 +47,12 @@ pub enum Admission {
     TooLarge,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reclaim<T> {
+    Ready(Vec<T>),
+    TooLarge,
+}
+
 impl<D: Resident, H: Resident> Tiered<D, H> {
     pub fn new(device_bytes: usize, host_bytes: usize) -> Self {
         Self {

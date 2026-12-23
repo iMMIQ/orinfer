@@ -611,6 +611,9 @@ impl Executor {
             })
             .collect()
     }
+    pub(crate) fn is_integrated(&self) -> bool {
+        self.session.integrated
+    }
     pub(crate) fn free_bytes(&self) -> Result<usize> {
         let (mut free, mut total) = (0, 0);
         // SAFETY: The worker owns the current context and both output scalars.

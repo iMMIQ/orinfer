@@ -122,16 +122,13 @@ impl Runtime {
     }
     pub(super) fn evict_host_for(&mut self, incoming: &Snapshot) -> Result<bool> {
         let started = Instant::now();
-        let mut victims = Vec::new();
-        while self.cache.host.admission(incoming, 0) == Admission::Reclaim {
-            let Some(snapshot) = self.cache.host.evict_one() else {
-                break;
-            };
-            victims.push(snapshot.id);
-        }
-        if victims.is_empty() {
+        let Reclaim::Ready(evicted) = self.cache.host.reclaim_for(incoming, 0) else {
+            return Ok(false);
+        };
+        if evicted.is_empty() {
             return Ok(false);
         }
+        let victims: Vec<u64> = evicted.into_iter().map(|s| s.id).collect();
         let count = victims.len();
         self.team.exchange(Command::Evict(victims))?;
         self.cache_reclamation.host += count;
@@ -271,10 +268,17 @@ impl Runtime {
         else {
             return Ok(false);
         };
-        let allow_offload = self.should_offload_entry(key);
         let entry = &self.cache.device.entries[&key];
+        let dominated_by_host = self
+            .cache
+            .host
+            .exact_matches(&entry.tokens, &entry.media)
+            .into_iter()
+            .any(|hid| !entry.logits_valid || self.cache.host.entries[&hid].logits_valid);
+        let allow_offload = !dominated_by_host && self.should_offload_entry(key);
         let id = entry.snapshot.id;
         let mut host_snapshot = None;
+        let mut deferred_host_evicts = Vec::new();
         if allow_offload {
             let banks = self.team.offload_allocations(id)?;
             let snapshot = Snapshot {
@@ -283,8 +287,32 @@ impl Runtime {
                 banks,
                 output: entry.snapshot.output.clone(),
             };
-            if self.cache.host.admission(&snapshot, 0) != Admission::TooLarge {
-                self.evict_host_for(&snapshot)?;
+            let evict_started = Instant::now();
+            if let Reclaim::Ready(evicted) = self.cache.host.reclaim_for(&snapshot, 0) {
+                let count = evicted.len();
+                let mut immediate = Vec::new();
+                for victim in evicted {
+                    if victim
+                        .banks
+                        .keys()
+                        .any(|bank_id| snapshot.banks.contains_key(bank_id))
+                    {
+                        deferred_host_evicts.push(victim.id);
+                    } else {
+                        immediate.push(victim.id);
+                    }
+                }
+                if !immediate.is_empty() {
+                    self.team.exchange(Command::Evict(immediate))?;
+                }
+                if count > 0 {
+                    self.cache_reclamation.host += count;
+                    self.health.host_prefix_evictions += count;
+                    self.health.host_evict_max_s = self
+                        .health
+                        .host_evict_max_s
+                        .max(evict_started.elapsed().as_secs_f64());
+                }
                 if self.cache.host.admission(&snapshot, 0) == Admission::Ready {
                     if self.team.try_offload(id)? {
                         host_snapshot = Some(snapshot);
@@ -295,7 +323,10 @@ impl Runtime {
             }
         }
         if host_snapshot.is_none() {
-            self.team.exchange(Command::Evict(vec![id]))?;
+            deferred_host_evicts.push(id);
+        }
+        if !deferred_host_evicts.is_empty() {
+            self.team.exchange(Command::Evict(deferred_host_evicts))?;
         }
         let entry = self
             .cache
@@ -303,6 +334,16 @@ impl Runtime {
             .remove(key)
             .ok_or("Missing device prefix")?;
         if let Some(snapshot) = host_snapshot {
+            let obsolete: Vec<_> = self
+                .cache
+                .host
+                .exact_matches(&entry.tokens, &entry.media)
+                .into_iter()
+                .filter_map(|old| self.cache.host.remove(old).map(|e| e.snapshot.id))
+                .collect();
+            if !obsolete.is_empty() {
+                self.team.defer_evict_many(obsolete);
+            }
             let (mut entry, _) = entry.replace_snapshot(snapshot);
             let mut allocations = BTreeMap::new();
             entry.snapshot.allocations(&mut allocations);
@@ -509,5 +550,48 @@ mod tests {
             next_pressure_offload_at(now, std::time::Duration::from_secs(1)).duration_since(now),
             std::time::Duration::from_secs(10)
         );
+    }
+    #[test]
+    fn host_reclaim_preserves_shared_bank_parent_in_even_key_space() {
+        let mut cache = Tiered::<Snapshot, Snapshot>::new(100, 100);
+        let parent = cache.host.insert(Entry::new(
+            (0..256).collect(),
+            Media::default(),
+            Snapshot {
+                id: 1,
+                banks: [(10, 80)].into(),
+                output: None,
+                host_overhead: 1,
+            },
+            81,
+            0,
+            false,
+        ));
+        let unrelated = cache.host.insert(Entry::new(
+            (1000..1256).collect(),
+            Media::default(),
+            Snapshot {
+                id: 2,
+                banks: [(20, 18)].into(),
+                output: None,
+                host_overhead: 1,
+            },
+            19,
+            0,
+            false,
+        ));
+        let incoming = Snapshot {
+            id: 3,
+            banks: [(10, 80), (11, 10)].into(),
+            output: None,
+            host_overhead: 1,
+        };
+        let Reclaim::Ready(evicted) = cache.host.reclaim_for(&incoming, 0) else {
+            panic!("expected Ready");
+        };
+        assert_eq!(evicted.iter().map(|s| s.id).collect::<Vec<_>>(), vec![2]);
+        assert!(cache.host.entries.contains_key(&parent));
+        assert!(!cache.host.entries.contains_key(&unrelated));
+        assert_eq!(cache.host.admission(&incoming, 0), Admission::Ready);
     }
 }

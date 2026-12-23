@@ -336,6 +336,16 @@ impl Executor {
             if [major, minor] != [8, 7] {
                 return Err("Model requires SM87".into());
             }
+            let mut integrated = 0;
+            check(
+                sys::cuDeviceGetAttribute(
+                    &mut integrated,
+                    sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_INTEGRATED,
+                    s.device,
+                ),
+                "integrated device",
+            )?;
+            s.integrated = integrated != 0;
             check(
                 sys::cuDeviceGetName(name.as_mut_ptr().cast(), 256, s.device),
                 "device name",

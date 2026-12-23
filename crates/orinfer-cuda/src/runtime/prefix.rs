@@ -469,7 +469,9 @@ impl ModelRuntime {
             // cuMemAlloc slabs are reused in-place without nvmap free+alloc.
             let mut recycled = Vec::new();
             while admission != Admission::Ready {
-                if !(allow_evict && self.evict_prefix_deferred(Some(context), &mut recycled)?) {
+                if !(allow_evict
+                    && self.evict_prefix_deferred(Some(context), true, &mut recycled)?)
+                {
                     drop(recycled);
                     let _ = self.execution.collect_snapshots();
                     return Err("Prefix budget planning failure".into());
@@ -480,7 +482,9 @@ impl ModelRuntime {
                 if let Some(s) = self.execution.snapshot_recycling(&plan, &mut recycled)? {
                     break Some(s);
                 }
-                if !(allow_evict && self.evict_prefix_deferred(Some(context), &mut recycled)?) {
+                if !(allow_evict
+                    && self.evict_prefix_deferred(Some(context), true, &mut recycled)?)
+                {
                     break None;
                 }
             };
@@ -556,29 +560,52 @@ impl ModelRuntime {
         self.update_prefix_usage(context);
         Ok(())
     }
+    fn active_device_lineage(&self) -> std::collections::HashSet<u64> {
+        let mut active = std::collections::HashSet::new();
+        for request in self.reserved_requests.values() {
+            if let Some(id) = request.prompt_prefix {
+                self.prefix_cache.device.ancestor_ids(id, &mut active);
+            }
+        }
+        active
+    }
+    fn host_dominates(
+        &self,
+        tokens: &[u32],
+        media: &Media,
+        logits_valid: bool,
+        mtp_warmed: bool,
+    ) -> bool {
+        host_cache_dominates(
+            &self.prefix_cache.host,
+            tokens,
+            media,
+            logits_valid,
+            mtp_warmed,
+        )
+    }
     fn reserve_host_prefix(
         &mut self,
         banks: BTreeMap<u64, usize>,
         extra: usize,
         metadata: usize,
-        context: &mut Context,
-    ) -> bool {
+        context: Option<&mut Context>,
+    ) -> Option<Vec<std::rc::Rc<crate::backend::kv::host::HostBank>>> {
+        let extra = extra.checked_add(metadata)?;
         let plan = crate::backend::kv::host::Budget(banks);
-        let Some(extra) = extra.checked_add(metadata) else {
-            return false;
+        let evicted = match self.prefix_cache.host.reclaim_for(&plan, extra) {
+            crate::prefix::Reclaim::Ready(evicted) => evicted,
+            crate::prefix::Reclaim::TooLarge => return None,
         };
-        loop {
-            match self.prefix_cache.host.admission(&plan, extra) {
-                crate::prefix::Admission::Ready => return true,
-                crate::prefix::Admission::TooLarge => return false,
-                crate::prefix::Admission::Reclaim => {
-                    if self.prefix_cache.host.evict_one().is_none() {
-                        return false;
-                    }
-                    context.statistics.host_evictions += 1;
-                }
+        let count = evicted.len();
+        if count > 0 {
+            if let Some(ctx) = context {
+                ctx.statistics.host_evictions += count;
+            } else {
+                self.cache_reclamation.host += count;
             }
         }
+        Some(retain_shared_host_banks(evicted, &plan.0))
     }
     fn host_metadata(tokens: usize, banks: usize) -> Result<usize> {
         tokens
@@ -614,12 +641,15 @@ impl ModelRuntime {
         let banks = plan.host_banks();
         let metadata =
             Self::host_metadata(input.len(), banks.len().max(self.manifest.buffers.len()))?;
-        if !self.reserve_host_prefix(banks, plan.new_bytes, metadata, context) {
+        let Some(retained) =
+            self.reserve_host_prefix(banks, plan.new_bytes, metadata, Some(context))
+        else {
             return Ok(());
-        }
+        };
         let mut snapshot = self
             .execution
             .host_snapshot(&plan, &mut self.host_kv_pool)?;
+        drop(retained);
         snapshot.metadata_bytes = metadata;
         let bytes = snapshot.bytes;
         self.remove_host_endpoint(input, media);
@@ -633,61 +663,85 @@ impl ModelRuntime {
         Ok(())
     }
     fn remove_host_endpoint(&mut self, input: &[u32], media: &Media) {
-        let ids: Vec<_> = self
-            .prefix_cache
-            .host
-            .entries
-            .iter()
-            .filter(|(_, e)| {
-                e.tokens == input && e.media.common_tokens(media, input.len()) == input.len()
-            })
-            .map(|(&id, _)| id)
-            .collect();
-        for id in ids {
+        for id in self.prefix_cache.host.exact_matches(input, media) {
             self.prefix_cache.host.remove(id);
         }
     }
     pub(super) fn evict_prefix(&mut self, context: Option<&mut Context>) -> Result<bool> {
         let mut recycled = Vec::new();
-        let evicted = self.evict_prefix_deferred(context, &mut recycled)?;
+        let evicted = self.evict_prefix_deferred(context, true, &mut recycled)?;
         for source in recycled {
             self.execution.release_snapshot(source)?;
         }
         Ok(evicted)
     }
+    pub(super) fn evict_prefix_for_pressure(&mut self, allow_offload: bool) -> Result<bool> {
+        let mut recycled = Vec::new();
+        let evicted = self.evict_prefix_deferred(None, allow_offload, &mut recycled)?;
+        for source in recycled {
+            self.execution.release_snapshot(source)?;
+        }
+        Ok(evicted)
+    }
+    pub(super) fn evict_host_one_for_pressure(&mut self) -> bool {
+        if self.prefix_cache.host.evict_one().is_some() {
+            self.cache_reclamation.host += 1;
+            true
+        } else {
+            false
+        }
+    }
+    pub(super) fn clear_prefix_cache(&mut self) -> Result<()> {
+        for snapshot in self.prefix_cache.device.clear() {
+            self.execution.release_snapshot(snapshot)?;
+        }
+        let _ = self.prefix_cache.host.clear();
+        self.cache_reclamation = Default::default();
+        self.execution.collect_snapshots()
+    }
     fn evict_prefix_deferred(
         &mut self,
-        context: Option<&mut Context>,
+        mut context: Option<&mut Context>,
+        allow_offload: bool,
         recycled: &mut Vec<crate::backend::snapshot::Snapshot>,
     ) -> Result<bool> {
+        let active = self.active_device_lineage();
         let Some(id) = (if context.is_some() {
-            self.prefix_cache.device.victim_for_capture(|id| {
-                self.reserved_requests
-                    .values()
-                    .any(|request| request.prompt_prefix == Some(id))
-            })
+            self.prefix_cache
+                .device
+                .victim_for_capture(|id| active.contains(&id))
         } else {
-            self.prefix_cache.device.victim_except(None)
+            self.prefix_cache
+                .device
+                .victim_except_with_active(None, |id| active.contains(&id))
         }) else {
             return Ok(false);
         };
-        let mut local = Context::default();
-        let context = context.unwrap_or(&mut local);
         let mut host_snapshot = None;
-        if self.prefix_cache.host.budget > 0 {
+        if allow_offload && self.prefix_cache.host.budget > 0 {
             let entry = &self.prefix_cache.device.entries[&id];
-            let banks = entry.snapshot.host_banks();
-            let metadata = Self::host_metadata(
-                entry.tokens.len(),
-                banks.len().max(self.manifest.buffers.len()),
-            )?;
-            if self.reserve_host_prefix(banks, 0, metadata, context) {
-                let entry = &self.prefix_cache.device.entries[&id];
-                let mut snapshot = self
-                    .execution
-                    .offload_snapshot(&entry.snapshot, &mut self.host_kv_pool)?;
-                snapshot.metadata_bytes = metadata;
-                host_snapshot = Some(snapshot);
+            if !self.host_dominates(
+                &entry.tokens,
+                &entry.media,
+                entry.logits_valid,
+                entry.mtp_warmed,
+            ) {
+                let banks = entry.snapshot.host_banks();
+                let metadata = Self::host_metadata(
+                    entry.tokens.len(),
+                    banks.len().max(self.manifest.buffers.len()),
+                )?;
+                if let Some(retained) =
+                    self.reserve_host_prefix(banks, 0, metadata, context.as_deref_mut())
+                {
+                    let entry = &self.prefix_cache.device.entries[&id];
+                    let mut snapshot = self
+                        .execution
+                        .offload_snapshot(&entry.snapshot, &mut self.host_kv_pool)?;
+                    drop(retained);
+                    snapshot.metadata_bytes = metadata;
+                    host_snapshot = Some(snapshot);
+                }
             }
         }
         // Keep the device endpoint indexed until the CPU copy is complete.
@@ -700,16 +754,24 @@ impl ModelRuntime {
             self.remove_host_endpoint(&entry.tokens, &entry.media);
             let (entry, source) = entry.replace_snapshot(snapshot);
             self.prefix_cache.host.insert(entry);
-            context.statistics.host_stores += 1;
+            if let Some(ctx) = context.as_deref_mut() {
+                ctx.statistics.host_stores += 1;
+            } else {
+                self.cache_reclamation.demotions += 1;
+            }
             source
         } else {
             entry.snapshot
         };
         recycled.push(source);
-        context.statistics.evictions += 1;
+        if let Some(ctx) = context {
+            ctx.statistics.evictions += 1;
+        } else {
+            self.cache_reclamation.device += 1;
+        }
         Ok(true)
     }
-    fn update_prefix_usage(&self, context: &mut Context) {
+    pub(super) fn update_prefix_usage(&self, context: &mut Context) {
         self.prefix_cache
             .update_statistics(1, &mut context.statistics);
     }
@@ -763,9 +825,229 @@ impl ModelRuntime {
     }
 }
 
+fn host_cache_dominates(
+    host: &crate::prefix::Cache<crate::backend::kv::host::HostSnapshot>,
+    tokens: &[u32],
+    media: &Media,
+    logits_valid: bool,
+    mtp_warmed: bool,
+) -> bool {
+    host.exact_matches(tokens, media).into_iter().any(|id| {
+        let e = &host.entries[&id];
+        (!logits_valid || e.logits_valid) && (!mtp_warmed || e.mtp_warmed)
+    })
+}
+
+/// Release unrelated evicted CPU banks immediately while keeping any evicted
+/// bank shared with `incoming_banks` alive in HostPool until DMA finishes.
+fn retain_shared_host_banks(
+    evicted: Vec<crate::backend::kv::host::HostSnapshot>,
+    incoming_banks: &BTreeMap<u64, usize>,
+) -> Vec<std::rc::Rc<crate::backend::kv::host::HostBank>> {
+    let mut retained = Vec::new();
+    for snapshot in evicted {
+        for piece in snapshot.state.into_iter().chain(snapshot.kv) {
+            if piece
+                .data
+                .bank
+                .descriptor()
+                .is_some_and(|d| incoming_banks.contains_key(&d.id))
+            {
+                retained.push(piece.data.bank);
+            }
+        }
+    }
+    retained
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::requests::{PressureReclaim, max_reclaimable_free, next_pressure_reclaim};
+
+    #[test]
+    fn pressure_reclaim_avoids_offload_under_unified_or_host_memory_pressure() {
+        // Unified memory (Jetson Orin): both caches free physical RAM; host
+        // tier is reclaimed first, then device tier without offloading.
+        assert_eq!(max_reclaimable_free(400, 400, 200, 300, true), 900);
+        assert_eq!(
+            next_pressure_reclaim(400, 400, 700, 3, 2, true),
+            Some(PressureReclaim::HostOnly)
+        );
+        assert_eq!(
+            next_pressure_reclaim(400, 400, 700, 3, 0, true),
+            Some(PressureReclaim::DeviceNoOffload)
+        );
+        assert_eq!(next_pressure_reclaim(400, 400, 700, 0, 0, true), None);
+
+        // Discrete GPU: host pressure only reclaims host cache and never
+        // discards VRAM; VRAM pressure offloads only when host has headroom.
+        assert_eq!(max_reclaimable_free(400, 1000, 200, 300, false), 600);
+        assert_eq!(max_reclaimable_free(1000, 400, 200, 300, false), 700);
+        assert_eq!(
+            next_pressure_reclaim(1000, 400, 700, 3, 2, false),
+            Some(PressureReclaim::HostOnly)
+        );
+        assert_eq!(next_pressure_reclaim(1000, 400, 700, 3, 0, false), None);
+        assert_eq!(
+            next_pressure_reclaim(400, 1000, 700, 3, 2, false),
+            Some(PressureReclaim::DeviceWithOffload)
+        );
+        assert_eq!(
+            next_pressure_reclaim(400, 700, 700, 3, 2, false),
+            Some(PressureReclaim::DeviceNoOffload)
+        );
+        assert_eq!(next_pressure_reclaim(400, 1000, 700, 0, 2, false), None);
+    }
+
+    #[test]
+    fn host_dominates_prevents_downgrading_complete_host_endpoint() {
+        let owner = orinfer_model_sdk::device::DeviceOwner::new(
+            orinfer_model_sdk::device::Backend::Cuda,
+            0,
+        );
+        let mut host = crate::prefix::Cache::new(1024);
+        let snap = crate::backend::kv::host::HostSnapshot {
+            owner,
+            state: vec![],
+            kv: vec![],
+            bytes: 0,
+            metadata_id: 2,
+            metadata_bytes: 16,
+        };
+        host.insert(
+            Entry::new(vec![1, 2, 3], Media::default(), snap, 0, 2, true).with_mtp_warmed(true),
+        );
+        assert!(host_cache_dominates(
+            &host,
+            &[1, 2, 3],
+            &Media::default(),
+            false,
+            false
+        ));
+        assert!(host_cache_dominates(
+            &host,
+            &[1, 2, 3],
+            &Media::default(),
+            true,
+            true
+        ));
+        assert!(!host_cache_dominates(
+            &host,
+            &[1, 2, 4],
+            &Media::default(),
+            false,
+            false
+        ));
+
+        let mut weak_host = crate::prefix::Cache::new(1024);
+        let weak_snap = crate::backend::kv::host::HostSnapshot {
+            owner,
+            state: vec![],
+            kv: vec![],
+            bytes: 0,
+            metadata_id: 4,
+            metadata_bytes: 16,
+        };
+        weak_host.insert(
+            Entry::new(vec![1, 2, 3], Media::default(), weak_snap, 0, 2, false)
+                .with_mtp_warmed(false),
+        );
+        assert!(!host_cache_dominates(
+            &weak_host,
+            &[1, 2, 3],
+            &Media::default(),
+            true,
+            false
+        ));
+        assert!(!host_cache_dominates(
+            &weak_host,
+            &[1, 2, 3],
+            &Media::default(),
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn retained_shared_host_banks_avoid_redownload_after_fallback_eviction() {
+        let owner = orinfer_model_sdk::device::DeviceOwner::new(
+            orinfer_model_sdk::device::Backend::Cuda,
+            0,
+        );
+        let mut pool = crate::backend::kv::host::HostPool::default();
+        let shared_alloc = std::rc::Rc::new(crate::backend::snapshot::Allocation {
+            owner,
+            id: 20,
+            address: 0,
+            bytes: 64,
+            used: 64,
+            handle: Some(1),
+            native: None,
+        });
+        let private_alloc = std::rc::Rc::new(crate::backend::snapshot::Allocation {
+            owner,
+            id: 22,
+            address: 0,
+            bytes: 32,
+            used: 32,
+            handle: None,
+            native: None,
+        });
+        let snap = pool
+            .capture(
+                &crate::backend::snapshot::Snapshot {
+                    owner,
+                    bytes: 96,
+                    state: vec![crate::backend::snapshot::Piece {
+                        allocation: private_alloc,
+                        name: "state".into(),
+                        range: Range {
+                            offset: 0,
+                            bytes: 32,
+                        },
+                        source: 0,
+                    }],
+                    kv: vec![crate::backend::snapshot::Piece {
+                        allocation: shared_alloc,
+                        name: "kv".into(),
+                        range: Range {
+                            offset: 0,
+                            bytes: 64,
+                        },
+                        source: 0,
+                    }],
+                },
+                |regions, output| {
+                    for (_, _, dest, bytes) in regions {
+                        output[*dest..dest + bytes].fill(7);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let shared_bank_ptr = std::rc::Rc::clone(&snap.kv[0].data.bank);
+        let private_bank_weak = std::rc::Rc::downgrade(&snap.state[0].data.bank);
+
+        let incoming_banks = BTreeMap::from([(20u64, 64usize)]);
+        let retained = retain_shared_host_banks(vec![snap], &incoming_banks);
+        assert_eq!(retained.len(), 1);
+        assert!(
+            private_bank_weak.upgrade().is_none(),
+            "unrelated bank must be released immediately"
+        );
+        // Re-requesting bank 20 from HostPool hits the already-valid CPU bank.
+        let reused = pool.bank(20, 64).unwrap();
+        assert!(std::rc::Rc::ptr_eq(&reused, &shared_bank_ptr));
+        assert!(
+            reused
+                .missing_regions(vec![(0u8, 0, 0, 64)])
+                .unwrap()
+                .regions
+                .is_empty()
+        );
+        drop(retained);
+    }
 
     #[test]
     fn costly_checkpoints_leave_room_for_other_requests() {

@@ -179,9 +179,9 @@ impl ModelRuntime {
             }
             let _ = self.reap_abandoned();
         }
-        // Evict any warmup checkpoints so serving starts with an empty prefix cache.
-        while self.evict_prefix(None).unwrap_or(false) {}
-        self.execution.collect_snapshots()?;
+        // Clear any warmup checkpoints across both tiers so serving starts
+        // with an empty prefix cache without offloading dummy data to host.
+        self.clear_prefix_cache()?;
         self.scheduler_statistics = Default::default();
         self.execution.reset_batch_statistics();
         self.prefix_statistics = Default::default();
@@ -524,28 +524,64 @@ impl ModelRuntime {
             fixed = self.execution.additional_state_bytes(&limits)?;
             needed = needed_bytes(fixed, prospective)?;
         }
-        if self
-            .admission_free_bytes()?
-            .saturating_add(self.prefix_cache.device.bytes)
-            < needed
+        let gpu_free = self.execution.free_bytes()?;
+        let host_free = scheduler::usable_host_bytes()?;
+        let integrated = self.execution.is_integrated();
+        if max_reclaimable_free(
+            gpu_free,
+            host_free,
+            self.prefix_cache.device.bytes,
+            self.prefix_cache.host.bytes,
+            integrated,
+        ) < needed
         {
             // Releasing every cache entry still cannot satisfy the outstanding
             // reservations. Keep useful prefixes until active work completes.
             return self.defer_memory_admission(needed, fixed, prospective, future, workspace);
         }
-        struct PrefixAdmissionPressure<'a>(&'a mut ModelRuntime);
+        struct PrefixAdmissionPressure<'a> {
+            runtime: &'a mut ModelRuntime,
+            needed: usize,
+            integrated: bool,
+        }
         impl crate::backend::pressure::Pressure<usize> for PrefixAdmissionPressure<'_> {
             fn fits(&mut self, requirement: usize) -> Result<bool> {
-                Ok(self.0.admission_free_bytes()? >= requirement)
+                Ok(self.runtime.admission_free_bytes()? >= requirement)
             }
             fn evict_prefix(&mut self) -> Result<bool> {
-                self.0.evict_prefix(None)
+                let gpu_free = self.runtime.execution.free_bytes()?;
+                let host_free = scheduler::usable_host_bytes()?;
+                let action = next_pressure_reclaim(
+                    gpu_free,
+                    host_free,
+                    self.needed,
+                    self.runtime.prefix_cache.device.entries.len(),
+                    self.runtime.prefix_cache.host.entries.len(),
+                    self.integrated,
+                );
+                match action {
+                    Some(PressureReclaim::HostOnly) => {
+                        Ok(self.runtime.evict_host_one_for_pressure())
+                    }
+                    Some(PressureReclaim::DeviceNoOffload) => {
+                        self.runtime.evict_prefix_for_pressure(false)
+                    }
+                    Some(PressureReclaim::DeviceWithOffload) => {
+                        self.runtime.evict_prefix_for_pressure(true)
+                    }
+                    None => Ok(false),
+                }
             }
             fn evict_program(&mut self) -> Result<bool> {
                 Ok(false)
             }
         }
-        if !crate::backend::pressure::ensure_budget(&mut PrefixAdmissionPressure(self), needed)? {
+        let mut pressure = PrefixAdmissionPressure {
+            runtime: self,
+            needed,
+            integrated,
+        };
+        if !crate::backend::pressure::ensure_budget(&mut pressure, needed)? {
             return self.defer_memory_admission(needed, fixed, prospective, future, workspace);
         }
         self.trim_request_cache(options, fixed + prospective, context, sampling)?;
@@ -692,15 +728,17 @@ impl ModelRuntime {
             )?)
             .ok_or("Future workspace budget overflow")?;
         let free = self.admission_free_bytes()?;
-        let available = free
-            .saturating_sub(future)
-            .saturating_sub(additional)
-            .saturating_sub(options.memory_reserve_bytes);
+        let reserve_floor = future
+            .saturating_add(additional)
+            .saturating_add(options.memory_reserve_bytes);
+        let available = free.saturating_sub(reserve_floor);
         self.prefix_cache.device.budget = self
             .prefix_cache_limit
             .min(self.prefix_cache.device.bytes.saturating_add(available));
+        let allow_offload =
+            !self.execution.is_integrated() && scheduler::usable_host_bytes()? > reserve_floor;
         while self.prefix_cache.device.bytes > self.prefix_cache.device.budget {
-            if !self.evict_prefix(None)? {
+            if !self.evict_prefix_for_pressure(allow_offload)? {
                 break;
             }
         }
@@ -2757,6 +2795,65 @@ impl ModelRuntime {
         }
         req.released = true;
         self.execution.collect_snapshots()?;
+        self.cache_reclamation
+            .drain_into(&mut req.prefix.statistics);
+        self.update_prefix_usage(&mut req.prefix);
         stored
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PressureReclaim {
+    HostOnly,
+    DeviceNoOffload,
+    DeviceWithOffload,
+}
+
+pub(super) fn max_reclaimable_free(
+    gpu_free: usize,
+    host_free: usize,
+    device_cache_bytes: usize,
+    host_cache_bytes: usize,
+    integrated: bool,
+) -> usize {
+    if integrated {
+        gpu_free
+            .min(host_free)
+            .saturating_add(device_cache_bytes)
+            .saturating_add(host_cache_bytes)
+    } else {
+        gpu_free
+            .saturating_add(device_cache_bytes)
+            .min(host_free.saturating_add(host_cache_bytes))
+    }
+}
+
+pub(super) fn next_pressure_reclaim(
+    gpu_free: usize,
+    host_free: usize,
+    needed: usize,
+    device_entries: usize,
+    host_entries: usize,
+    integrated: bool,
+) -> Option<PressureReclaim> {
+    if integrated {
+        if host_entries > 0 {
+            return Some(PressureReclaim::HostOnly);
+        }
+        if device_entries > 0 {
+            return Some(PressureReclaim::DeviceNoOffload);
+        }
+        return None;
+    }
+    if host_free < needed {
+        return (host_entries > 0).then_some(PressureReclaim::HostOnly);
+    }
+    if gpu_free < needed && device_entries > 0 {
+        return Some(if host_free > needed {
+            PressureReclaim::DeviceWithOffload
+        } else {
+            PressureReclaim::DeviceNoOffload
+        });
+    }
+    None
 }

@@ -308,3 +308,236 @@ fn active_lineage_eviction_protects_ancestors_without_penalizing_fresh_checkpoin
     assert!(!lineage.contains(&victim));
     assert_ne!(victim, fresh_ckpt);
 }
+
+#[test]
+fn shared_bank_entries_do_not_hide_resident_bytes_from_eviction() {
+    let mb = 1usize << 20;
+    let kb = 1usize << 10;
+    let mut c = Cache::new(256 * mb);
+    let prefix_8k: Vec<u32> = (0..8192).collect();
+    let prefix_12k: Vec<u32> = (0..12288).collect();
+    let hot_16k: Vec<u32> = (100_000..116_384).collect();
+
+    // Two stale entries share a 64 MiB bank with tiny exclusive metadata.
+    let stale_parent = c.insert(entry(&prefix_8k, &[(1, 64 * mb), (2, 256 * kb)], true));
+    let stale_child = c.insert(entry(&prefix_12k, &[(1, 64 * mb), (3, 256 * kb)], true));
+    // Age the stale pair.
+    for i in 0..20u32 {
+        let tmp = c.insert(entry(&[900_000 + i], &[(1000 + u64::from(i), kb)], true));
+        c.remove(tmp);
+    }
+    // Insert a fresh, hit standalone prompt holding its own 64 MiB bank.
+    let hot = c.insert(entry(&hot_16k, &[(4, 64 * mb)], true));
+    c.touch(hot);
+    c.touch(hot);
+
+    assert_eq!(c.victim_except(None), Some(stale_child));
+    c.remove(stale_child);
+    assert_eq!(c.victim_except(None), Some(stale_parent));
+    c.remove(stale_parent);
+    assert!(c.entries.contains_key(&hot));
+
+    // Extreme case: two stale entries with zero unique bytes (all banks shared)
+    // must still be evicted before a fresh hot standalone entry.
+    let mut c2 = Cache::new(256 * mb);
+    let z1 = c2.insert(entry(&[1, 2, 3, 4], &[(1, 64 * mb)], true));
+    let z2 = c2.insert(entry(&[1, 2, 3, 4, 5, 6], &[(1, 64 * mb)], true));
+    let fresh_hot = c2.insert(entry(&[9, 8, 7, 6, 5, 4, 3, 2], &[(2, 64 * mb)], true));
+    c2.touch(fresh_hot);
+    let v1 = c2.victim_except(None).unwrap();
+    assert!(
+        v1 == z1 || v1 == z2,
+        "evicted hot entry instead of stale shared pair"
+    );
+    c2.remove(v1);
+    let v2 = c2.victim_except(None).unwrap();
+    assert_ne!(v2, fresh_hot);
+}
+
+#[test]
+fn reclaim_for_preserves_parent_sharing_incoming_banks_and_avoids_over_eviction() {
+    let mb = 1usize << 20;
+    let mut c = Cache::new(100 * mb);
+    let parent_tokens: Vec<u32> = (0..4096).collect();
+    let other_tokens: Vec<u32> = (10_000..14_096).collect();
+
+    // Parent pins 80 MiB shared bank + 1 MiB metadata; unrelated entry holds 19 MiB.
+    let parent = c.insert(entry(&parent_tokens, &[(10, 80 * mb), (11, mb)], true));
+    let other = c.insert(entry(&other_tokens, &[(20, 19 * mb)], true));
+
+    // Incoming child reuses bank 10 (80 MiB) and adds 10 MiB tail + 1 MiB metadata.
+    let incoming = Blocks(vec![(10, 80 * mb), (12, 10 * mb)]);
+    let Reclaim::Ready(evicted) = c.reclaim_for(&incoming, mb) else {
+        panic!("expected Ready");
+    };
+    assert_eq!(evicted.len(), 1);
+    assert!(!c.entries.contains_key(&other));
+    assert!(c.entries.contains_key(&parent));
+    assert_eq!(c.admission(&incoming, mb), Admission::Ready);
+}
+
+#[test]
+fn reclaim_for_never_evicts_no_progress_entries_when_reclaimable_entries_exist() {
+    let mb = 1usize << 20;
+    let mut c = Cache::new(100 * mb);
+    // Pure subset of incoming banks (0 net bytes reclaimable).
+    let pure = c.insert(entry(&[1, 2], &[(10, 60 * mb)], true));
+    // Shares bank 20 with incoming, but also holds 20 MiB reclaimable bank 21.
+    let mixed = c.insert(entry(&[3, 4], &[(20, 20 * mb), (21, 20 * mb)], true));
+
+    let incoming = Blocks(vec![(10, 60 * mb), (20, 20 * mb), (30, 15 * mb)]);
+    let Reclaim::Ready(evicted) = c.reclaim_for(&incoming, 0) else {
+        panic!("expected Ready");
+    };
+    assert_eq!(evicted.len(), 1);
+    assert!(!c.entries.contains_key(&mixed));
+    assert!(c.entries.contains_key(&pure));
+    assert_eq!(c.admission(&incoming, 0), Admission::Ready);
+}
+
+#[test]
+fn reclaim_for_protects_last_holder_after_shared_bank_refcount_drops_to_one() {
+    let mb = 1usize << 20;
+    let mut c = Cache::new(90 * mb);
+    // Both p1 and p2 share bank 10 (60 MiB), each also holds 10 MiB private.
+    // Unrelated x holds 10 MiB private. Total resident = 90 MiB.
+    let p1 = c.insert(entry(&[1, 2], &[(10, 60 * mb), (11, 10 * mb)], true));
+    let p2 = c.insert(entry(&[1, 2, 3], &[(10, 60 * mb), (12, 10 * mb)], true));
+    let x = c.insert(entry(&[9, 8, 7, 6, 5, 4], &[(20, 10 * mb)], true));
+    c.touch(x); // Make x slightly hotter than p1/p2.
+
+    // Incoming needs bank 10 (60 MiB) + 20 MiB new = 80 MiB total.
+    // Evicting one of {p1, p2} drops bank 10 refs from 2 -> 1, making the
+    // surviving holder pin bank 10; the second eviction must take x instead
+    // of dropping the last holder of bank 10.
+    let incoming = Blocks(vec![(10, 60 * mb), (30, 20 * mb)]);
+    let Reclaim::Ready(evicted) = c.reclaim_for(&incoming, 0) else {
+        panic!("expected Ready");
+    };
+    assert_eq!(evicted.len(), 2);
+    assert!(!c.entries.contains_key(&x));
+    assert!(
+        c.entries.contains_key(&p1) ^ c.entries.contains_key(&p2),
+        "exactly one holder of shared bank 10 must survive"
+    );
+    assert!(c.contains_bank(10));
+    assert_eq!(c.admission(&incoming, 0), Admission::Ready);
+}
+
+#[test]
+fn hot_prefix_resists_cold_scan_burst_but_eventually_decays() {
+    let mut c = Cache::new(10_000);
+    let hot = c.insert(entry(&[1, 2, 3, 4], &[(1, 100)], true));
+    for _ in 0..10 {
+        c.touch(hot);
+    }
+    let mut cold_ids = Vec::new();
+    for i in 0..25u32 {
+        cold_ids.push(c.insert(entry(
+            &[100 + i, 2, 3, 4],
+            &[(100 + u64::from(i), 100)],
+            true,
+        )));
+    }
+    // 25 one-shot cold insertions must not evict a 10-hit hot entry.
+    assert_eq!(c.victim_except(None), Some(cold_ids[0]));
+    // Remove older cold entries and advance clock past (1 + hits)^2 = 121
+    // ticks; once abandoned long enough, `hot` decays below a fresh cold entry.
+    for id in cold_ids {
+        c.remove(id);
+    }
+    for i in 25..150u32 {
+        let id = c.insert(entry(
+            &[100 + i, 2, 3, 4],
+            &[(100 + u64::from(i), 100)],
+            true,
+        ));
+        if i < 149 {
+            c.remove(id);
+        }
+    }
+    assert_eq!(c.victim_except(None), Some(hot));
+}
+
+#[test]
+fn reclaim_for_heap_matches_linear_oracle_with_multimodal_and_shared_banks() {
+    let mut random = 20261223u64;
+    let mut next_rand = || {
+        random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+        random
+    };
+    let budget = 3000usize;
+    let mut fast: Cache<Blocks> = Cache::new(budget);
+    let mut oracle: Cache<Blocks> = Cache::new(budget);
+
+    for step in 0..120u64 {
+        let len = 1 + ((next_rand() >> 32) as usize % 8);
+        let tokens: Vec<u32> = (0..len)
+            .map(|i| ((next_rand() >> (i * 4 % 40)) % 4) as u32)
+            .collect();
+        let media = if step % 3 == 0 {
+            Media(vec![(1, [(step % 3) as u8; 32])])
+        } else {
+            Media::default()
+        };
+        let shared_bank = 1 + (next_rand() % 6);
+        let shared_size = 200 + (shared_bank as usize * 50);
+        let priv_bank = 1000 + step;
+        let priv_size = 50 + ((next_rand() >> 16) as usize % 300);
+        let banks = if step % 5 == 0 {
+            vec![(shared_bank, shared_size)]
+        } else {
+            vec![(shared_bank, shared_size), (priv_bank, priv_size)]
+        };
+        let extra = ((next_rand() >> 24) as usize) % 200;
+        let incoming = Blocks(banks.clone());
+
+        // Compare reclaim_for (lazy min-heap) against brute-force step-by-step oracle.
+        let fast_res = fast.reclaim_for(&incoming, extra);
+        let mut own = BTreeMap::new();
+        incoming.allocations(&mut own);
+        let oracle_res = if oracle.admission(&incoming, extra) == Admission::TooLarge {
+            Reclaim::TooLarge
+        } else {
+            let mut evicted = Vec::new();
+            while oracle.admission(&incoming, extra) == Admission::Reclaim {
+                let victim = oracle
+                    .victim_for_incoming(None, false, |_| false, Some(&own))
+                    .unwrap();
+                evicted.push(oracle.remove(victim).unwrap().snapshot);
+            }
+            Reclaim::Ready(evicted)
+        };
+
+        match (fast_res, oracle_res) {
+            (Reclaim::TooLarge, Reclaim::TooLarge) => {}
+            (Reclaim::Ready(f), Reclaim::Ready(o)) => {
+                let f_sig: Vec<_> = f.iter().map(|b| b.0.clone()).collect();
+                let o_sig: Vec<_> = o.iter().map(|b| b.0.clone()).collect();
+                assert_eq!(f_sig, o_sig, "eviction order diverged at step {step}");
+                assert_eq!(fast.bytes, oracle.bytes);
+                let f_ids: Vec<_> = fast.entries.keys().copied().collect();
+                let o_ids: Vec<_> = oracle.entries.keys().copied().collect();
+                assert_eq!(f_ids, o_ids);
+
+                let mut e1 = entry(&tokens, &banks, step % 2 == 0);
+                e1.media = media.clone();
+                let mut e2 = entry(&tokens, &banks, step % 2 == 0);
+                e2.media = media;
+                let id1 = fast.insert(e1);
+                let id2 = oracle.insert(e2);
+                assert_eq!(id1, id2);
+                if step % 4 == 0 && !fast.entries.is_empty() {
+                    let pick = *fast
+                        .entries
+                        .keys()
+                        .nth(step as usize % fast.entries.len())
+                        .unwrap();
+                    fast.touch(pick);
+                    oracle.touch(pick);
+                }
+            }
+            _ => panic!("admission mismatch at step {step}"),
+        }
+    }
+}

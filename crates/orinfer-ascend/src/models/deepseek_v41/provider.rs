@@ -53,7 +53,7 @@ use crate::{
     artifact::{FileIdentity, Result, resolve_file},
     model::request::RequestCore,
     model::{GenerationInput, StepOutput, drive_generation},
-    prefix::{Admission, CacheReclamation, Entry, Media, Resident, Tiered},
+    prefix::{Admission, CacheReclamation, Entry, Media, Reclaim, Resident, Tiered},
     scheduler,
 };
 use orinfer_model_sdk::architecture::BatchSegment;
