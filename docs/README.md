@@ -30,6 +30,7 @@ flowchart LR
 ### 2. Specialized Models & Modalities
 - **[Speech Recognition (Qwen3-ASR-1.7B)](audio.md)** — Audio transcription via CLI, `/v1/audio/transcriptions`, and Chat `input_audio`.
 - **[Multimodal Embeddings (Nemotron-3.5-Embed-1B)](embeddings.md)** — Text, image, and multi-image retrieval via `/v1/embeddings` and `embed-model`.
+- **[Causal Text Embeddings (CLM-v0.1-8B / `qwen3_embed`)](clm-qwen3-embed.md)** — Text-only causal Qwen3-8B last-token embeddings, W8A16 sink `down_proj`, and links to published weights and distilled heads.
 - **[Query-Document Reranking (Qwen3-Reranker-0.6B)](reranking.md)** — Causal yes/no relevance scoring via `/v1/rerank` and `rerank-model`.
 
 ### 3. Packages, Quantization & Offline Build

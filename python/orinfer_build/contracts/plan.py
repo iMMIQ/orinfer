@@ -211,6 +211,20 @@ def encoder_plan(architecture: str, metadata: dict, kernels: list[dict]) -> dict
         patches = spec["max_patches"]
         capacity = max(chunk, patches)
         prog_caps = {"embed": chunk, "embed_vision": patches}
+    elif architecture == "qwen3_embed":
+        spec = metadata["embedding"]
+        packed = spec.get("rows") is not None
+        kernel_names = {k["name"] for k in kernels}
+        embed = [kernel_op("qwen3_embed/embedding")]
+        for op in _transformer_ops("qwen3_embed", 36, packed, "qk_rope"):
+            # W8A16 attention-sink down_proj layers omit the online A8 rotation kernel.
+            if op["name"].endswith("/rotate_down") and op["name"] not in kernel_names:
+                continue
+            embed.append(op)
+        embed.extend(kernel_ops("qwen3_embed", ["final_norm", "last_token_normalize"]))
+        programs = {"embed": embed}
+        capacity = chunk
+        prog_caps = {}
     elif architecture == "qwen3_reranker":
         spec = metadata["reranking"]
         packed = spec.get("rows") is not None

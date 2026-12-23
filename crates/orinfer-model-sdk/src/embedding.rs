@@ -96,6 +96,9 @@ impl Spec {
             }
             return Ok(());
         }
+        if self.max_patches == 0 {
+            return Ok(());
+        }
         if !(1..=64).contains(&self.patch_size)
             || !(1..=8).contains(&self.merge_size)
             || !(4..=32768).contains(&self.max_patches)

@@ -205,6 +205,12 @@ def pin_assets(directory):
     names = (
         ("tokenizer.json", "tokenizer_config.json", "processor_config.json", "chat_template.jinja")
         if descriptor["metadata"].get("embedding")
+        and (
+            descriptor["metadata"].get("vision") is not None
+            or descriptor["metadata"]["embedding"].get("max_patches", 0) > 0
+        )
+        else ("tokenizer.json", "tokenizer_config.json")
+        if descriptor["metadata"].get("embedding")
         else (
             "tokenizer.json",
             "tokenizer_config.json",
