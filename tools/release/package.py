@@ -404,7 +404,7 @@ def main():
         "--operators",
         type=Path,
         action="append",
-        required=True,
+        default=[],
         help="Execution archive or native A2 package directory; repeat for each architecture/policy",
     )
     parser.add_argument("--output", type=Path, required=True)

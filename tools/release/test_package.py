@@ -177,3 +177,7 @@ class ExecutionAssetsTests(unittest.TestCase):
             execution_asset_identity(package, "v0.2.0")
         with self.assertRaisesRegex(ValueError, "Unsafe release tag"):
             execution_asset_identity(package, "../../v0.2.0")
+
+    def test_binary_only_release_allows_empty_operator_list(self):
+        with tempfile.TemporaryDirectory() as temp:
+            self.assertEqual(execution_assets([], Path(temp) / "cache", "v0.5.6-post1"), [])
