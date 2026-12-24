@@ -76,6 +76,10 @@ impl ProviderRequest {
         self.0.core_mut().set_constraint(constraint)
     }
 
+    pub fn set_eos_tokens(&mut self, tokens: Vec<u32>) {
+        self.0.core_mut().set_eos_tokens(tokens);
+    }
+
     pub fn take_logprobs(&mut self) -> Vec<sampling::TokenLogprob> {
         self.0.core_mut().take_logprobs()
     }

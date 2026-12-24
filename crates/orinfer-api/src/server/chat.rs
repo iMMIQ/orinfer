@@ -133,6 +133,7 @@ pub struct ChatCodec {
     qwen4_effort: bool,
     preserves_historical_thinking: bool,
     pub eos: BTreeSet<u32>,
+    pub user_start_id: Option<u32>,
     pub think_start_id: Option<u32>,
     pub think_end_id: Option<u32>,
     pub newline_id: Option<u32>,
@@ -255,6 +256,7 @@ impl ChatCodec {
             && tokenizer.token_to_id("<think>").is_some()
             && Self::probe_historical_thinking(&environment, qwen4_effort);
         let defaults = generation_defaults::Defaults::load(directory, &descriptor, &generation)?;
+        let user_start_id = tokenizer.token_to_id("<｜User｜>");
         let think_start_id = tokenizer.token_to_id("<think>");
         let think_end_id = tokenizer.token_to_id("</think>");
         let newline_id = tokenizer.token_to_id("Ċ");
@@ -278,6 +280,7 @@ impl ChatCodec {
             qwen4_effort,
             preserves_historical_thinking,
             eos,
+            user_start_id,
             think_start_id,
             think_end_id,
             newline_id,
@@ -936,22 +939,17 @@ impl ChatCodec {
             .filter(|(_, id)| self.eos.contains(id))
             .map(|(i, _)| i + 1)
             .collect();
+        let has_system = messages.first().is_some_and(|m| m["role"] == "system");
         let mut prefix_hints = vec![];
-        if messages.first().is_some_and(|m| m["role"] == "system")
-            && let Some(&p) = ends.first()
-        {
-            prefix_hints.push(p);
-        }
-        if ends.len() >= 2 {
-            prefix_hints.push(ends[ends.len() - 2]);
-        }
         self.dialect.append_prefix_hints(
             &dialect::PrefixHintInput {
                 input,
                 ends: &ends,
+                has_system,
                 thinking,
                 preserve_thinking,
                 preserves_historical_thinking: self.preserves_historical_thinking,
+                user_start_id: self.user_start_id,
                 think_start_id: self.think_start_id,
                 newline_id: self.newline_id,
             },

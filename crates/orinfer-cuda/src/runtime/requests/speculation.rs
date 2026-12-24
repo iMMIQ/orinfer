@@ -2424,7 +2424,7 @@ impl ModelRuntime {
         if let Some(h) = draft_history.as_mut() {
             h.push(token);
         }
-        build.done = draft_decoder.finished() || drafts.len() == round.plan.tokens - 1;
+        build.done = draft_decoder.stopped() || drafts.len() == round.plan.tokens - 1;
         Ok(())
     }
     fn finish_drafts(req: &mut RequestState, mut build: DraftRound) -> Result<PreparedRound> {
@@ -2609,7 +2609,7 @@ impl ModelRuntime {
                 req.decoder.consume(token)?;
                 committed.push(token);
                 history.push(token);
-                if drafts.get(row) != Some(&token) || req.decoder.finished() {
+                if drafts.get(row) != Some(&token) || req.decoder.stopped() {
                     break;
                 }
             }

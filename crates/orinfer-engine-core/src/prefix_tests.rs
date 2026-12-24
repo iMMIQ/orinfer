@@ -331,10 +331,12 @@ fn shared_bank_entries_do_not_hide_resident_bytes_from_eviction() {
     c.touch(hot);
     c.touch(hot);
 
-    assert_eq!(c.victim_except(None), Some(stale_child));
-    c.remove(stale_child);
+    // Both stale shared-bank entries must be evicted before `hot`, starting
+    // with the older, shorter parent so the longer child stays reusable longest.
     assert_eq!(c.victim_except(None), Some(stale_parent));
     c.remove(stale_parent);
+    assert_eq!(c.victim_except(None), Some(stale_child));
+    c.remove(stale_child);
     assert!(c.entries.contains_key(&hot));
 
     // Extreme case: two stale entries with zero unique bytes (all banks shared)
@@ -540,4 +542,88 @@ fn reclaim_for_heap_matches_linear_oracle_with_multimodal_and_shared_banks() {
             _ => panic!("admission mismatch at step {step}"),
         }
     }
+}
+
+#[test]
+fn deep_multiturn_leaf_outlives_stale_cold_prompt_and_older_checkpoints() {
+    let mb = 1usize << 20;
+    let mut c = Cache::new(512 * mb);
+    // Insert a 4K one-shot cold prompt and age it by 1,000 ticks.
+    let stale_4k = c.insert(entry(
+        &(900_000..904_096).collect::<Vec<u32>>(),
+        &[(1, 8 * mb), (2, 2 * mb)],
+        true,
+    ));
+    for i in 0..1000u32 {
+        let tmp = c.insert(entry(
+            &[1_000_000 + i],
+            &[(5000 + u64::from(i), 1024)],
+            true,
+        ));
+        c.remove(tmp);
+    }
+    // Insert a realistic DSv4.1 64K multi-turn chain:
+    // L - 128 checkpoint, L complete prompt (delta=128), and L + 464 generated tail.
+    let p_pre: Vec<u32> = (0..65_408).collect();
+    let p_full: Vec<u32> = (0..65_536).collect();
+    let p_gen: Vec<u32> = (0..66_000).collect();
+    let pre = c.insert(entry(&p_pre, &[(10, 128 * mb), (11, 2 * mb)], false));
+    let full = c.insert(entry(&p_full, &[(10, 128 * mb), (12, 2 * mb)], true));
+    let leaf_gen = c.insert(entry(&p_gen, &[(10, 128 * mb), (13, 2 * mb)], false));
+
+    // Stale 4K cold prompt must be evicted first, never the fresh 64K endpoints.
+    assert_eq!(c.victim_except(None), Some(stale_4k));
+    c.remove(stale_4k);
+    // Within the 64K lineage itself, older shorter intermediate checkpoints
+    // shed before the latest generated leaf.
+    assert_eq!(c.victim_except(None), Some(pre));
+    c.remove(pre);
+    assert_eq!(c.victim_except(None), Some(full));
+    c.remove(full);
+    assert!(c.entries.contains_key(&leaf_gen));
+}
+
+#[test]
+fn reclaim_for_except_protects_lineage_without_partial_eviction_and_accounts_reclaimable() {
+    let mb = 1usize << 20;
+    let mut c = Cache::new(100 * mb);
+    let root = c.insert(entry(&[1, 2], &[(10, 40 * mb)], false));
+    let child = c.insert(entry(&[1, 2, 3, 4], &[(10, 40 * mb), (11, 20 * mb)], true));
+    let other = c.insert(entry(&[9, 8], &[(20, 30 * mb)], true));
+
+    // Excluding `child` pins banks 10 and 11 (60 MiB), leaving only bank 20 (30 MiB).
+    assert_eq!(
+        c.reclaimable_bytes_excluding(|id| id == child || id == root),
+        30 * mb
+    );
+    assert_eq!(
+        c.victim_inactive_except(Some(other), |id| id == child || id == root),
+        None
+    );
+    assert_eq!(
+        c.victim_inactive_except(None, |id| id == child || id == root),
+        Some(other)
+    );
+
+    // Incoming needs 50 MiB, which cannot fit alongside protected `child` (60 MiB)
+    // in a 100 MiB cache: must return TooLarge WITHOUT evicting `other`.
+    let oversized_with_protected = Blocks(vec![(30, 50 * mb)]);
+    assert!(matches!(
+        c.reclaim_for_except(&oversized_with_protected, 0, Some(child)),
+        Reclaim::TooLarge
+    ));
+    assert!(c.entries.contains_key(&other));
+    assert!(c.entries.contains_key(&root));
+    assert!(c.entries.contains_key(&child));
+
+    // Incoming needs 35 MiB, which fits once `other` (30 MiB) is evicted,
+    // while keeping both `child` and its ancestor `root` intact.
+    let fits_with_protected = Blocks(vec![(30, 35 * mb)]);
+    let Reclaim::Ready(evicted) = c.reclaim_for_except(&fits_with_protected, 0, Some(child)) else {
+        panic!("expected Ready");
+    };
+    assert_eq!(evicted.len(), 1);
+    assert!(!c.entries.contains_key(&other));
+    assert!(c.entries.contains_key(&root));
+    assert!(c.entries.contains_key(&child));
 }

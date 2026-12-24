@@ -998,3 +998,80 @@ fn sync_generation_surfaces_sampling_failure_and_skips_caching() {
     assert_eq!(failed_req.failure(), Some("Injected sampling error"));
     assert!(failed_req.is_finished());
 }
+
+#[test]
+fn verify_device_stops_at_eos_without_overshooting_speculative_tokens() {
+    let make = |token: u32| Output {
+        token,
+        report: Some(crate::sampling::TokenLogprob {
+            token,
+            logprob: -0.5,
+            top: vec![(token, -0.5)],
+        }),
+        ..Default::default()
+    };
+    let values = [make(1), make(99), make(3), make(4)];
+    let mut r = request(
+        output(),
+        crate::sampling::Options {
+            top_logprobs: Some(1),
+            ..Default::default()
+        },
+    );
+    r.set_eos_tokens(vec![99]);
+    let accepted = r
+        .verify_device(&[1, 99, 3], &values.iter().collect::<Vec<_>>())
+        .unwrap();
+    assert_eq!(accepted, vec![1, 99]);
+    assert!(r.decoder.stopped());
+    assert!(!r.decoder.finished());
+    assert!(r.is_finished());
+    assert!(!r.constraint_finished());
+    assert_eq!(
+        r.take_logprobs()
+            .iter()
+            .map(|v| v.token)
+            .collect::<Vec<_>>(),
+        vec![1, 99]
+    );
+}
+
+#[test]
+fn prefill_checkpoint_saves_final_window_from_256_tokens() {
+    let make_req = |input_len: usize, offset: usize, cached_tokens: usize| {
+        let mut r = request(output(), Default::default());
+        r.input = vec![1; input_len];
+        r.offset = offset;
+        r.prefilling = true;
+        r.cache_prompt = true;
+        r.prefix.cached_tokens = cached_tokens;
+        r
+    };
+    // Keep = 128 -> min_partial_prefix(128) = 256.
+    // A 384-token prompt saves its 256-token prefill checkpoint (L - 128).
+    assert!(should_store_prefill_checkpoint(
+        &make_req(384, 256, 0),
+        4096,
+        32768,
+        128
+    ));
+    // Below 256 tokens or below 256 new tokens beyond cached_tokens does not save.
+    assert!(!should_store_prefill_checkpoint(
+        &make_req(383, 255, 0),
+        4096,
+        32768,
+        128
+    ));
+    assert!(!should_store_prefill_checkpoint(
+        &make_req(640, 512, 300),
+        4096,
+        32768,
+        128
+    ));
+    assert!(should_store_prefill_checkpoint(
+        &make_req(640, 512, 256),
+        4096,
+        32768,
+        128
+    ));
+}

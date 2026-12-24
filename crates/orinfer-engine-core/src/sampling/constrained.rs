@@ -43,12 +43,20 @@ pub struct Law {
 #[derive(Default)]
 pub struct Decoder {
     constraint: Option<Box<dyn Constraint>>,
+    eos_tokens: Vec<u32>,
+    eos_hit: bool,
     records: Vec<TokenLogprob>,
     failure: Option<String>,
 }
 impl Decoder {
     pub fn set_constraint(&mut self, constraint: Box<dyn Constraint>) {
         self.constraint = Some(constraint);
+    }
+    pub fn set_eos_tokens(&mut self, tokens: Vec<u32>) {
+        self.eos_tokens = tokens;
+    }
+    pub fn is_eos(&self, token: u32) -> bool {
+        self.eos_tokens.contains(&token)
     }
     pub fn constrained(&self) -> bool {
         self.constraint.as_ref().is_some_and(|c| c.needs_mask())
@@ -59,6 +67,10 @@ impl Decoder {
     pub fn finished(&self) -> bool {
         self.failure.is_some() || self.constraint.as_ref().is_some_and(|c| c.finished())
     }
+    /// True once decoding must halt (failure, completed constraint, or committed EOS).
+    pub fn stopped(&self) -> bool {
+        self.finished() || self.eos_hit
+    }
     pub fn failure(&self) -> Option<&str> {
         self.failure.as_deref()
     }
@@ -68,6 +80,8 @@ impl Decoder {
     pub fn fork(&self) -> Self {
         Self {
             constraint: self.constraint.as_ref().map(|c| c.fork()),
+            eos_tokens: self.eos_tokens.clone(),
+            eos_hit: self.eos_hit,
             records: vec![],
             failure: None,
         }
@@ -230,10 +244,10 @@ impl Decoder {
             if let Some(&token) = tokens.get(position)
                 && !ignored
             {
-                if !allowed || self.finished() || self.consume(token).is_err() {
+                if !allowed || self.stopped() || self.consume(token).is_err() {
                     ignored = true;
                 } else {
-                    ignored = self.finished();
+                    ignored = self.stopped();
                 }
             }
         }
@@ -247,6 +261,9 @@ impl Decoder {
             self.fail(error.clone());
             return Err(error);
         }
+        if self.eos_tokens.contains(&token) {
+            self.eos_hit = true;
+        }
         Ok(())
     }
     /// Commit device-selected tokens only while no mask is required. A control
@@ -254,7 +271,7 @@ impl Decoder {
     pub fn consume_unconstrained_prefix(&mut self, tokens: &[u32]) -> Result<usize> {
         let mut count = 0;
         for &token in tokens {
-            if self.constrained() || self.finished() {
+            if self.constrained() || self.stopped() {
                 break;
             }
             self.consume(token)?;
@@ -347,7 +364,7 @@ pub fn verify_distributions(
         let (token, rejected) = verify_step(p, proposals.get(i), options.seed, step + i)?;
         decoder.consume(token)?;
         committed.push(token);
-        if rejected || decoder.finished() {
+        if rejected || decoder.stopped() {
             break;
         }
     }
@@ -375,7 +392,7 @@ pub fn verify_validated(
         decoder.commit(token, law)?;
         committed.push(token);
         history.push(token);
-        if rejected || decoder.finished() {
+        if rejected || decoder.stopped() {
             break;
         }
     }
@@ -581,5 +598,93 @@ mod tests {
             Some("Nonfinite processed sampling logits")
         );
         assert!(decoder.finished());
+    }
+    #[test]
+    fn eos_halts_speculative_verification_without_marking_constraint_finished() {
+        let opt = Options {
+            temperature: 0.0,
+            top_logprobs: Some(1),
+            ..Default::default()
+        };
+        let dist_for = |winner: usize| {
+            let mut logits = [0.0f32; 4];
+            logits[winner] = 10.0;
+            Distribution::from_logits(&logits, &[], &opt).unwrap()
+        };
+        let proposals = [
+            crate::mtp::Proposal {
+                token: 1,
+                distribution: dist_for(1),
+            },
+            crate::mtp::Proposal {
+                token: 2,
+                distribution: dist_for(2),
+            },
+            crate::mtp::Proposal {
+                token: 3,
+                distribution: dist_for(3),
+            },
+        ];
+        // Target matches every draft, including post-EOS token 3 and NaN tail.
+        let mut live = Decoder::default();
+        live.set_eos_tokens(vec![2]);
+        let committed = verify(
+            &proposals,
+            &[
+                0.,
+                10.,
+                0.,
+                0., // row 0 -> 1 (matches draft[0])
+                0.,
+                0.,
+                10.,
+                0., // row 1 -> 2 (EOS, matches draft[1])
+                f32::NAN,
+                f32::NAN,
+                f32::NAN,
+                f32::NAN, // row 2 must never be read
+                f32::NAN,
+                f32::NAN,
+                f32::NAN,
+                f32::NAN, // row 3 must never be read
+            ],
+            &[],
+            &opt,
+            &mut live,
+            0,
+            4,
+        )
+        .unwrap();
+        assert_eq!(committed, [1, 2]);
+        assert!(live.stopped());
+        assert!(!live.finished());
+        assert_eq!(live.take_records().len(), 2);
+
+        // `verify_distributions` stops at EOS as well.
+        let mut live = Decoder::default();
+        live.set_eos_tokens(vec![2]);
+        let targets = [dist_for(1), dist_for(2), dist_for(3), dist_for(0)];
+        let committed = verify_distributions(&proposals, &targets, &opt, &mut live, 0).unwrap();
+        assert_eq!(committed, [1, 2]);
+        assert!(live.stopped());
+        assert!(!live.finished());
+
+        // `consume_unconstrained_prefix` stops right after committing EOS.
+        let mut live = Decoder::default();
+        live.set_eos_tokens(vec![2]);
+        assert_eq!(live.consume_unconstrained_prefix(&[1, 2, 3]).unwrap(), 2);
+        assert!(live.stopped());
+        assert!(!live.finished());
+        assert_eq!(live.consume_unconstrained_prefix(&[3]).unwrap(), 0);
+
+        // `proposed_rows` leaves post-EOS speculative rows unmasked / unreported.
+        let mut fork = Decoder::default();
+        fork.set_eos_tokens(vec![2]);
+        let rows = fork.proposed_rows(&[1, 2, 3], 4, Some(2)).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].top_logprobs, Some(2));
+        assert_eq!(rows[1].top_logprobs, Some(2));
+        assert_eq!(rows[2].top_logprobs, None);
+        assert_eq!(rows[3].top_logprobs, None);
     }
 }

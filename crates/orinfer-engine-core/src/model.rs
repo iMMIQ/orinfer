@@ -101,6 +101,9 @@ impl RequestCore {
         self.decoder.set_constraint(constraint);
         Ok(())
     }
+    pub fn set_eos_tokens(&mut self, tokens: Vec<u32>) {
+        self.decoder.set_eos_tokens(tokens);
+    }
     pub fn take_logprobs(&mut self) -> Vec<crate::sampling::TokenLogprob> {
         self.decoder.take_records()
     }
@@ -122,7 +125,7 @@ impl RequestCore {
         }
     }
     pub fn is_finished(&self) -> bool {
-        self.generated == self.limit || self.released || self.decoder.finished()
+        self.generated == self.limit || self.released || self.decoder.stopped()
     }
     pub fn speculation_statistics(&self) -> &crate::mtp::Statistics {
         &self.mtp

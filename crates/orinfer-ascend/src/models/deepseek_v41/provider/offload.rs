@@ -120,24 +120,38 @@ impl Runtime {
             .and_then(|n| n.checked_add(8192))
             .ok_or_else(|| "Host metadata size overflow".into())
     }
-    pub(super) fn evict_host_for(&mut self, incoming: &Snapshot) -> Result<bool> {
+    pub(super) fn evict_host_for(&mut self, incoming: &Snapshot) -> Result<Option<Vec<u64>>> {
         let started = Instant::now();
         let Reclaim::Ready(evicted) = self.cache.host.reclaim_for(incoming, 0) else {
-            return Ok(false);
+            return Ok(None);
         };
         if evicted.is_empty() {
-            return Ok(false);
+            return Ok(Some(Vec::new()));
         }
-        let victims: Vec<u64> = evicted.into_iter().map(|s| s.id).collect();
-        let count = victims.len();
-        self.team.exchange(Command::Evict(victims))?;
+        let count = evicted.len();
+        let mut immediate = Vec::new();
+        let mut deferred = Vec::new();
+        for victim in evicted {
+            if victim
+                .banks
+                .keys()
+                .any(|bank_id| incoming.banks.contains_key(bank_id))
+            {
+                deferred.push(victim.id);
+            } else {
+                immediate.push(victim.id);
+            }
+        }
+        if !immediate.is_empty() {
+            self.team.exchange(Command::Evict(immediate))?;
+        }
         self.cache_reclamation.host += count;
         self.health.host_prefix_evictions += count;
         self.health.host_evict_max_s = self
             .health
             .host_evict_max_s
             .max(started.elapsed().as_secs_f64());
-        Ok(true)
+        Ok(Some(deferred))
     }
     fn active_device_lineage(&self) -> std::collections::HashSet<u64> {
         let mut active = std::collections::HashSet::new();
@@ -146,16 +160,24 @@ impl Runtime {
         }
         active
     }
-    /// Reclaim stale device prefixes directly on device without synchronous
+    /// Exact upper bound on device prefix bytes reclaimable by evicting only
+    /// inactive entries (excluding `protected` and every active request's lineage).
+    pub(super) fn reclaimable_inactive_device_bytes(&self, protected: Option<u64>) -> usize {
+        let active = self.active_device_lineage();
+        self.cache
+            .device
+            .reclaimable_bytes_excluding(|id| Some(id) == protected || active.contains(&id))
+    }
+    /// Reclaim stale inactive device prefixes directly on device without synchronous
     /// PCIe host offload, protecting active conversation lineages and stopping
     /// once a bounded HBM quantum has been reclaimed to avoid cache overshoot.
-    pub(super) fn evict_fast_except(
+    pub(super) fn evict_fast_inactive_except(
         &mut self,
         protected: Option<u64>,
         max_batch: usize,
         target_bytes: usize,
     ) -> Result<bool> {
-        self.evict_batch_except(protected, max_batch, target_bytes, false)
+        self.evict_batch_except(protected, max_batch, target_bytes, false, true)
     }
     fn evict_batch_except(
         &mut self,
@@ -163,17 +185,22 @@ impl Runtime {
         max_batch: usize,
         target_bytes: usize,
         stop_on_offloadable: bool,
+        inactive_only: bool,
     ) -> Result<bool> {
         let target = target_bytes.max(64 << 20);
         let active = self.active_device_lineage();
         let before_bytes = self.cache.device.bytes;
         let mut victims = Vec::with_capacity(max_batch.max(1));
         for _ in 0..max_batch.max(1) {
-            let Some(key) = self
-                .cache
-                .device
-                .victim_except_with_active(protected, |id| active.contains(&id))
-            else {
+            let Some(key) = (if inactive_only {
+                self.cache
+                    .device
+                    .victim_inactive_except(protected, |id| active.contains(&id))
+            } else {
+                self.cache
+                    .device
+                    .victim_except_with_active(protected, |id| active.contains(&id))
+            }) else {
                 break;
             };
             if stop_on_offloadable && !victims.is_empty() && self.should_offload_entry(key) {
@@ -201,38 +228,62 @@ impl Runtime {
         Ok(true)
     }
     /// Reclaim device prefix entries under HBM pressure. When CPU host offload is
-    /// configured (`--kv-offload-mib > 0`), demote reusable bounded victims to
-    /// host RAM while keeping active-serving synchronous offload overhead capped
-    /// via an adaptive cooldown (`<= 0.5%` duty cycle), batch-discarding urgent
-    /// overflow immediately so active requests do not stall behind PCIe D2H.
+    /// configured (`--kv-offload-mib > 0`), demote restorable victims to host RAM
+    /// using a burst-tolerant wall-time budget so multi-entry spills and long
+    /// prefixes reach host RAM without stalling active decode cohorts indefinitely.
     pub(super) fn evict_for_pressure(&mut self, protected: Option<u64>) -> Result<bool> {
+        self.evict_for_pressure_with_policy(protected, None, false)
+    }
+    pub(super) fn evict_for_pressure_with_policy(
+        &mut self,
+        protected_device: Option<u64>,
+        protected_host: Option<u64>,
+        inactive_only: bool,
+    ) -> Result<bool> {
         if self.cache.host.budget == 0 {
-            return self.evict_fast_except(protected, 16, 64 << 20);
-        }
-        let now = Instant::now();
-        if !self.active.is_empty() && !pressure_offload_ready(self.pressure_offload_ready_at, now) {
-            return self.evict_fast_except(protected, 16, 64 << 20);
+            return self.evict_batch_except(protected_device, 16, 64 << 20, false, inactive_only);
         }
         let active = self.active_device_lineage();
-        let Some(first_key) = self
-            .cache
-            .device
-            .victim_except_with_active(protected, |id| active.contains(&id))
-        else {
+        let Some(first_key) = (if inactive_only {
+            self.cache
+                .device
+                .victim_inactive_except(protected_device, |id| active.contains(&id))
+        } else {
+            self.cache
+                .device
+                .victim_except_with_active(protected_device, |id| active.contains(&id))
+        }) else {
             return Ok(false);
         };
         if self.should_offload_entry(first_key) {
-            let started = Instant::now();
-            let evicted = self.evict_except(protected)?;
-            if !self.active.is_empty() && evicted {
-                self.pressure_offload_ready_at =
-                    Some(next_pressure_offload_at(Instant::now(), started.elapsed()));
+            let now = Instant::now();
+            let needs_dma = self.entry_new_host_bytes(first_key) > 0;
+            if self.active.is_empty() || !needs_dma || self.pressure_offload_budget.allows(now) {
+                let started = Instant::now();
+                let (evicted, did_dma) = self.evict_victim_key(first_key, protected_host)?;
+                if !self.active.is_empty() && did_dma {
+                    self.pressure_offload_budget
+                        .record(Instant::now(), started.elapsed().as_secs_f64());
+                }
+                return Ok(evicted);
             }
-            return Ok(evicted);
+            return self.evict_batch_except(protected_device, 16, 64 << 20, false, inactive_only);
         }
         // Batch-evict consecutive non-offloadable entries without discarding
         // offload-eligible entries behind them.
-        self.evict_batch_except(protected, 16, 64 << 20, true)
+        self.evict_batch_except(protected_device, 16, 64 << 20, true, inactive_only)
+    }
+    fn entry_new_host_bytes(&self, key: u64) -> usize {
+        let Some(entry) = self.cache.device.entries.get(&key) else {
+            return 0;
+        };
+        entry
+            .snapshot
+            .banks
+            .iter()
+            .filter(|(bank_id, _)| !self.cache.host.contains_bank(bank_id.saturating_mul(2)))
+            .map(|(_, bytes)| *bytes)
+            .sum()
     }
     fn should_offload_entry(&self, key: u64) -> bool {
         if self.cache.host.budget == 0 {
@@ -241,34 +292,24 @@ impl Runtime {
         let Some(entry) = self.cache.device.entries.get(&key) else {
             return false;
         };
-        let min_tokens = if self.active.is_empty() { 256 } else { 4096 };
-        if entry.tokens.len() < min_tokens && entry.snapshot.output.is_none() {
-            return false;
-        }
-        let freed_device = self.cache.device.unique_bytes(key);
-        let new_host_bytes: usize = entry
-            .snapshot
-            .banks
-            .iter()
-            .filter(|(bank_id, _)| !self.cache.host.contains_bank(bank_id.saturating_mul(2)))
-            .map(|(_, bytes)| *bytes)
-            .sum();
-        self.active.is_empty()
-            || (new_host_bytes <= (64 << 20) && new_host_bytes <= freed_device.saturating_mul(4))
+        let min_tokens = min_partial_prefix(self.final_decoder_window());
+        entry.tokens.len() >= min_tokens || entry.snapshot.output.is_some()
     }
-    pub(super) fn evict(&mut self) -> Result<bool> {
-        self.evict_except(None)
-    }
-    pub(super) fn evict_except(&mut self, protected: Option<u64>) -> Result<bool> {
+    pub(super) fn evict_for_incoming(&mut self, incoming: &Snapshot) -> Result<bool> {
         let active = self.active_device_lineage();
-        let Some(key) = self
-            .cache
-            .device
-            .victim_except_with_active(protected, |id| active.contains(&id))
-        else {
+        let Some(key) = self.cache.device.victim_for_incoming_with_active(
+            None,
+            |id| active.contains(&id),
+            incoming,
+        ) else {
             return Ok(false);
         };
-        let entry = &self.cache.device.entries[&key];
+        self.evict_victim_key(key, None).map(|(evicted, _)| evicted)
+    }
+    fn evict_victim_key(&mut self, key: u64, protected_host: Option<u64>) -> Result<(bool, bool)> {
+        let Some(entry) = self.cache.device.entries.get(&key) else {
+            return Ok((false, false));
+        };
         let dominated_by_host = self
             .cache
             .host
@@ -276,8 +317,10 @@ impl Runtime {
             .into_iter()
             .any(|hid| !entry.logits_valid || self.cache.host.entries[&hid].logits_valid);
         let allow_offload = !dominated_by_host && self.should_offload_entry(key);
+        let needs_dma = allow_offload && self.entry_new_host_bytes(key) > 0;
         let id = entry.snapshot.id;
         let mut host_snapshot = None;
+        let mut did_dma = false;
         let mut deferred_host_evicts = Vec::new();
         if allow_offload {
             let banks = self.team.offload_allocations(id)?;
@@ -288,7 +331,11 @@ impl Runtime {
                 output: entry.snapshot.output.clone(),
             };
             let evict_started = Instant::now();
-            if let Reclaim::Ready(evicted) = self.cache.host.reclaim_for(&snapshot, 0) {
+            if let Reclaim::Ready(evicted) =
+                self.cache
+                    .host
+                    .reclaim_for_except(&snapshot, 0, protected_host)
+            {
                 let count = evicted.len();
                 let mut immediate = Vec::new();
                 for victim in evicted {
@@ -316,6 +363,7 @@ impl Runtime {
                 if self.cache.host.admission(&snapshot, 0) == Admission::Ready {
                     if self.team.try_offload(id)? {
                         host_snapshot = Some(snapshot);
+                        did_dma = needs_dma;
                     } else {
                         self.health.prefix_save_skips += 1;
                     }
@@ -355,21 +403,40 @@ impl Runtime {
         self.health.prefix_evictions += 1;
         self.cache
             .update_statistics(self.team.ranks(), &mut self.prefix);
-        Ok(true)
+        Ok((true, did_dma))
     }
 }
-fn pressure_offload_ready(ready_at: Option<Instant>, now: Instant) -> bool {
-    ready_at.is_none_or(|deadline| now >= deadline)
+/// Burst-tolerant leaky-bucket limiter for active-serving synchronous host
+/// offload. Allows short multi-entry bursts (up to 50 ms) and long-context
+/// offloads to reach CPU RAM while capping sustained offload overhead at 15%
+/// of wall time (and bounding worst-case pause to ~1.3 s).
+#[derive(Default, Debug, Clone)]
+pub(super) struct PressureOffloadBudget {
+    debt_s: f64,
+    updated: Option<Instant>,
 }
-/// Cap active-serving synchronous host offload to `<= 0.5%` wall-clock duty cycle
-/// (`cooldown = elapsed * 200`, bounded at `[200ms, 10s]`) so pressure evictions
-/// never stall an active continuous batch behind PCIe D2H transfers.
-fn next_pressure_offload_at(now: Instant, elapsed: std::time::Duration) -> Instant {
-    let cooldown = elapsed.saturating_mul(200).clamp(
-        std::time::Duration::from_millis(200),
-        std::time::Duration::from_secs(10),
-    );
-    now + cooldown
+impl PressureOffloadBudget {
+    const BURST_S: f64 = 0.050;
+    const DUTY_CYCLE: f64 = 0.15;
+    const MAX_DEBT_S: f64 = 0.250;
+
+    fn decay(&mut self, now: Instant) {
+        if let Some(prev) = self.updated {
+            let elapsed = now.saturating_duration_since(prev).as_secs_f64();
+            self.debt_s = (self.debt_s - elapsed * Self::DUTY_CYCLE).max(0.0);
+        }
+        self.updated = Some(now);
+    }
+    pub(super) fn allows(&mut self, now: Instant) -> bool {
+        self.decay(now);
+        self.debt_s < Self::BURST_S
+    }
+    pub(super) fn record(&mut self, now: Instant, elapsed_s: f64) {
+        self.decay(now);
+        if elapsed_s.is_finite() && elapsed_s > 0.0 {
+            self.debt_s = (self.debt_s + elapsed_s).min(Self::MAX_DEBT_S);
+        }
+    }
 }
 fn matched_tier(
     cache: &Tiered<Snapshot, Snapshot>,
@@ -527,29 +594,26 @@ mod tests {
         assert!(cache.host.contains_bank(bank_id.saturating_mul(2)));
     }
     #[test]
-    fn active_pressure_offload_cooldown_caps_duty_cycle() {
+    fn active_pressure_offload_budget_allows_bursts_and_caps_sustained_duty_cycle() {
         let now = Instant::now();
-        assert!(pressure_offload_ready(None, now));
-        let next = next_pressure_offload_at(now, std::time::Duration::from_millis(15));
-        assert_eq!(next.duration_since(now), std::time::Duration::from_secs(3));
-        assert!(!pressure_offload_ready(
-            Some(next),
-            now + std::time::Duration::from_secs(2)
-        ));
-        assert!(pressure_offload_ready(
-            Some(next),
-            now + std::time::Duration::from_secs(3)
-        ));
-        // Tiny offloads still hold a short floor; huge stalls clamp at 10s.
-        assert_eq!(
-            next_pressure_offload_at(now, std::time::Duration::from_micros(100))
-                .duration_since(now),
-            std::time::Duration::from_millis(200)
-        );
-        assert_eq!(
-            next_pressure_offload_at(now, std::time::Duration::from_secs(1)).duration_since(now),
-            std::time::Duration::from_secs(10)
-        );
+        let mut budget = PressureOffloadBudget::default();
+        assert!(budget.allows(now));
+        // Five 8 ms offloads fit within the 50 ms burst allowance so a multi-entry
+        // spill demotes cleanly to CPU RAM instead of discarding entries 2..5.
+        for _ in 0..5 {
+            assert!(budget.allows(now));
+            budget.record(now, 0.008);
+        }
+        assert!(budget.allows(now));
+        // One more 15 ms offload pushes debt to 55 ms -> throttles briefly.
+        budget.record(now, 0.015);
+        assert!(!budget.allows(now));
+        // After 40 ms wall time (40ms * 0.15 = 6ms decay), debt drops to 49ms < 50ms.
+        assert!(budget.allows(now + std::time::Duration::from_millis(40)));
+        // Huge stall clamps at MAX_DEBT_S (250ms), recovering in ~1.34s rather than 10s.
+        budget.record(now + std::time::Duration::from_millis(40), 2.0);
+        assert!(!budget.allows(now + std::time::Duration::from_millis(500)));
+        assert!(budget.allows(now + std::time::Duration::from_millis(1400)));
     }
     #[test]
     fn host_reclaim_preserves_shared_bank_parent_in_even_key_space() {

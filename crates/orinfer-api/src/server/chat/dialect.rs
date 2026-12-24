@@ -8,9 +8,11 @@ use serde_json::{Value, json};
 pub(super) struct PrefixHintInput<'a> {
     pub input: &'a [u32],
     pub ends: &'a [usize],
+    pub has_system: bool,
     pub thinking: bool,
     pub preserve_thinking: bool,
     pub preserves_historical_thinking: bool,
+    pub user_start_id: Option<u32>,
     pub think_start_id: Option<u32>,
     pub newline_id: Option<u32>,
 }
@@ -120,6 +122,14 @@ impl Dialect for QwenDialect {
     }
 
     fn append_prefix_hints(&self, ctx: &PrefixHintInput<'_>, prefix_hints: &mut Vec<usize>) {
+        if ctx.has_system
+            && let Some(&p) = ctx.ends.first()
+        {
+            prefix_hints.push(p);
+        }
+        if ctx.ends.len() >= 2 {
+            prefix_hints.push(ctx.ends[ctx.ends.len() - 2]);
+        }
         let trailing = ctx
             .ends
             .last()
@@ -182,5 +192,34 @@ impl Dialect for DeepSeekV41Dialect {
         }
     }
 
-    fn append_prefix_hints(&self, _ctx: &PrefixHintInput<'_>, _prefix_hints: &mut Vec<usize>) {}
+    fn append_prefix_hints(&self, ctx: &PrefixHintInput<'_>, prefix_hints: &mut Vec<usize>) {
+        // DSv4.1 omits `<｜end▁of▁sentence｜>` after system and user turns;
+        // system + tools ends right before the first `<｜User｜>` control token.
+        if ctx.has_system
+            && let Some(user_id) = ctx.user_start_id
+            && let Some(pos) = ctx.input.iter().position(|&id| id == user_id)
+            && pos > 0
+        {
+            prefix_hints.push(pos);
+        }
+        // Every completed assistant turn ends with `<｜end▁of▁sentence｜>`;
+        // checkpoint the latest assistant turn rather than the second-to-last.
+        if let Some(&last_assistant_end) = ctx.ends.last() {
+            prefix_hints.push(last_assistant_end);
+        }
+        if ctx.thinking && !ctx.preserve_thinking {
+            let trailing = ctx
+                .ends
+                .last()
+                .copied()
+                .unwrap_or(0)
+                .max(ctx.input.len().saturating_sub(12));
+            if let Some(open) = ctx.think_start_id
+                && let Some(position) = ctx.input[trailing..].iter().rposition(|&id| id == open)
+            {
+                // Non-preserved reasoning replaces `<think>` with `</think>` on the next turn.
+                prefix_hints.push(trailing + position);
+            }
+        }
+    }
 }

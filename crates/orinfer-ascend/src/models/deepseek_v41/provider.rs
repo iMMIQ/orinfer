@@ -25,19 +25,21 @@ impl memory::Pressure<memory::Requirement> for Runtime {
         Ok(reclaimed)
     }
 }
-/// Admission pressure protects the incoming request's matched device prefix
+/// Admission pressure protects the incoming request's matched device/host prefix
 /// against self-eviction and keeps one idle owner arena so `owner_requirement`
 /// computed with `new_banks = 0` stays valid through `StartOwner`.
 struct AdmissionPressure<'a> {
     runtime: &'a mut Runtime,
     protected: Option<u64>,
+    protected_host: Option<u64>,
 }
 impl memory::Pressure<memory::Requirement> for AdmissionPressure<'_> {
     fn fits(&mut self, requirement: memory::Requirement) -> Result<bool> {
         self.runtime.team.has_budget(requirement)
     }
     fn evict_prefix(&mut self) -> Result<bool> {
-        self.runtime.evict_for_pressure(self.protected)
+        self.runtime
+            .evict_for_pressure_with_policy(self.protected, self.protected_host, false)
     }
     fn evict_program(&mut self) -> Result<bool> {
         let reclaimed = self.runtime.team.reclaim_programs_for_admission()?;
@@ -171,7 +173,7 @@ pub struct Runtime {
     speculation_policy: dspark::Policy,
     speculation: crate::mtp::Statistics,
     next_slot: usize,
-    pressure_offload_ready_at: Option<Instant>,
+    pressure_offload_budget: offload::PressureOffloadBudget,
     health: HealthCounters,
 }
 #[derive(Default)]
@@ -244,7 +246,7 @@ impl Request {
         for (position, output) in target.iter().enumerate() {
             let token = self.accept_device(output)?;
             tokens.push(token);
-            if draft.get(position) != Some(&token) || self.decoder.finished() {
+            if draft.get(position) != Some(&token) || self.decoder.stopped() {
                 break;
             }
         }
@@ -425,7 +427,7 @@ impl Runtime {
             speculation_policy,
             speculation: Default::default(),
             next_slot: 1,
-            pressure_offload_ready_at: None,
+            pressure_offload_budget: Default::default(),
             health: Default::default(),
         })
     }
@@ -724,9 +726,14 @@ impl Runtime {
         {
             return Ok(true);
         }
-        let (shared_tokens, protected) = match matched {
-            Some((false, key)) => (self.cache.device.entries[&key].tokens.len(), Some(key)),
-            _ => (0, None),
+        let (shared_tokens, protected, protected_host) = match matched {
+            Some((false, key)) => (
+                self.cache.device.entries[&key].tokens.len(),
+                Some(key),
+                None,
+            ),
+            Some((true, key)) => (0, None, Some(key)),
+            None => (0, None, None),
         };
         let (needed, fits) = self.team.check_owner_budget(
             total_tokens,
@@ -744,16 +751,23 @@ impl Runtime {
             let mut pressure = AdmissionPressure {
                 runtime: self,
                 protected,
+                protected_host,
             };
             return memory::ensure_budget(&mut pressure, needed);
         }
         let cached = matched.map_or(0, |hit| self.entry(hit).tokens.len());
         if input.input_tokens.len().saturating_sub(cached) > capacity {
-            // Reclaim stale device prefixes directly on device (without
-            // synchronous PCIe offload) so cold prompts do not stall behind
-            // full device caches or trigger prolonged memory_guard drains.
-            if self.cache.device.bytes > 0 {
+            // Only reclaim inactive device prefixes when evicting them can
+            // actually cover the deficit; otherwise wait for active owners to
+            // finish without shredding cached prefixes on every decode step.
+            let deficit = self.team.cached_deficit(needed);
+            if deficit > 0 && self.reclaimable_inactive_device_bytes(protected) >= deficit {
                 let spill_start = Instant::now();
+                let time_budget = if self.cache.host.budget > 0 {
+                    0.05
+                } else {
+                    0.02
+                };
                 for _ in 0..16 {
                     let target = self
                         .team
@@ -761,11 +775,11 @@ impl Runtime {
                         .saturating_add(32 << 20)
                         .max(64 << 20);
                     let evicted = if self.cache.host.budget > 0 {
-                        self.evict_for_pressure(protected)?
+                        self.evict_for_pressure_with_policy(protected, protected_host, true)?
                     } else {
-                        self.evict_fast_except(protected, 64, target)?
+                        self.evict_fast_inactive_except(protected, 64, target)?
                     };
-                    if spill_start.elapsed().as_secs_f64() >= 0.02 || !evicted {
+                    if spill_start.elapsed().as_secs_f64() >= time_budget || !evicted {
                         break;
                     }
                     if self.team.has_budget(needed)? {
@@ -780,6 +794,7 @@ impl Runtime {
         let mut pressure = AdmissionPressure {
             runtime: self,
             protected,
+            protected_host,
         };
         if memory::reclaim_one(&mut pressure)? {
             memory::ensure_budget(&mut pressure, needed)
@@ -1106,17 +1121,26 @@ impl Runtime {
                     output: head.clone(),
                     host_overhead,
                 };
-                let cache = if host {
-                    &self.cache.host
-                } else {
-                    &self.cache.device
-                };
-                if cache.admission(&snapshot, 0) != Admission::Ready {
-                    if !(if host {
-                        self.evict_host_for(&snapshot)?
-                    } else {
-                        self.evict()?
-                    }) {
+                let mut deferred_host_evicts = Vec::new();
+                if host {
+                    if self.cache.host.admission(&snapshot, 0) != Admission::Ready {
+                        let Some(deferred) = self.evict_host_for(&snapshot)? else {
+                            return Ok(());
+                        };
+                        deferred_host_evicts = deferred;
+                        if self.cache.host.admission(&snapshot, 0) != Admission::Ready {
+                            if !deferred_host_evicts.is_empty() {
+                                self.team.exchange(Command::Evict(deferred_host_evicts))?;
+                            }
+                            return Ok(());
+                        }
+                    }
+                } else if self.cache.device.admission(&snapshot, 0) != Admission::Ready {
+                    if !self.evict_for_incoming(&snapshot)? {
+                        if self.cache.host.budget > 0 {
+                            host = true;
+                            continue;
+                        }
                         return Ok(());
                     }
                     continue;
@@ -1126,7 +1150,10 @@ impl Runtime {
                     && !memory::Requirement::snapshot(incoming)?
                         .fits(min_device_free, min_session_free)
                 {
-                    if !memory::reclaim_one(self)? {
+                    // Never evict active conversation lineages or prewarmed ACL
+                    // Graphs just to store a checkpoint; spill directly to host
+                    // RAM once inactive device prefixes cannot cover `incoming`.
+                    if !self.evict_for_pressure_with_policy(None, None, true)? {
                         if self.cache.host.budget > 0 {
                             host = true;
                             continue;
@@ -1137,12 +1164,18 @@ impl Runtime {
                 }
                 let actual = if host {
                     self.team
-                        .try_host_allocations(request.slot, id, output.is_some(), false)?
+                        .try_host_allocations(request.slot, id, output.is_some(), false)
                 } else {
                     self.team
-                        .try_snapshot_allocations(request.slot, id, output.is_some())?
+                        .try_snapshot_allocations(request.slot, id, output.is_some())
                 };
-                let Some(actual) = actual else {
+                if !deferred_host_evicts.is_empty() {
+                    let evict_res = self.team.exchange(Command::Evict(deferred_host_evicts));
+                    if actual.is_ok() {
+                        evict_res?;
+                    }
+                }
+                let Some(actual) = actual? else {
                     self.health.prefix_save_skips += 1;
                     if !host && self.cache.host.budget > 0 {
                         host = true;
@@ -1606,7 +1639,14 @@ impl Runtime {
         }
         self.defer_release_resident(request.slot);
         self.active.remove(&request.slot);
-        self.active_prefixes.remove(&request.slot);
+        if let Some(key) = self.active_prefixes.remove(&request.slot)
+            && cache
+            && request.failure().is_none()
+        {
+            // Keep the conversation's latest device prefix recent while the
+            // client prepares the next turn.
+            let _ = self.cache.device.mark_recent(key);
+        }
         self.input_windows.retain(|w| w.owner != request.slot);
         if self.active.is_empty() {
             self.capture_credit_s = 0.;
@@ -1859,8 +1899,9 @@ fn should_store_prefill_checkpoint(
             || request.offset.is_multiple_of(period)
             || (request.shared_prefix_wanted && request.offset.is_multiple_of(4096))
             || keep > 0
-                && request.offset >= 512
-                && request.offset.saturating_sub(request.prefix.cached_tokens) >= 512
+                && request.offset >= offload::min_partial_prefix(keep)
+                && request.offset.saturating_sub(request.prefix.cached_tokens)
+                    >= offload::min_partial_prefix(keep)
                 && request.input.len() - request.offset == keep)
 }
 

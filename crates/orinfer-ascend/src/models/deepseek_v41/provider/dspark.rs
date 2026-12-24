@@ -370,7 +370,9 @@ impl Runtime {
                     break;
                 }
                 tokens.push(output.token);
-                if draft.get(position) != Some(&output.token) {
+                if draft.get(position) != Some(&output.token)
+                    || request.decoder.is_eos(output.token)
+                {
                     break;
                 }
             }

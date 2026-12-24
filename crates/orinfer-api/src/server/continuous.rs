@@ -1069,6 +1069,7 @@ impl<'m, 'a> Worker<'m, 'a> {
         let mut admitted_count = 0;
         let mut cached_count = 0;
         let mut cold_deferrals = 0;
+        let mut memory_deferrals = 0;
         let mut drained_for_admission = media_barrier;
         let cold_prompt_capacity = if self.latency {
             self.model.latency_prefill_capacity()
@@ -1212,6 +1213,7 @@ impl<'m, 'a> Worker<'m, 'a> {
                             admitted = true;
                             break;
                         }
+                        memory_deferrals += 1;
                         if costs[i].age_s >= 30. {
                             self.memory_guard
                                 .get_or_insert_with(|| self.waiting[i].id.clone());
@@ -1253,7 +1255,7 @@ impl<'m, 'a> Worker<'m, 'a> {
         }
         if !skip_admission
             && admitted_count == 0
-            && cold_deferrals > 0
+            && (cold_deferrals > 0 || memory_deferrals > 0)
             && prefix_waits == 0
             && deadline_yields == 0
             && self.memory_guard.is_none()
@@ -1489,6 +1491,9 @@ impl<'m, 'a> Worker<'m, 'a> {
                     request
                         .set_constraint(constraint)
                         .expect("Request has not generated tokens");
+                }
+                if !job.prepared.ignore_eos {
+                    request.set_eos_tokens(self.codec.eos.iter().copied().collect());
                 }
                 let cached_text =
                     text_only && request.prefix_statistics().cached_tokens == prompt_tokens;

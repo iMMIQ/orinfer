@@ -232,7 +232,6 @@ pub struct Cache<T> {
     bank_refs: HashMap<u64, (usize, usize)>,
     bank_entries: HashMap<u64, Vec<u64>>,
     entry_banks: HashMap<u64, Vec<(u64, usize)>>,
-    media_entries: usize,
 }
 impl<T: Resident> Cache<T> {
     pub fn new(budget: usize) -> Self {
@@ -247,7 +246,6 @@ impl<T: Resident> Cache<T> {
             bank_refs: HashMap::new(),
             bank_entries: HashMap::new(),
             entry_banks: HashMap::new(),
-            media_entries: 0,
         }
     }
     pub fn match_prefix_by(
@@ -401,9 +399,6 @@ impl<T: Resident> Cache<T> {
     }
     pub fn remove(&mut self, id: u64) -> Option<Entry<T>> {
         let entry = self.entries.remove(&id)?;
-        if !entry.media.0.is_empty() {
-            self.media_entries = self.media_entries.saturating_sub(1);
-        }
         self.root.remove(&entry.tokens, id);
         self.logical_bytes = self.logical_bytes.saturating_sub(entry.bytes);
         if let Some(banks) = self.entry_banks.remove(&id) {
@@ -429,150 +424,71 @@ impl<T: Resident> Cache<T> {
         }
         Some(entry)
     }
-    fn ancestor_depth(&self, entry: &Entry<T>) -> usize {
-        let (mut node, mut depth, mut best) = (&self.root, 0, 0);
-        while let Some(child) = entry.tokens.get(depth).and_then(|id| node.children.get(id)) {
-            depth += child.label.len();
-            if depth >= entry.tokens.len() {
-                break;
-            }
-            for id in &child.endpoints {
-                if self.entries[id].media.common_tokens(&entry.media, depth) == depth {
-                    best = depth;
-                }
-            }
-            node = child;
-        }
-        best
-    }
-    fn ancestor_depths(&self) -> HashMap<u64, usize> {
-        let mut depths = HashMap::with_capacity(self.entries.len());
-        let mut stack: Vec<(usize, &[u64])> = Vec::new();
-        self.collect_ancestor_depths(&self.root, 0, &mut stack, &mut depths);
-        depths
-    }
-    fn collect_ancestor_depths<'a>(
-        &'a self,
-        node: &'a Node,
-        depth: usize,
-        ancestors: &mut Vec<(usize, &'a [u64])>,
-        out: &mut HashMap<u64, usize>,
-    ) {
-        for &id in &node.endpoints {
-            let entry = &self.entries[&id];
-            let best = ancestors
-                .iter()
-                .rev()
-                .find_map(|&(d, ids)| {
-                    ids.iter()
-                        .any(|aid| self.entries[aid].media.common_tokens(&entry.media, d) == d)
-                        .then_some(d)
-                })
-                .unwrap_or(0);
-            out.insert(id, best);
-        }
-        if depth > 0 && !node.endpoints.is_empty() {
-            ancestors.push((depth, &node.endpoints));
-        }
-        for child in node.children.values() {
-            self.collect_ancestor_depths(child, depth + child.label.len(), ancestors, out);
-        }
-        if depth > 0 && !node.endpoints.is_empty() {
-            ancestors.pop();
-        }
-    }
-    fn collect_descendants_affected_by_removal(
-        &self,
-        victim: u64,
-        depths: &HashMap<u64, usize>,
-        out: &mut HashSet<u64>,
-    ) {
-        let Some(entry) = self.entries.get(&victim) else {
-            return;
-        };
-        let v_depth = entry.tokens.len();
-        if v_depth == 0 {
-            return;
-        }
-        let (mut node, mut depth) = (&self.root, 0);
-        while depth < v_depth {
-            let Some(child) = node.children.get(&entry.tokens[depth]) else {
-                return;
-            };
-            depth += child.label.len();
-            node = child;
-        }
-        if self.media_entries == 0 && node.endpoints.len() > 1 {
-            return;
-        }
-        fn walk(
-            node: &Node,
-            v_depth: usize,
-            text_only: bool,
-            depths: &HashMap<u64, usize>,
-            out: &mut HashSet<u64>,
-        ) {
-            for child in node.children.values() {
-                let mut has_endpoint = false;
-                for &eid in &child.endpoints {
-                    has_endpoint = true;
-                    if depths.get(&eid).copied() == Some(v_depth) {
-                        out.insert(eid);
-                    }
-                }
-                if !(text_only && has_endpoint) {
-                    walk(child, v_depth, text_only, depths, out);
+    /// Exact resident bytes held exclusively by entries where `exclude(id)` is
+    /// false. Evicting every non-excluded entry frees at most this many bytes.
+    pub fn reclaimable_bytes_excluding(&self, exclude: impl Fn(u64) -> bool) -> usize {
+        let mut pinned = HashSet::new();
+        for (&id, banks) in &self.entry_banks {
+            if exclude(id) {
+                for &(bank_id, _) in banks {
+                    pinned.insert(bank_id);
                 }
             }
         }
-        walk(node, v_depth, self.media_entries == 0, depths, out);
+        self.bank_refs
+            .iter()
+            .filter(|(bank_id, _)| !pinned.contains(bank_id))
+            .map(|(_, &(bytes, _))| bytes)
+            .sum()
     }
     fn eviction_cost(&self, id: u64, incoming: Option<&BTreeMap<u64, usize>>) -> (bool, bool, f64) {
         let Some(banks) = self.entry_banks.get(&id) else {
             return (incoming.is_some(), false, 1.0);
         };
-        let mut total_share = 0.0f64;
-        let mut reclaimable_share = 0.0f64;
+        let mut total_bytes = 0usize;
+        let mut reclaimable_bytes = 0usize;
         let mut pins_incoming = false;
         for &(bank_id, bytes) in banks {
-            let refs = self.bank_refs.get(&bank_id).map_or(1, |r| r.1).max(1);
-            let share = bytes as f64 / refs as f64;
-            total_share += share;
+            total_bytes = total_bytes.saturating_add(bytes);
             if let Some(incoming) = incoming
                 && incoming.contains_key(&bank_id)
             {
-                if refs == 1 {
+                let refs = self.bank_refs.get(&bank_id).map_or(1, |r| r.1);
+                if refs <= 1 {
                     pins_incoming = true;
                 }
             } else {
-                reclaimable_share += share;
+                reclaimable_bytes = reclaimable_bytes.saturating_add(bytes);
             }
         }
         if incoming.is_some() {
-            let no_progress = reclaimable_share == 0.0;
+            let no_progress = reclaimable_bytes == 0;
             let cost = if no_progress {
-                total_share.max(1.0)
+                total_bytes.max(1) as f64
             } else {
-                reclaimable_share.max(1.0)
+                reclaimable_bytes.max(1) as f64
             };
             (no_progress, pins_incoming, cost)
         } else {
-            (false, false, total_share.max(1.0))
+            (false, false, total_bytes.max(1) as f64)
         }
     }
     fn eviction_score(
         &self,
         id: u64,
         entry: &Entry<T>,
-        parent: usize,
         active: bool,
         prio: bool,
         incoming: Option<&BTreeMap<u64, usize>>,
     ) -> EvictionScore {
         let (no_progress, pins_incoming, cost) = self.eviction_cost(id, incoming);
-        let delta = entry.tokens.len().saturating_sub(parent).max(1) as f64;
+        // Scale-invariant saved-token density: pair full prefix length with full
+        // logical (or non-incoming reclaimable) bytes so deep multi-turn leaves
+        // with small deltas are neither penalized behind stale short prompts nor
+        // artificially inflated by sharing banks with redundant checkpoints.
+        let tokens = entry.tokens.len().max(1) as f64;
         let age = ((self.clock.saturating_sub(entry.used)).saturating_add(1) as f64).sqrt();
-        let util = delta * (1.0 + entry.hits as f64) / (cost * age);
+        let util = tokens * (1.0 + entry.hits as f64) / (cost * age);
         EvictionScore {
             active,
             prio,
@@ -583,9 +499,9 @@ impl<T: Resident> Cache<T> {
             id,
         }
     }
-    /// SegLen-style utility: saved replay distance per amortized resident byte,
-    /// discounted sub-linearly by age so proven hot prefixes resist cold scans.
-    /// Tombstoned parents are skipped when computing distance.
+    /// Saved-token density utility: prefix tokens per logical byte, weighted
+    /// by hit count and discounted sub-linearly by age so proven hot prefixes
+    /// resist cold scans while deep multi-turn leaves outlive older checkpoints.
     pub fn evict_one(&mut self) -> Option<T> {
         self.evict_one_except(None)
     }
@@ -602,9 +518,18 @@ impl<T: Resident> Cache<T> {
     /// Reclaim entries until `incoming` (+ `extra`) fits within `self.budget`,
     /// preferring entries that free bytes outside `incoming`'s banks and
     /// preserving entries that pin `incoming`'s shared banks whenever possible.
-    /// Uses single-pass radix depths and a lazy min-heap to avoid O(K * N * B)
-    /// rescans during multi-victim reclamation.
     pub fn reclaim_for(&mut self, incoming: &dyn Resident, extra: usize) -> Reclaim<T> {
+        self.reclaim_for_except(incoming, extra, None)
+    }
+    /// Like `reclaim_for`, while refusing to evict `protected` (and its
+    /// media-compatible ancestors). If `incoming` cannot fit without evicting
+    /// the protected lineage, returns `Reclaim::TooLarge` without mutating self.
+    pub fn reclaim_for_except(
+        &mut self,
+        incoming: &dyn Resident,
+        extra: usize,
+        protected: Option<u64>,
+    ) -> Reclaim<T> {
         let mut own = BTreeMap::new();
         incoming.allocations(&mut own);
         let standalone = own
@@ -612,6 +537,31 @@ impl<T: Resident> Cache<T> {
             .try_fold(extra, |n, bytes| n.checked_add(*bytes));
         if standalone.is_none_or(|n| n > self.budget) {
             return Reclaim::TooLarge;
+        }
+        let mut protected_set = HashSet::new();
+        if let Some(pid) = protected {
+            self.ancestor_ids(pid, &mut protected_set);
+        }
+        if !protected_set.is_empty() {
+            let mut pinned = HashSet::new();
+            for &pid in &protected_set {
+                if let Some(banks) = self.entry_banks.get(&pid) {
+                    for &(bank_id, _) in banks {
+                        pinned.insert(bank_id);
+                    }
+                }
+            }
+            let pinned_extra = pinned
+                .iter()
+                .filter(|bank_id| !own.contains_key(bank_id))
+                .filter_map(|bank_id| self.bank_refs.get(bank_id).map(|&(bytes, _)| bytes))
+                .try_fold(0usize, |sum, bytes| sum.checked_add(bytes));
+            if pinned_extra
+                .and_then(|p| standalone.and_then(|s| s.checked_add(p)))
+                .is_none_or(|total| total > self.budget)
+            {
+                return Reclaim::TooLarge;
+            }
         }
         let mut added: usize = own
             .iter()
@@ -626,26 +576,18 @@ impl<T: Resident> Cache<T> {
         {
             return Reclaim::Ready(Vec::new());
         }
-        let mut depths = self.ancestor_depths();
         let mut versions: HashMap<u64, u64> = HashMap::with_capacity(self.entries.len());
         let mut heap: BinaryHeap<Reverse<(EvictionScore, u64)>> = self
             .entries
             .iter()
+            .filter(|(id, _)| !protected_set.contains(id))
             .map(|(&id, entry)| {
-                let score = self.eviction_score(
-                    id,
-                    entry,
-                    depths.get(&id).copied().unwrap_or(0),
-                    false,
-                    false,
-                    Some(&own),
-                );
+                let score = self.eviction_score(id, entry, false, false, Some(&own));
                 versions.insert(id, 0);
                 Reverse((score, 0))
             })
             .collect();
         let mut evicted = Vec::new();
-        let mut desc_dirty = HashSet::new();
         let mut bank_dirty = HashSet::new();
         while !self
             .bytes
@@ -663,20 +605,20 @@ impl<T: Resident> Cache<T> {
             let Some(victim) = victim else {
                 return Reclaim::TooLarge;
             };
-            desc_dirty.clear();
             bank_dirty.clear();
-            self.collect_descendants_affected_by_removal(victim, &depths, &mut desc_dirty);
             if let Some(banks) = self.entry_banks.get(&victim) {
                 for &(bank_id, _) in banks {
-                    let refs = self.bank_refs.get(&bank_id).map_or(0, |r| r.1);
-                    if refs <= 1 {
-                        if let Some(&in_bytes) = own.get(&bank_id) {
+                    if let Some(&in_bytes) = own.get(&bank_id) {
+                        let refs = self.bank_refs.get(&bank_id).map_or(0, |r| r.1);
+                        if refs <= 1 {
                             added = added.saturating_add(in_bytes);
-                        }
-                    } else if let Some(owners) = self.bank_entries.get(&bank_id) {
-                        for &owner in owners {
-                            if owner != victim {
-                                bank_dirty.insert(owner);
+                        } else if refs == 2
+                            && let Some(owners) = self.bank_entries.get(&bank_id)
+                        {
+                            for &owner in owners {
+                                if owner != victim {
+                                    bank_dirty.insert(owner);
+                                }
                             }
                         }
                     }
@@ -686,7 +628,6 @@ impl<T: Resident> Cache<T> {
                 continue;
             };
             versions.remove(&victim);
-            depths.remove(&victim);
             evicted.push(entry.snapshot);
             if self
                 .bytes
@@ -694,13 +635,6 @@ impl<T: Resident> Cache<T> {
                 .is_some_and(|n| n <= self.budget)
             {
                 break;
-            }
-            for &id in &desc_dirty {
-                if let Some(entry) = self.entries.get(&id) {
-                    let depth = self.ancestor_depth(entry);
-                    depths.insert(id, depth);
-                    bank_dirty.insert(id);
-                }
             }
             for &id in &bank_dirty {
                 let Some(entry) = self.entries.get(&id) else {
@@ -710,14 +644,7 @@ impl<T: Resident> Cache<T> {
                     continue;
                 };
                 *ver += 1;
-                let score = self.eviction_score(
-                    id,
-                    entry,
-                    depths.get(&id).copied().unwrap_or(0),
-                    false,
-                    false,
-                    Some(&own),
-                );
+                let score = self.eviction_score(id, entry, false, false, Some(&own));
                 heap.push(Reverse((score, *ver)));
             }
         }
@@ -766,6 +693,41 @@ impl<T: Resident> Cache<T> {
     ) -> Option<u64> {
         self.victim_with_priority(protected, false, active_prompt)
     }
+    /// Strictly select only inactive entries (excluding `protected` and any
+    /// entry where `active_prompt(id)` is true). Returns `None` if only active
+    /// or protected entries remain.
+    pub fn victim_inactive_except(
+        &self,
+        protected: Option<u64>,
+        active_prompt: impl Fn(u64) -> bool,
+    ) -> Option<u64> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let mut best: Option<EvictionScore> = None;
+        for (&id, entry) in &self.entries {
+            if Some(id) == protected || active_prompt(id) {
+                continue;
+            }
+            let score = self.eviction_score(id, entry, false, false, None);
+            if best.is_none_or(|current| score < current) {
+                best = Some(score);
+            }
+        }
+        best.map(|score| score.id)
+    }
+    /// Incoming-bank-aware victim selection that avoids evicting entries
+    /// pinning `incoming`'s shared banks while respecting active lineages.
+    pub fn victim_for_incoming_with_active(
+        &self,
+        protected: Option<u64>,
+        active_prompt: impl Fn(u64) -> bool,
+        incoming: &dyn Resident,
+    ) -> Option<u64> {
+        let mut own = BTreeMap::new();
+        incoming.allocations(&mut own);
+        self.victim_for_incoming(protected, false, active_prompt, Some(&own))
+    }
 
     /// GPU capture preserves live prompts first, then favors prompt
     /// checkpoints and proven continuations over unproven generated tails.
@@ -792,7 +754,6 @@ impl<T: Resident> Cache<T> {
         if self.entries.is_empty() {
             return None;
         }
-        let depths = self.ancestor_depths();
         let mut best: Option<EvictionScore> = None;
         for (&id, entry) in &self.entries {
             if Some(id) == protected {
@@ -805,8 +766,7 @@ impl<T: Resident> Cache<T> {
             {
                 continue;
             }
-            let parent = depths.get(&id).copied().unwrap_or(0);
-            let score = self.eviction_score(id, entry, parent, active, prio, incoming);
+            let score = self.eviction_score(id, entry, active, prio, incoming);
             if best.is_none_or(|current| score < current) {
                 best = Some(score);
             }
@@ -818,9 +778,6 @@ impl<T: Resident> Cache<T> {
         self.next_id += 1;
         entry.used = self.clock;
         let id = self.next_id;
-        if !entry.media.0.is_empty() {
-            self.media_entries += 1;
-        }
         let mut own = BTreeMap::new();
         entry.snapshot.allocations(&mut own);
         let banks: Vec<(u64, usize)> = own.into_iter().collect();
@@ -848,7 +805,6 @@ impl<T: Resident> Cache<T> {
         self.bank_refs.clear();
         self.bank_entries.clear();
         self.entry_banks.clear();
-        self.media_entries = 0;
         std::mem::take(&mut self.entries)
             .into_values()
             .map(|e| e.snapshot)

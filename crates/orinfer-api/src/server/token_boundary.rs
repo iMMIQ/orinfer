@@ -970,4 +970,134 @@ pub(super) mod tests {
             );
         }
     }
+
+    #[test]
+    fn deepseek_prefix_hints_cover_system_latest_assistant_and_non_preserved_thinking() {
+        let codec = codec();
+        let user_id = codec.tokenizer.token_to_id("<｜User｜>").unwrap();
+        let eos_id = codec
+            .tokenizer
+            .token_to_id("<｜end▁of▁sentence｜>")
+            .unwrap();
+        let think_id = codec.tokenizer.token_to_id("<think>").unwrap();
+        let prep = |body: serde_json::Value| {
+            codec
+                .prepare(
+                    serde_json::from_value(body).unwrap(),
+                    "test",
+                    8192,
+                    None,
+                    &mut crate::server::preparation::Context::unbounded(),
+                )
+                .unwrap()
+        };
+
+        // 1. First turn with explicit system prompt hints exact `<｜User｜>` boundary.
+        let sys_only = prep(json!({
+            "model": "test",
+            "enable_thinking": false,
+            "messages": [
+                {"role": "system", "content": "You are a helpful coding assistant."},
+                {"role": "user", "content": "Hello"}
+            ],
+            "max_tokens": 16
+        }));
+        let sys_end = sys_only.input.iter().position(|&id| id == user_id).unwrap();
+        assert_eq!(sys_only.prefix_hints, vec![sys_end]);
+
+        // 2. First turn with tools (and no explicit system message) hints end of tool catalog.
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}}
+                }
+            }
+        })];
+        let tools_first = prep(json!({
+            "model": "test",
+            "enable_thinking": true,
+            "tools": tools,
+            "messages": [
+                {"role": "user", "content": "Open README"}
+            ],
+            "max_tokens": 16
+        }));
+        let tools_end = tools_first
+            .input
+            .iter()
+            .position(|&id| id == user_id)
+            .unwrap();
+        // With tools, `preserve_thinking` defaults to true so no pre-`<think>` hint is added.
+        assert_eq!(tools_first.prefix_hints, vec![tools_end]);
+
+        // 3. Multi-turn with tools hints BOTH system+tools boundary AND latest assistant EOS
+        // (not the stale second-to-last assistant turn).
+        let multi_tools = prep(json!({
+            "model": "test",
+            "enable_thinking": true,
+            "tools": tools,
+            "messages": [
+                {"role": "system", "content": "Shared system prompt"},
+                {"role": "user", "content": "Turn 1"},
+                {"role": "assistant", "reasoning_content": "r1", "content": "Reply 1"},
+                {"role": "user", "content": "Turn 2"},
+                {"role": "assistant", "reasoning_content": "r2", "content": "Reply 2"},
+                {"role": "user", "content": "Turn 3"}
+            ],
+            "max_tokens": 16
+        }));
+        let first_user = multi_tools
+            .input
+            .iter()
+            .position(|&id| id == user_id)
+            .unwrap();
+        let eos_positions: Vec<_> = multi_tools
+            .input
+            .iter()
+            .enumerate()
+            .filter(|&(_, &id)| id == eos_id)
+            .map(|(i, _)| i + 1)
+            .collect();
+        assert_eq!(eos_positions.len(), 2);
+        assert_eq!(
+            multi_tools.prefix_hints,
+            vec![first_user, *eos_positions.last().unwrap()]
+        );
+
+        // 4. Thinking without tools (`preserve_thinking=false` default) hints pre-`<think>`
+        // so turn N+1 (which replaces historical `<think>` with `</think>`) hits turn N's prompt.
+        let turn1 = prep(json!({
+            "model": "test",
+            "enable_thinking": true,
+            "messages": [
+                {"role": "system", "content": "Shared system prompt"},
+                {"role": "user", "content": "Question one"}
+            ],
+            "max_tokens": 16
+        }));
+        let t1_sys = turn1.input.iter().position(|&id| id == user_id).unwrap();
+        let t1_think = turn1.input.iter().rposition(|&id| id == think_id).unwrap();
+        assert_eq!(turn1.prefix_hints, vec![t1_sys, t1_think]);
+
+        let turn2 = prep(json!({
+            "model": "test",
+            "enable_thinking": true,
+            "messages": [
+                {"role": "system", "content": "Shared system prompt"},
+                {"role": "user", "content": "Question one"},
+                {"role": "assistant", "reasoning_content": "thought", "content": "Answer one"},
+                {"role": "user", "content": "Question two"}
+            ],
+            "max_tokens": 16
+        }));
+        assert!(
+            turn2.input.starts_with(&turn1.input[..t1_think]),
+            "turn 2 must match turn 1 up to the pre-<think> hint"
+        );
+        assert!(!turn2.input.starts_with(&turn1.input));
+    }
 }
