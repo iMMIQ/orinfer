@@ -56,9 +56,9 @@ Ensure the Git working tree is clean, workspace versions are updated, and an ann
 
 ```bash
 uv run --locked python -m tools.release.package \
-  --version v0.5.6 \
+  --version v0.5.7 \
   --operators /path/to/execution-package.tar.xz \
-  --output artifacts/releases/v0.5.6
+  --output artifacts/releases/v0.5.7
 ```
 
 - Verifies `aarch64` ELF target, binary `--version`, clean Git revision, and every execution package's ABI/digest/architecture contract (`configs/architecture-contract.json`).
