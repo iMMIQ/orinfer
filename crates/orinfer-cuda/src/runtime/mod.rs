@@ -54,6 +54,7 @@ pub struct ModelRuntime {
     buffer_uploads: std::collections::HashMap<String, usize>,
     idle_admission_since: Option<Instant>,
     last_cache_trim: Option<(Instant, requests::CacheTrimSnapshot)>,
+    idle_warmup_stage: u8,
 }
 impl ModelRuntime {
     pub fn expert_cache_statistics(&self) -> Option<crate::execution::ExpertCacheStatistics> {
@@ -91,7 +92,8 @@ impl ModelRuntime {
         options.configure_mtp(&mut prepared.plan)?;
         let preload = startup::kernels(&prepared.plan, prepared.execution_model.as_ref())?;
         let indirect_packets = prepared.plan.packet_table().is_some();
-        let (execution, mut stats) = Executor::load(&prepared, options, &preload)?;
+        let (execution, mut stats) =
+            Executor::load_split(&prepared, options, &preload.core, &preload.opportunistic)?;
         prepared.execution_model.warm_inputs();
         stats.load_to_ready_s = started.elapsed().as_secs_f64();
         eprintln!(
@@ -180,6 +182,7 @@ impl ModelRuntime {
             buffer_uploads,
             idle_admission_since: None,
             last_cache_trim: None,
+            idle_warmup_stage: 0,
         })
     }
     fn prepare_inputs(&self, tokens: &[u32], history: &[u32]) -> Result<()> {
@@ -449,6 +452,9 @@ impl crate::model::ModelProvider for ModelRuntime {
     }
     fn warmup_serving(&mut self, max_active: usize) -> Result<()> {
         ModelRuntime::warmup_serving(self, max_active)
+    }
+    fn warmup_idle_step(&mut self, max_active: usize) -> Result<bool> {
+        ModelRuntime::warmup_idle_step(self, max_active)
     }
     fn generate(
         &mut self,

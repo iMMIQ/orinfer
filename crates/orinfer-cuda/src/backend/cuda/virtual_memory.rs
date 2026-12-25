@@ -54,19 +54,22 @@ impl Reservation {
             .sum()
     }
     pub(crate) fn reserve(s: &Session, bytes: usize, stride: usize) -> Result<Self> {
-        let prop = properties(s.device);
-        let mut granularity = 0;
+        let mut granularity = s.vmm_granularity.get();
         let mut address = 0;
         // SAFETY: repr(C) properties match CUDA 12.6 cuda.h; pointers are live.
         unsafe {
-            check(
-                sys::cuMemGetAllocationGranularity(
-                    &mut granularity,
-                    &prop,
-                    sys::CUmemAllocationGranularity_flags::CU_MEM_ALLOC_GRANULARITY_MINIMUM,
-                ),
-                "VMM granularity",
-            )?;
+            if granularity == 0 {
+                let prop = properties(s.device);
+                check(
+                    sys::cuMemGetAllocationGranularity(
+                        &mut granularity,
+                        &prop,
+                        sys::CUmemAllocationGranularity_flags::CU_MEM_ALLOC_GRANULARITY_MINIMUM,
+                    ),
+                    "VMM granularity",
+                )?;
+                s.vmm_granularity.set(granularity);
+            }
             let bytes = round_up(bytes, granularity)?;
             check(
                 sys::cuMemAddressReserve(&mut address, bytes, granularity, 0, 0),

@@ -219,7 +219,13 @@ pub(crate) fn create(request: CreateRequest) -> Result<crate::registry::Built> {
             .ok_or("Missing CPU input assets")?,
         request.verify_weights,
     )?;
-    let metadata = request.metadata;
+    let mut metadata = request.metadata;
+    if metadata.programs.contains_key("flash_decode/packet/inputs")
+        && !metadata.batch_profiles.is_empty()
+        && !metadata.batch_profiles.contains(&1)
+    {
+        metadata.batch_profiles.insert(0, 1);
+    }
     let created = CreatedPlan {
         expert_banks: request.expert_banks,
         metadata: metadata.clone(),

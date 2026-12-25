@@ -153,11 +153,13 @@ pub(crate) struct Session {
     pub(crate) driver: Driver,
     pub(crate) device: i32,
     pub(crate) integrated: bool,
+    pub(crate) vmm_granularity: std::cell::Cell<usize>,
     pub(crate) previous: sys::CUcontext,
     pub(crate) retained: bool,
     pub(crate) l2_persisting: bool,
     pub(crate) stream: sys::CUstream,
     pub(crate) buffers: Vec<u64>,
+    pub(crate) weight_arenas: std::cell::RefCell<Vec<u64>>,
     pub(crate) virtual_buffers: std::cell::RefCell<virtual_memory::Reservations>,
     pub(crate) workspace_buffers: std::cell::RefCell<virtual_memory::Reservations>,
     pub(crate) expert_buffers: std::cell::RefCell<virtual_memory::Reservations>,
@@ -184,11 +186,13 @@ impl Session {
             driver,
             device: 0,
             integrated: false,
+            vmm_granularity: std::cell::Cell::new(0),
             previous: ptr::null_mut(),
             retained: false,
             l2_persisting: false,
             stream: ptr::null_mut(),
             buffers: vec![],
+            weight_arenas: Default::default(),
             virtual_buffers: Default::default(),
             workspace_buffers: Default::default(),
             expert_buffers: Default::default(),
@@ -333,7 +337,11 @@ impl Session {
                     "free KV address reservation",
                 );
             }
-            for buffer in self.buffers.drain(..) {
+            for buffer in self
+                .buffers
+                .drain(..)
+                .chain(self.weight_arenas.get_mut().drain(..))
+            {
                 record(sys::cuMemFree_v2(buffer), "free buffer");
             }
             for module in self.modules.get_mut().drain(..) {

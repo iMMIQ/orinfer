@@ -4,7 +4,7 @@ use crate::{
     artifact::Result,
     weights::{
         TensorSource,
-        read::{ALIGNMENT, Reader},
+        read::{ALIGNMENT, Batch, Plan, Reader},
     },
 };
 use std::{
@@ -146,17 +146,43 @@ impl<'a> Staging<'a> {
     }
 }
 
-#[derive(Clone)]
 struct Job {
     slot: usize,
-    source: Arc<TensorSource>,
-    offset: usize,
-    bytes: usize,
-    destination: u64,
+    batch: Batch,
     // A slot is exclusively borrowed by exactly one job. The coordinator only
     // dispatches it after its previous DMA event completes; all readers join
     // before the CUDA owner frees this allocation. Integers carry no CUDA API.
     pointer: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TransferRun {
+    owner: usize,
+    within: usize,
+    destination: u64,
+    bytes: usize,
+}
+
+/// Coalesce adjacent host/device transfers only within the same GPU allocation;
+/// CUDA rejects single `cuMemcpyHtoDAsync` calls spanning separate allocations
+/// even when their virtual addresses happen to be contiguous.
+fn coalesce_transfers(mut runs: Vec<TransferRun>) -> Vec<TransferRun> {
+    if runs.len() <= 1 {
+        return runs;
+    }
+    let mut out: Vec<TransferRun> = Vec::with_capacity(runs.len());
+    for run in runs.drain(..) {
+        if let Some(last) = out.last_mut()
+            && last.owner == run.owner
+            && last.within + last.bytes == run.within
+            && last.destination + last.bytes as u64 == run.destination
+        {
+            last.bytes += run.bytes;
+            continue;
+        }
+        out.push(run);
+    }
+    out
 }
 
 pub(super) fn upload(
@@ -164,43 +190,47 @@ pub(super) fn upload(
     uploads: Vec<Upload>,
     workers: usize,
 ) -> Result<Statistics> {
-    upload_with_idle(session, uploads, workers, &mut || Ok(false))
+    if uploads.is_empty() {
+        return Ok(Statistics::default());
+    }
+    let mut sources = Vec::with_capacity(uploads.len());
+    let mut destinations = Vec::with_capacity(uploads.len());
+    for upload in uploads {
+        upload
+            .destination
+            .checked_add(upload.source.bytes as u64)
+            .ok_or("Weight upload address overflow")?;
+        sources.push(upload.source);
+        destinations.push(upload.destination);
+    }
+    upload_pipelined(
+        session,
+        sources,
+        workers,
+        &mut |key| Ok((key, destinations[key])),
+        &mut || Ok(false),
+    )
 }
 
-pub(super) fn upload_with_idle(
+/// Merge adjacent source tensors into bounded sequential reads and pipeline
+/// disk I/O with lazy destination allocation, async HtoD DMA, and idle CUDA work.
+/// `resolve_destination` returns `(allocation_owner_id, base_device_address)`.
+pub(super) fn upload_pipelined(
     session: &Session,
-    mut uploads: Vec<Upload>,
+    sources: Vec<TensorSource>,
     workers: usize,
+    resolve_destination: &mut dyn FnMut(usize) -> Result<(usize, u64)>,
     idle: &mut dyn FnMut() -> Result<bool>,
 ) -> Result<Statistics> {
     if !(1..=32).contains(&workers) {
         return Err("Weight reader count must be 1..32".into());
     }
-    if uploads.is_empty() {
+    if sources.is_empty() {
         return Ok(Statistics::default());
     }
-    for upload in &uploads {
-        upload
-            .destination
-            .checked_add(upload.source.bytes as u64)
-            .ok_or("Weight upload address overflow")?;
-    }
-    uploads
-        .sort_by(|a, b| (&a.source.path, a.source.offset).cmp(&(&b.source.path, b.source.offset)));
-    let pool = Staging::new(session, (workers * 2).min(32))?;
-    let mut pending = uploads.into_iter().flat_map(|upload| {
-        let source = Arc::new(upload.source);
-        let destination = upload.destination;
-        (0..source.bytes).step_by(PAYLOAD_BYTES).map(move |offset| {
-            let bytes = (source.bytes - offset).min(PAYLOAD_BYTES);
-            (
-                Arc::clone(&source),
-                offset,
-                bytes,
-                destination + offset as u64,
-            )
-        })
-    });
+    let mut plan = Plan::new(sources.into_iter().enumerate().collect(), PAYLOAD_BYTES)?;
+    let slot_count = (workers * 4).clamp(8, 24);
+    let pool = Staging::new(session, slot_count)?;
     std::thread::scope(|scope| {
         let (jobs_tx, jobs_rx) = mpsc::sync_channel::<Job>(pool.slots.len());
         let jobs_rx = Arc::new(Mutex::new(jobs_rx));
@@ -219,7 +249,7 @@ pub(super) fn upload_with_idle(
                     let target = unsafe {
                         std::slice::from_raw_parts_mut(job.pointer as *mut u8, SLOT_BYTES)
                     };
-                    let result = reader.read(&job.source, job.offset, job.bytes, target);
+                    let result = reader.read(&job.batch.source, 0, job.batch.source.bytes, target);
                     if done.send((job, result)).is_err() {
                         break;
                     }
@@ -227,32 +257,26 @@ pub(super) fn upload_with_idle(
             });
         }
         drop(done_tx);
-        let enqueue =
-            |slot: usize,
-             pending: &mut dyn Iterator<Item = (Arc<TensorSource>, usize, usize, u64)>|
-             -> Result<bool> {
-                let Some((source, offset, bytes, destination)) = pending.next() else {
-                    return Ok(false);
-                };
-                jobs_tx
-                    .send(Job {
-                        slot,
-                        source,
-                        offset,
-                        bytes,
-                        destination,
-                        pointer: pool.slots[slot].pointer as usize,
-                    })
-                    .map_err(|_| "Weight reader queue closed")?;
-                Ok(true)
+        let enqueue = |slot: usize, plan: &mut Plan| -> Result<bool> {
+            let Some(batch) = plan.next() else {
+                return Ok(false);
             };
+            jobs_tx
+                .send(Job {
+                    slot,
+                    batch,
+                    pointer: pool.slots[slot].pointer as usize,
+                })
+                .map_err(|_| "Weight reader queue closed")?;
+            Ok(true)
+        };
         let result = (|| {
             let mut active = 0;
             let mut reading = 0;
             let mut in_flight = VecDeque::new();
             let mut statistics = Statistics::default();
             for slot in 0..pool.slots.len() {
-                reading += usize::from(enqueue(slot, &mut pending)?);
+                reading += usize::from(enqueue(slot, &mut plan)?);
             }
             active += reading;
             while active != 0 {
@@ -277,7 +301,7 @@ pub(super) fn upload_with_idle(
                         }
                     }
                     in_flight.pop_front();
-                    if enqueue(index, &mut pending)? {
+                    if enqueue(index, &mut plan)? {
                         reading += 1;
                     } else {
                         active -= 1;
@@ -293,18 +317,37 @@ pub(super) fn upload_with_idle(
                 reading -= 1;
                 let skip = result?;
                 let slot = &pool.slots[job.slot];
-                // SAFETY: CPU read completed; GPU allocation covers this chunk.
+                let mut runs = Vec::with_capacity(job.batch.pieces.len());
+                for piece in &job.batch.pieces {
+                    let (owner, base) = resolve_destination(piece.key)?;
+                    let destination = base
+                        .checked_add(piece.offset as u64)
+                        .ok_or("Weight upload address overflow")?;
+                    destination
+                        .checked_add(piece.bytes as u64)
+                        .ok_or("Weight upload address overflow")?;
+                    runs.push(TransferRun {
+                        owner,
+                        within: piece.within,
+                        destination,
+                        bytes: piece.bytes,
+                    });
+                }
+                let runs = coalesce_transfers(runs);
+                // SAFETY: CPU read completed; GPU allocation covers every piece.
                 // The event completes before the slot is returned to a reader.
                 unsafe {
-                    check(
-                        sys::cuMemcpyHtoDAsync_v2(
-                            job.destination,
-                            slot.pointer.add(skip),
-                            job.bytes,
-                            session.stream,
-                        ),
-                        "stream weight chunk",
-                    )?;
+                    for run in runs {
+                        check(
+                            sys::cuMemcpyHtoDAsync_v2(
+                                run.destination,
+                                slot.pointer.add(skip + run.within),
+                                run.bytes,
+                                session.stream,
+                            ),
+                            "stream weight chunk",
+                        )?;
+                    }
                     check(
                         sys::cuEventRecord(slot.event, session.stream),
                         "weight upload event",
@@ -360,6 +403,54 @@ mod tests {
         assert_eq!(
             receive(&rx, &mut || panic!("closed readers must stop")).unwrap_err(),
             "Weight readers stopped"
+        );
+    }
+
+    #[test]
+    fn coalesces_contiguous_host_and_device_transfer_runs() {
+        let runs = coalesce_transfers(vec![
+            TransferRun {
+                owner: 0,
+                within: 0,
+                destination: 1000,
+                bytes: 256,
+            },
+            TransferRun {
+                owner: 0,
+                within: 256,
+                destination: 1256,
+                bytes: 512,
+            },
+            // Adjacent virtual address in a distinct CUDA allocation must not merge.
+            TransferRun {
+                owner: 1,
+                within: 768,
+                destination: 1768,
+                bytes: 128,
+            },
+            TransferRun {
+                owner: 1,
+                within: 896,
+                destination: 1896,
+                bytes: 64,
+            },
+        ]);
+        assert_eq!(
+            runs,
+            vec![
+                TransferRun {
+                    owner: 0,
+                    within: 0,
+                    destination: 1000,
+                    bytes: 768,
+                },
+                TransferRun {
+                    owner: 1,
+                    within: 768,
+                    destination: 1768,
+                    bytes: 192,
+                },
+            ]
         );
     }
 
@@ -487,8 +578,7 @@ mod gpu_tests {
                 .unwrap();
             }
             assert_eq!(readback, data[173..]);
-            // More jobs than staging slots, intentionally reversed in file
-            // order, exercise descriptor reuse and event-gated slot recycling.
+            // Adjacent pieces coalesce into one read chunk and one DMA run.
             let pieces = (0..97)
                 .rev()
                 .map(|i| Upload {
@@ -501,10 +591,38 @@ mod gpu_tests {
                 })
                 .collect();
             let stats = upload(&session, pieces, workers).unwrap();
-            assert_eq!(stats.chunks, 97);
+            assert_eq!(stats.chunks, 1);
             let mut compact = vec![0u8; 97 * 137];
             // SAFETY: The complete upload drained all slot events and the
             // registered destination covers this compact readback extent.
+            unsafe {
+                check(
+                    sys::cuMemcpyDtoH_v2(compact.as_mut_ptr().cast(), destination, compact.len()),
+                    "test adjacent readback",
+                )
+                .unwrap();
+            }
+            assert_eq!(compact, data[173..173 + 97 * 137]);
+            // Non-adjacent pieces exercise descriptor reuse and event-gated slot
+            // recycling across more chunks than staging slots.
+            let scattered = (0..97)
+                .rev()
+                .map(|i| Upload {
+                    source: TensorSource {
+                        path: path.clone(),
+                        offset: 173 + i * 138,
+                        bytes: 137,
+                    },
+                    destination: destination + (i * 137) as u64,
+                })
+                .collect();
+            let stats = upload(&session, scattered, workers).unwrap();
+            assert_eq!(stats.chunks, 97);
+            let expected: Vec<u8> = (0..97)
+                .flat_map(|i| data[173 + i * 138..173 + i * 138 + 137].iter().copied())
+                .collect();
+            // SAFETY: The complete upload drained all slot events and the
+            // registered destination covers this scattered readback extent.
             unsafe {
                 check(
                     sys::cuMemcpyDtoH_v2(compact.as_mut_ptr().cast(), destination, compact.len()),
@@ -512,7 +630,7 @@ mod gpu_tests {
                 )
                 .unwrap();
             }
-            assert_eq!(compact, data[173..173 + 97 * 137]);
+            assert_eq!(compact, expected);
         }
         std::fs::remove_file(path).unwrap();
     }

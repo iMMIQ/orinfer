@@ -87,101 +87,7 @@ pub(super) struct CacheTrimSnapshot {
 const CACHE_TRIM_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl ModelRuntime {
-    /// Pre-warm multi-request sequence workspaces, shared indirect decode CUDA
-    /// graphs, batched GPU sampling scratch, and reusable prefix snapshot slabs
-    /// before serving traffic so initial requests avoid cold driver/mapping latency.
-    pub fn warmup_serving(&mut self, max_active: usize) -> Result<()> {
-        let greedy = crate::sampling::Options {
-            temperature: 0.0,
-            ..Default::default()
-        };
-        let _ = self.generate(&[0], None, 1, &greedy, || false, |_| true)?;
-        // Pre-warm native prefill programs (workspaces + both medium and large-M
-        // cubin choices) before serving traffic so initial prompts avoid cold
-        // driver/mapping latency.
-        for warm_len in [512usize, 1200] {
-            if self
-                .manifest
-                .prefill_plans
-                .iter()
-                .any(|p| p.accepts(warm_len))
-                && self.manifest.max_context >= warm_len + 8
-            {
-                let dummy_prefill = vec![0u32; warm_len];
-                let _ = self.generate(&dummy_prefill, None, 1, &greedy, || false, |_| true);
-            }
-        }
-        let count = max_active.min(4);
-        if !self.manifest.batch_profiles.is_empty() && count > 1 && self.manifest.max_context >= 32
-        {
-            let sampled = crate::sampling::Options {
-                temperature: 1.0,
-                top_k: 20,
-                top_p: 0.95,
-                seed: 1,
-                ..Default::default()
-            };
-            let sched = scheduler::Options {
-                max_active: count,
-                max_batch_tokens: self
-                    .manifest
-                    .batch_profiles
-                    .iter()
-                    .copied()
-                    .max()
-                    .unwrap_or(count)
-                    .max(count),
-                ..Default::default()
-            };
-            // Repeated 4-gram pattern also exercises and captures the SampledLookup W=8
-            // verification/commit graphs when prompt_lookup is enabled.
-            let prompt: Vec<u32> = if self.prompt_lookup && self.manifest.vocab > 8 {
-                vec![0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3]
-            } else {
-                vec![0, 1]
-            };
-            let mut active = Vec::with_capacity(count);
-            let never = || false;
-            for _ in 0..count {
-                let input = GenerationInput {
-                    input_tokens: prompt.clone(),
-                    images: vec![],
-                    audios: vec![],
-                    max_new_tokens: 16,
-                    sampling: sampled.clone(),
-                    prefix_hints: vec![],
-                };
-                match self.start_request(input, &never) {
-                    Ok(req) => active.push(req),
-                    Err(_) => break,
-                }
-            }
-            if active.len() >= 2 {
-                // Step until all requests leave prefill and capture B=count, then
-                // capture B=count-1 .. B=2 shared indirect decode graphs.
-                for _ in 0..(active.len() * 3 + 4) {
-                    let mut refs: Vec<&mut RequestState> = active.iter_mut().collect();
-                    let _ = self.advance_requests(&mut refs, &sched);
-                    if active.iter().all(|r| !r.prefilling && r.generated >= 2) {
-                        break;
-                    }
-                }
-                while active.len() > 2 {
-                    if let Some(mut req) = active.pop() {
-                        let _ = self.finish_request(&mut req, false);
-                    }
-                    let mut refs: Vec<&mut RequestState> = active.iter_mut().collect();
-                    let _ = self.advance_requests(&mut refs, &sched);
-                }
-            }
-            for mut req in active {
-                let _ = self.finish_request(&mut req, false);
-            }
-            let _ = self.reap_abandoned();
-        }
-        // Clear any warmup checkpoints across both tiers so serving starts
-        // with an empty prefix cache without offloading dummy data to host.
-        self.clear_prefix_cache()?;
+    fn reset_warmup_counters(&mut self) {
         self.scheduler_statistics = Default::default();
         self.execution.reset_batch_statistics();
         self.prefix_statistics = Default::default();
@@ -189,7 +95,157 @@ impl ModelRuntime {
         self.sampled_lookup_costs.clear();
         self.dynamic_speculation = Default::default();
         self.decode_turn = false;
+    }
+
+    /// Run one dummy request through the real request pipeline with `cache=false`
+    /// so prefix caches are never polluted even during post-ready idle warmup.
+    fn warmup_single(&mut self, tokens: &[u32]) -> Result<()> {
+        let greedy = crate::sampling::Options {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let input = GenerationInput {
+            input_tokens: tokens.to_vec(),
+            images: vec![],
+            audios: vec![],
+            max_new_tokens: 1,
+            sampling: greedy,
+            prefix_hints: vec![],
+        };
+        let never = || false;
+        let mut req = self.start_request(input, &never)?;
+        let sched = scheduler::Options::default();
+        let result = (|| {
+            let mut steps = 0usize;
+            let limit = tokens.len() + 8;
+            while !req.is_finished() && steps < limit {
+                let mut refs = [&mut req];
+                let _ = self.advance_requests(&mut refs, &sched)?;
+                steps += 1;
+            }
+            Ok(())
+        })();
+        let finish = self.finish_request(&mut req, false);
+        let _ = self.reap_abandoned();
+        result.and(finish)
+    }
+
+    fn warmup_batch_decode(&mut self, max_active: usize) {
+        let count = max_active.min(4);
+        if self.manifest.batch_profiles.is_empty() || count <= 1 || self.manifest.max_context < 32 {
+            return;
+        }
+        let sampled = crate::sampling::Options {
+            temperature: 1.0,
+            top_k: 20,
+            top_p: 0.95,
+            seed: 1,
+            ..Default::default()
+        };
+        let sched = scheduler::Options {
+            max_active: count,
+            max_batch_tokens: self
+                .manifest
+                .batch_profiles
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(count)
+                .max(count),
+            ..Default::default()
+        };
+        // Repeated 4-gram pattern also exercises and captures the SampledLookup W=8
+        // verification/commit graphs when prompt_lookup is enabled.
+        let prompt: Vec<u32> = if self.prompt_lookup && self.manifest.vocab > 8 {
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3]
+        } else {
+            vec![0, 1]
+        };
+        let mut active = Vec::with_capacity(count);
+        let never = || false;
+        for _ in 0..count {
+            let input = GenerationInput {
+                input_tokens: prompt.clone(),
+                images: vec![],
+                audios: vec![],
+                max_new_tokens: 16,
+                sampling: sampled.clone(),
+                prefix_hints: vec![],
+            };
+            match self.start_request(input, &never) {
+                Ok(req) => active.push(req),
+                Err(_) => break,
+            }
+        }
+        if active.len() >= 2 {
+            // Step until all requests leave prefill and capture B=count, then
+            // capture B=count-1 .. B=2 shared indirect decode graphs.
+            for _ in 0..(active.len() * 3 + 4) {
+                let mut refs: Vec<&mut RequestState> = active.iter_mut().collect();
+                let _ = self.advance_requests(&mut refs, &sched);
+                if active.iter().all(|r| !r.prefilling && r.generated >= 2) {
+                    break;
+                }
+            }
+            while active.len() > 2 {
+                if let Some(mut req) = active.pop() {
+                    let _ = self.finish_request(&mut req, false);
+                }
+                let mut refs: Vec<&mut RequestState> = active.iter_mut().collect();
+                let _ = self.advance_requests(&mut refs, &sched);
+            }
+        }
+        for mut req in active {
+            let _ = self.finish_request(&mut req, false);
+        }
+        let _ = self.reap_abandoned();
+    }
+
+    /// Synchronous startup warmup: prime single-request sequence arenas and
+    /// B=1 decode CUDA graph quickly so `/health` becomes ready without
+    /// blocking on long dummy prefills or multi-request graph captures.
+    pub fn warmup_serving(&mut self, _max_active: usize) -> Result<()> {
+        self.warmup_single(&[0])?;
+        self.clear_prefix_cache()?;
+        self.reset_warmup_counters();
+        self.idle_warmup_stage = 0;
         Ok(())
+    }
+
+    /// Incremental post-ready warmup run while the continuous worker is idle:
+    /// warms medium/large prefill workspaces and B=2..4 shared indirect decode
+    /// graphs without blocking `API READY` or interrupting incoming traffic.
+    pub fn warmup_idle_step(&mut self, max_active: usize) -> Result<bool> {
+        let pristine = self.scheduler_statistics.admissions == 0;
+        match self.idle_warmup_stage {
+            0 => {
+                self.idle_warmup_stage = 1;
+                if self.manifest.prefill_plans.iter().any(|p| p.accepts(512))
+                    && self.manifest.max_context >= 520
+                {
+                    let dummy = vec![0u32; 512];
+                    let _ = self.warmup_single(&dummy);
+                }
+            }
+            1 => {
+                self.idle_warmup_stage = 2;
+                if self.manifest.prefill_plans.iter().any(|p| p.accepts(1200))
+                    && self.manifest.max_context >= 1208
+                {
+                    let dummy = vec![0u32; 1200];
+                    let _ = self.warmup_single(&dummy);
+                }
+            }
+            2 => {
+                self.idle_warmup_stage = 3;
+                self.warmup_batch_decode(max_active);
+            }
+            _ => return Ok(false),
+        }
+        if pristine {
+            self.reset_warmup_counters();
+        }
+        Ok(self.idle_warmup_stage < 3)
     }
 
     pub(super) fn reap_abandoned(&mut self) -> Result<()> {

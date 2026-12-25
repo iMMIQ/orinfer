@@ -908,6 +908,7 @@ struct Worker<'m, 'a> {
     last_stats_publish: Instant,
     last_published_active: usize,
     cold_defer_skip: Option<(usize, usize, usize, u64)>,
+    idle_warmup_pending: bool,
 }
 
 impl<'m, 'a> Worker<'m, 'a> {
@@ -947,6 +948,7 @@ impl<'m, 'a> Worker<'m, 'a> {
             last_stats_publish: Instant::now(),
             last_published_active: 0,
             cold_defer_skip: None,
+            idle_warmup_pending: true,
         }
     }
 
@@ -976,6 +978,30 @@ impl<'m, 'a> Worker<'m, 'a> {
                     // the HTTP listener to finish flushing and signal `shutdown`.
                     std::thread::sleep(Duration::from_millis(2));
                     continue;
+                }
+                if self.idle_warmup_pending {
+                    match self.jobs.try_recv() {
+                        Ok(job) => {
+                            self.waiting.push(job);
+                            continue;
+                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => break,
+                        Err(mpsc::error::TryRecvError::Empty) => {
+                            match self.model.warmup_idle_step(self.options.max_active) {
+                                Ok(more) => {
+                                    self.idle_warmup_pending = more;
+                                    if !more {
+                                        self.publish_stats(true);
+                                    }
+                                    continue;
+                                }
+                                Err(error) => {
+                                    eprintln!("IDLE WARMUP skipped: {error}");
+                                    self.idle_warmup_pending = false;
+                                }
+                            }
+                        }
+                    }
                 }
                 let Some(job) = self.jobs.blocking_recv() else {
                     break;

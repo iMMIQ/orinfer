@@ -168,11 +168,19 @@ struct QwenRowAdapter {
 impl QwenRowAdapter {
     fn build(
         spec: &'static QwenRowSpec,
-        metadata: Manifest,
+        mut metadata: Manifest,
         operands: Operands,
         expert_banks: Vec<orinfer_model_sdk::architecture::ExpertBank>,
         ple: Option<PleInputs>,
     ) -> crate::registry::Built {
+        if metadata
+            .programs
+            .contains_key(&format!("{}/packet/begin", spec.prefix))
+            && !metadata.batch_profiles.is_empty()
+            && !metadata.batch_profiles.contains(&1)
+        {
+            metadata.batch_profiles.insert(0, 1);
+        }
         let names: BTreeSet<_> = metadata.buffers.iter().map(|b| b.name.as_str()).collect();
         let packet_col_roles = spec
             .packet_columns
@@ -1309,5 +1317,15 @@ mod tests {
             vec![("MtpSegmentLength".into(), 2u32.to_le_bytes().to_vec())]
         );
         assert!(adapter.prepare("prefill", &[], &[]).is_err());
+    }
+
+    #[test]
+    fn packet_adapter_advertises_single_row_batch_profile() {
+        let mut m = qwen_manifest("qwen_rows");
+        m.batch_profiles = vec![128];
+        m.programs.insert("qwen_rows/packet/begin".into(), vec![]);
+        let (_, created) =
+            QwenRowAdapter::build(&QWEN35_SPEC, m, Operands::default(), vec![], None);
+        assert_eq!(created.metadata.batch_profiles, vec![1, 128]);
     }
 }

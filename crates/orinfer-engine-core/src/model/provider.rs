@@ -196,6 +196,12 @@ pub trait ModelProvider {
 
     fn warmup_serving(&mut self, max_active: usize) -> Result<()>;
 
+    /// Advance one incremental post-ready warmup stage while the serving worker
+    /// is idle. Returns `Ok(true)` if additional warmup stages remain.
+    fn warmup_idle_step(&mut self, _max_active: usize) -> Result<bool> {
+        Ok(false)
+    }
+
     fn generate(
         &mut self,
         input: &[u32],

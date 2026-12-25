@@ -174,11 +174,106 @@ fn initial_buffer_bytes(
     buffer.bytes()
 }
 
+const WEIGHT_ARENA_TARGET_BYTES: usize = 128 << 20;
+
+struct WeightArena {
+    layout: super::weight_arena::ArenaLayout,
+    base: Option<u64>,
+}
+
+struct PartitionedArenas {
+    arenas: Vec<WeightArena>,
+    locations: Vec<(usize, usize)>,
+    padding_bytes: usize,
+}
+
+fn partition_weight_arenas(
+    buffers: &[&crate::artifact::Buffer<crate::weights::TensorIdentity>],
+    target_bytes: usize,
+) -> Result<PartitionedArenas> {
+    if buffers.is_empty() {
+        return Ok(PartitionedArenas {
+            arenas: Vec::new(),
+            locations: Vec::new(),
+            padding_bytes: 0,
+        });
+    }
+    let mut arenas = Vec::new();
+    let mut locations = vec![(0usize, 0usize); buffers.len()];
+    let mut total_padding = 0usize;
+    let mut group_start = 0usize;
+    let mut group_bytes = 0usize;
+    let flush = |start: usize,
+                 end: usize,
+                 arenas: &mut Vec<WeightArena>,
+                 locations: &mut [(usize, usize)],
+                 total_padding: &mut usize|
+     -> Result<()> {
+        let layout = super::weight_arena::ArenaLayout::new(buffers[start..end].iter().copied())?;
+        let arena_idx = arenas.len();
+        for (idx, buffer) in buffers[start..end].iter().enumerate() {
+            locations[start + idx] = (arena_idx, layout.offsets[&buffer.name]);
+        }
+        *total_padding = total_padding
+            .checked_add(layout.padding_bytes)
+            .ok_or("Weight arena padding overflow")?;
+        arenas.push(WeightArena { layout, base: None });
+        Ok(())
+    };
+    for (idx, buffer) in buffers.iter().enumerate() {
+        let bytes = buffer.bytes()?;
+        if idx > group_start
+            && group_bytes
+                .checked_add(bytes)
+                .is_none_or(|sum| sum > target_bytes)
+        {
+            flush(
+                group_start,
+                idx,
+                &mut arenas,
+                &mut locations,
+                &mut total_padding,
+            )?;
+            group_start = idx;
+            group_bytes = 0;
+        }
+        group_bytes = group_bytes
+            .checked_add(bytes)
+            .ok_or("Weight arena group overflow")?;
+    }
+    flush(
+        group_start,
+        buffers.len(),
+        &mut arenas,
+        &mut locations,
+        &mut total_padding,
+    )?;
+    Ok(PartitionedArenas {
+        arenas,
+        locations,
+        padding_bytes: total_padding,
+    })
+}
+
 impl Executor {
     pub(crate) fn load(
         prepared: &crate::loader::PreparedModel,
         options: LoadOptions,
         preload: &std::collections::BTreeSet<String>,
+    ) -> Result<(Self, LoadStats)> {
+        Self::load_split(
+            prepared,
+            options,
+            preload,
+            &std::collections::BTreeSet::new(),
+        )
+    }
+
+    pub(crate) fn load_split(
+        prepared: &crate::loader::PreparedModel,
+        options: LoadOptions,
+        core_preload: &std::collections::BTreeSet<String>,
+        opportunistic_preload: &std::collections::BTreeSet<String>,
     ) -> Result<(Self, LoadStats)> {
         let manifest = &prepared.plan;
         let target = orinfer_model_sdk::device::Target::from_package(&manifest.target)?;
@@ -272,17 +367,49 @@ impl Executor {
                 sum.checked_add(b.bytes()?)
                     .ok_or_else(|| "Expert weight sum overflow".to_string())
             })?;
-        let weight_layout =
-            super::weight_arena::ArenaLayout::new(manifest.buffers.iter().filter(|b| {
+        let (mut weight_io_hash_s, mut weight_upload_s) = (0.0, 0.0);
+        let mut weights = crate::weights::Weights::open(base, options.verify_weights)?;
+        let weight_header_started = Instant::now();
+        let all_used_weight_buffers: Vec<_> = manifest
+            .buffers
+            .iter()
+            .filter(|b| {
                 b.data.is_some()
                     && b.access == crate::artifact::Access::Read
                     && used.contains(b.name.as_str())
-                    && !expert_plan
-                        .as_ref()
-                        .is_some_and(|p| p.names.contains(&b.name))
-            }))?;
+            })
+            .collect();
+        weights.preload_shards(all_used_weight_buffers.iter().copied())?;
+        let mut resident_weights = Vec::new();
+        let mut expert_sources = BTreeMap::new();
+        for b in all_used_weight_buffers {
+            if expert_plan
+                .as_ref()
+                .is_some_and(|p| p.names.contains(&b.name))
+            {
+                if options.verify_weights {
+                    weights.read(b)?;
+                }
+                expert_sources.insert(b.name.clone(), weights.source(b)?);
+            } else {
+                resident_weights.push((b, weights.source(b)?));
+            }
+        }
+        weight_io_hash_s += weight_header_started.elapsed().as_secs_f64();
+        resident_weights.sort_by(|a, b| (&a.1.path, a.1.offset).cmp(&(&b.1.path, b.1.offset)));
+        let resident_weight_refs: Vec<_> = resident_weights.iter().map(|(b, _)| *b).collect();
+        let PartitionedArenas {
+            arenas: mut weight_arenas,
+            locations: weight_locations,
+            padding_bytes: weight_padding_bytes,
+        } = partition_weight_arenas(&resident_weight_refs, WEIGHT_ARENA_TARGET_BYTES)?;
+        let resident_weight_index: BTreeMap<&str, usize> = resident_weights
+            .iter()
+            .enumerate()
+            .map(|(idx, (b, _))| (b.name.as_str(), idx))
+            .collect();
         let capacity_bytes = capacity_bytes
-            .checked_add(weight_layout.padding_bytes)
+            .checked_add(weight_padding_bytes)
             .ok_or("Model allocation sum overflow")?;
         let deferred_workspace_bytes = manifest.buffers.iter().try_fold(0usize, |sum, b| {
             let existing = lazy.is_some_and(|kv| kv.prefill_workspace.contains_key(&b.name));
@@ -391,30 +518,14 @@ impl Executor {
             weight_upload_chunks: 0,
             final_sync_s: 0.,
             cuda_allocations: 0,
-            weight_arena_padding_bytes: weight_layout.padding_bytes,
+            weight_arena_padding_bytes: weight_padding_bytes,
             deferred_workspace_bytes,
         };
-        let allocation_started = Instant::now();
-        let mut weight_base = 0;
-        if weight_layout.allocation_bytes != 0 {
-            // SAFETY: Validated layout; register the single owner before any
-            // fallible binding. Logical slices are never freed individually.
-            unsafe {
-                check(
-                    sys::cuMemAlloc_v2(&mut weight_base, weight_layout.allocation_bytes),
-                    "allocate immutable weight arena",
-                )?;
-            }
-            s.buffers.push(weight_base);
-            weight_base = weight_layout.base(weight_base)?;
-            load_stages.cuda_allocations += 1;
-        }
-        load_stages.buffer_alloc_s += allocation_started.elapsed().as_secs_f64();
         // Buffers below that no weights/paged/lazy/deferred path claims would
         // each take an individual cuMemAlloc; carve them from one fixed arena
         // so load cost scales with bytes instead of the buffer count.
         enum BufferKind {
-            Weight(usize),
+            Weight,
             Paged,
             Strided(usize),
             Deferred,
@@ -431,8 +542,8 @@ impl Executor {
                 continue;
             }
             let bytes = initial_buffer_bytes(manifest, b, scopes[&b.name])?;
-            let kind = if let Some(&offset) = weight_layout.offsets.get(&b.name) {
-                BufferKind::Weight(offset)
+            let kind = if resident_weight_index.contains_key(b.name.as_str()) {
+                BufferKind::Weight
             } else if expert_plan
                 .as_ref()
                 .is_some_and(|p| p.names.contains(&b.name))
@@ -502,18 +613,19 @@ impl Executor {
                 s.configure_l2_persistence(fixed_base, hot_fixed_bytes)?;
             }
         }
-        let (mut weight_io_hash_s, mut weight_upload_s) = (0.0, 0.0);
-        let mut weights = crate::weights::Weights::open(base, options.verify_weights)?;
-        let mut uploads = Vec::new();
-        let mut expert_sources = BTreeMap::new();
         for &(b, bytes, ref kind) in &planned {
+            sizes.insert(b.name.clone(), bytes);
+            if scopes[&b.name] == crate::loader::BufferScope::Weights {
+                weight_buffers.insert(b.name.clone());
+            }
+            if matches!(kind, BufferKind::Weight) {
+                continue;
+            }
             // SAFETY: Allocation length is checked by manifest validation and owned
             // by Session before any fallible operation can return.
             let allocation_started = Instant::now();
             let address = match *kind {
-                BufferKind::Weight(offset) => weight_base
-                    .checked_add(offset as u64)
-                    .ok_or("Weight slice address overflow")?,
+                BufferKind::Weight => unreachable!(),
                 BufferKind::Paged => {
                     let reservation = super::virtual_memory::Reservation::reserve(&s, bytes, 1)?;
                     let addr = reservation.address;
@@ -548,39 +660,7 @@ impl Executor {
                 return Err("Model allocation alignment".into());
             }
             pointers.insert(b.name.clone(), address);
-            sizes.insert(b.name.clone(), bytes);
-            if scopes[&b.name] == crate::loader::BufferScope::Weights {
-                weight_buffers.insert(b.name.clone());
-            }
-            if b.data.is_some() {
-                let t = Instant::now();
-                if matches!(kind, BufferKind::Paged) {
-                    if options.verify_weights {
-                        weights.read(b)?;
-                    }
-                    expert_sources.insert(b.name.clone(), weights.source(b)?);
-                    weight_io_hash_s += t.elapsed().as_secs_f64();
-                } else if options.verify_weights {
-                    let raw = weights.read(b)?;
-                    weight_io_hash_s += t.elapsed().as_secs_f64();
-                    let t = Instant::now();
-                    // SAFETY: Validated immutable host/device extents; the
-                    // synchronous full-verification upload keeps raw alive.
-                    unsafe {
-                        check(
-                            sys::cuMemcpyHtoD_v2(address, raw.as_ptr().cast(), bytes),
-                            "verified weight upload",
-                        )?;
-                    }
-                    weight_upload_s += t.elapsed().as_secs_f64();
-                } else {
-                    uploads.push(super::weight_upload::Upload {
-                        source: weights.source(b)?,
-                        destination: address,
-                    });
-                    weight_io_hash_s += t.elapsed().as_secs_f64();
-                }
-            } else if !matches!(kind, BufferKind::Strided(_) | BufferKind::Deferred) {
+            if b.data.is_none() && !matches!(kind, BufferKind::Strided(_) | BufferKind::Deferred) {
                 // SAFETY: Whole allocation is owned and not in use yet.
                 unsafe {
                     check(
@@ -590,49 +670,205 @@ impl Executor {
                 }
             }
         }
-        drop(weights);
+        let allocate_arena = |arenas: &mut [WeightArena],
+                              idx: usize,
+                              session: &Session,
+                              stages: &mut crate::model::LoadStages|
+         -> Result<u64> {
+            if let Some(base) = arenas[idx].base {
+                return Ok(base);
+            }
+            let at = Instant::now();
+            let mut raw = 0;
+            // SAFETY: Validated sub-arena layout; register the owner immediately
+            // so Session::cleanup frees it on any later error.
+            unsafe {
+                check(
+                    sys::cuMemAlloc_v2(&mut raw, arenas[idx].layout.allocation_bytes),
+                    "allocate immutable weight arena",
+                )?;
+            }
+            session.weight_arenas.borrow_mut().push(raw);
+            let base = arenas[idx].layout.base(raw)?;
+            arenas[idx].base = Some(base);
+            stages.cuda_allocations += 1;
+            stages.buffer_alloc_s += at.elapsed().as_secs_f64();
+            Ok(base)
+        };
         let mut catalog = None;
         let mut functions = BTreeMap::new();
-        let mut pending_modules = manifest
+        let mut pending_core = manifest
             .kernels
             .iter()
-            .filter(|k| preload.contains(&k.name))
+            .filter(|k| core_preload.contains(&k.name))
+            .peekable();
+        let mut pending_opportunistic = manifest
+            .kernels
+            .iter()
+            .filter(|k| opportunistic_preload.contains(&k.name) && !core_preload.contains(&k.name))
             .peekable();
         let mut initialization_s = 0.;
-        let upload_stats;
-        {
-            let mut initialize = || -> Result<bool> {
-                if catalog.is_some() && pending_modules.peek().is_none() {
-                    return Ok(false);
+        let upload_stats = if options.verify_weights {
+            for idx in 0..weight_arenas.len() {
+                allocate_arena(&mut weight_arenas, idx, &s, &mut load_stages)?;
+            }
+            for (idx, &(b, _)) in resident_weights.iter().enumerate() {
+                let (arena_idx, offset) = weight_locations[idx];
+                let address = weight_arenas[arena_idx]
+                    .base
+                    .unwrap()
+                    .checked_add(offset as u64)
+                    .ok_or("Weight slice address overflow")?;
+                if address % b.alignment != 0 {
+                    return Err("Model allocation alignment".into());
                 }
-                let at = Instant::now();
-                if catalog.is_none() {
-                    let assets_at = Instant::now();
-                    catalog = Some(super::kernels::Catalog::new(
+                pointers.insert(b.name.clone(), address);
+                let t = Instant::now();
+                let raw = weights.read(b)?;
+                weight_io_hash_s += t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                // SAFETY: Validated immutable host/device extents; the
+                // synchronous full-verification upload keeps raw alive.
+                unsafe {
+                    check(
+                        sys::cuMemcpyHtoD_v2(address, raw.as_ptr().cast(), raw.len()),
+                        "verified weight upload",
+                    )?;
+                }
+                weight_upload_s += t.elapsed().as_secs_f64();
+            }
+            drop(weights);
+            let at = Instant::now();
+            let assets_at = Instant::now();
+            catalog = Some(super::kernels::Catalog::new(
+                &s,
+                kernel_base,
+                &manifest.kernels,
+            )?);
+            load_stages.kernel_assets_s = assets_at.elapsed().as_secs_f64();
+            for kernel in pending_core {
+                let function = catalog.as_mut().unwrap().resolve(&s, kernel)?;
+                functions.insert(kernel.name.clone(), function);
+            }
+            initialization_s += at.elapsed().as_secs_f64();
+            super::weight_upload::Statistics::default()
+        } else {
+            drop(weights);
+            let sources: Vec<_> = resident_weights
+                .iter()
+                .map(|(_, src)| src.clone())
+                .collect();
+            let arenas_cell = RefCell::new(weight_arenas);
+            let stages_cell = RefCell::new(load_stages);
+            let mut next_arena = 0usize;
+            let stats = {
+                let mut resolve_destination = |key: usize| -> Result<(usize, u64)> {
+                    let (arena_idx, offset) = weight_locations[key];
+                    let base = allocate_arena(
+                        &mut arenas_cell.borrow_mut(),
+                        arena_idx,
                         &s,
-                        kernel_base,
-                        &manifest.kernels,
-                    )?);
-                    load_stages.kernel_assets_s = assets_at.elapsed().as_secs_f64();
-                }
-                let worked = if let Some(kernel) = pending_modules.next() {
-                    let function = catalog.as_mut().unwrap().resolve(&s, kernel)?;
-                    functions.insert(kernel.name.clone(), function);
-                    true
-                } else {
-                    false
+                        &mut stages_cell.borrow_mut(),
+                    )?;
+                    let address = base
+                        .checked_add(offset as u64)
+                        .ok_or_else(|| "Weight slice address overflow".to_string())?;
+                    Ok((arena_idx, address))
                 };
-                initialization_s += at.elapsed().as_secs_f64();
-                Ok(worked)
+                let mut idle = || -> Result<bool> {
+                    {
+                        let mut arenas = arenas_cell.borrow_mut();
+                        while next_arena < arenas.len() && arenas[next_arena].base.is_some() {
+                            next_arena += 1;
+                        }
+                        if next_arena < arenas.len() {
+                            allocate_arena(
+                                &mut arenas,
+                                next_arena,
+                                &s,
+                                &mut stages_cell.borrow_mut(),
+                            )?;
+                            next_arena += 1;
+                            return Ok(true);
+                        }
+                    }
+                    if catalog.is_none() {
+                        let at = Instant::now();
+                        catalog = Some(super::kernels::Catalog::new(
+                            &s,
+                            kernel_base,
+                            &manifest.kernels,
+                        )?);
+                        let dt = at.elapsed().as_secs_f64();
+                        stages_cell.borrow_mut().kernel_assets_s = dt;
+                        initialization_s += dt;
+                        return Ok(true);
+                    }
+                    if let Some(kernel) = pending_core.next() {
+                        let at = Instant::now();
+                        let function = catalog.as_mut().unwrap().resolve(&s, kernel)?;
+                        functions.insert(kernel.name.clone(), function);
+                        initialization_s += at.elapsed().as_secs_f64();
+                        return Ok(true);
+                    }
+                    if let Some(kernel) = pending_opportunistic.next() {
+                        let at = Instant::now();
+                        let function = catalog.as_mut().unwrap().resolve(&s, kernel)?;
+                        functions.insert(kernel.name.clone(), function);
+                        initialization_s += at.elapsed().as_secs_f64();
+                        return Ok(true);
+                    }
+                    Ok(false)
+                };
+                let t = Instant::now();
+                let stats = super::weight_upload::upload_pipelined(
+                    &s,
+                    sources,
+                    load_workers,
+                    &mut resolve_destination,
+                    &mut idle,
+                )?;
+                weight_upload_s += (t.elapsed().as_secs_f64() - stats.idle_work_s).max(0.);
+                stats
             };
-            let t = Instant::now();
-            upload_stats =
-                super::weight_upload::upload_with_idle(&s, uploads, load_workers, &mut initialize)?;
-            weight_upload_s += (t.elapsed().as_secs_f64() - upload_stats.idle_work_s).max(0.);
-            // Empty/small models may finish reading before all modules load.
-            // Complete initialization on the same CUDA owner before execution.
-            while initialize()? {}
-        }
+            weight_arenas = arenas_cell.into_inner();
+            load_stages = stages_cell.into_inner();
+            // Finish any unallocated arenas and core modules on the CUDA owner;
+            // opportunistic modules remain lazy in `Catalog` once weights are ready.
+            for idx in 0..weight_arenas.len() {
+                allocate_arena(&mut weight_arenas, idx, &s, &mut load_stages)?;
+            }
+            if catalog.is_none() {
+                let at = Instant::now();
+                catalog = Some(super::kernels::Catalog::new(
+                    &s,
+                    kernel_base,
+                    &manifest.kernels,
+                )?);
+                let dt = at.elapsed().as_secs_f64();
+                load_stages.kernel_assets_s = dt;
+                initialization_s += dt;
+            }
+            for kernel in pending_core {
+                let at = Instant::now();
+                let function = catalog.as_mut().unwrap().resolve(&s, kernel)?;
+                functions.insert(kernel.name.clone(), function);
+                initialization_s += at.elapsed().as_secs_f64();
+            }
+            for (idx, &(b, _)) in resident_weights.iter().enumerate() {
+                let (arena_idx, offset) = weight_locations[idx];
+                let address = weight_arenas[arena_idx]
+                    .base
+                    .unwrap()
+                    .checked_add(offset as u64)
+                    .ok_or("Weight slice address overflow")?;
+                if address % b.alignment != 0 {
+                    return Err("Model allocation alignment".into());
+                }
+                pointers.insert(b.name.clone(), address);
+            }
+            stats
+        };
         load_stages.weight_read_wait_s = upload_stats.read_wait_s;
         load_stages.weight_dma_wait_s = upload_stats.dma_wait_s;
         load_stages.weight_upload_chunks = upload_stats.chunks;
@@ -1669,5 +1905,45 @@ mod address_tests {
         assert!(addresses.bind_private("missing", 99).is_err());
         assert_eq!(addresses.len(), 1);
         assert_eq!(addresses["weights"], 10);
+    }
+
+    #[test]
+    fn weight_sub_arenas_partition_and_preserve_alignment() {
+        let mk = |name: &str, bytes: usize, alignment: u64| crate::artifact::Buffer {
+            name: name.into(),
+            dtype: crate::artifact::Dtype::U8,
+            shape: vec![bytes],
+            layout: "contiguous".into(),
+            alignment,
+            access: crate::artifact::Access::Read,
+            data: None,
+        };
+        let buffers = [
+            mk("a", 60, 256),
+            mk("b", 50, 256),
+            mk("big", 200, 512),
+            mk("c", 30, 256),
+        ];
+        let refs: Vec<_> = buffers.iter().collect();
+        let super::PartitionedArenas {
+            arenas,
+            locations: locs,
+            padding_bytes: padding,
+        } = super::partition_weight_arenas(&refs, 128).unwrap();
+        // [a(60), b(50)] -> 110 <= 128; [big(200)] -> 200 > 128 alone; [c(30)] -> 30
+        assert_eq!(arenas.len(), 3);
+        assert_eq!(locs[0].0, 0);
+        assert_eq!(locs[1].0, 0);
+        assert_eq!(locs[2].0, 1);
+        assert_eq!(locs[3].0, 2);
+        assert_eq!(
+            padding,
+            arenas.iter().map(|a| a.layout.padding_bytes).sum::<usize>()
+        );
+        for (idx, b) in buffers.iter().enumerate() {
+            let (a_idx, offset) = locs[idx];
+            let base = arenas[a_idx].layout.base(4096).unwrap();
+            assert_eq!((base + offset as u64) % b.alignment, 0);
+        }
     }
 }

@@ -18,7 +18,10 @@ use std::{
     collections::{HashMap, VecDeque},
     fs::File,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::JoinHandle,
 };
 
@@ -315,7 +318,20 @@ impl LookupData {
 struct Lookup {
     data: LookupData,
     mmaps: Vec<Arc<Mmap>>,
+    local_fs: bool,
     pool: WorkerPool,
+    prewarm_started: AtomicBool,
+    prewarm_cancel: Arc<AtomicBool>,
+    prewarm_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for Lookup {
+    fn drop(&mut self) {
+        self.prewarm_cancel.store(true, Ordering::Release);
+        if let Some(handle) = lock_unpoisoned(&self.prewarm_handle).take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn mem_available_bytes() -> Option<u64> {
@@ -329,39 +345,97 @@ fn mem_available_bytes() -> Option<u64> {
     None
 }
 
-fn prewarm_mmaps(mmaps: &[Arc<Mmap>]) {
+fn is_remote_or_fuse_path(path: &Path) -> bool {
+    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
+        return false;
+    };
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut best_len = 0usize;
+    let mut best_fs = "";
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(_src) = fields.next() else { continue };
+        let Some(raw_mp) = fields.next() else {
+            continue;
+        };
+        let Some(fstype) = fields.next() else {
+            continue;
+        };
+        let mp = raw_mp.replace("\\040", " ");
+        let mp_path = Path::new(&mp);
+        if canonical.starts_with(mp_path) && mp.len() >= best_len {
+            best_len = mp.len();
+            best_fs = fstype;
+        }
+    }
+    best_fs.starts_with("fuse")
+        || best_fs.starts_with("nfs")
+        || best_fs == "cifs"
+        || best_fs == "smb3"
+}
+
+fn prewarm_mmaps_cancellable(mmaps: &[Arc<Mmap>], cancel: &AtomicBool, reserve_bytes: u64) {
     let total_bytes: u64 = mmaps.iter().map(|m| m.len() as u64).sum();
-    // Called after GPU weight load: reserve ample headroom for prefix cache and KV
-    // growth so smaller-RAM hosts remain demand-paged.
-    const RESERVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+    if total_bytes == 0 || cancel.load(Ordering::Acquire) {
+        return;
+    }
     let Some(avail) = mem_available_bytes() else {
         return;
     };
-    if avail < total_bytes.saturating_add(RESERVE_BYTES) {
+    if avail < total_bytes.saturating_add(reserve_bytes) {
         return;
     }
-    let workers = mmaps.len().min(4);
+    let min_keep_bytes = reserve_bytes / 2;
+    // Keep background prewarm gentle (<= 2 threads) so concurrent inference
+    // requests retain NVMe and memory bandwidth.
+    let workers = mmaps.len().min(2);
     if workers == 0 {
         return;
     }
+    const CANCEL_STRIDE: usize = 64 * 1024 * 1024;
+    const MEM_CHECK_STRIDE: usize = 256 * 1024 * 1024;
     let chunk = mmaps.len().div_ceil(workers);
     std::thread::scope(|s| {
         for group in mmaps.chunks(chunk) {
             s.spawn(move || {
                 for mmap in group {
+                    if cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    struct RestoreRandom<'a>(&'a Mmap);
+                    impl Drop for RestoreRandom<'_> {
+                        fn drop(&mut self) {
+                            let _ = self.0.advise(Advice::Random);
+                        }
+                    }
+                    let _restore = RestoreRandom(mmap);
                     let _ = mmap.advise(Advice::Sequential);
                     let _ = mmap.advise(Advice::WillNeed);
                     let slice: &[u8] = mmap;
                     let mut sum = 0u8;
                     let mut off = 0usize;
+                    let mut next_cancel = CANCEL_STRIDE;
+                    let mut next_mem = MEM_CHECK_STRIDE;
                     while off < slice.len() {
+                        if off >= next_cancel {
+                            if cancel.load(Ordering::Acquire) {
+                                return;
+                            }
+                            next_cancel = off.saturating_add(CANCEL_STRIDE);
+                        }
+                        if off >= next_mem {
+                            if mem_available_bytes().is_some_and(|a| a < min_keep_bytes) {
+                                cancel.store(true, Ordering::Release);
+                                return;
+                            }
+                            next_mem = off.saturating_add(MEM_CHECK_STRIDE);
+                        }
                         // SAFETY: `off < slice.len()` is in-bounds of the immutable read-only mmap.
                         let byte = unsafe { std::ptr::read_volatile(slice.as_ptr().add(off)) };
                         sum = sum.wrapping_add(byte);
                         off += 4096;
                     }
                     std::hint::black_box(sum);
-                    let _ = mmap.advise(Advice::Random);
                 }
             });
         }
@@ -444,6 +518,7 @@ impl Lookup {
             });
             expected_first += spec.rows;
         }
+        let local_fs = !files.keys().any(|p| is_remote_or_fuse_path(p));
         let mmaps: Vec<Arc<Mmap>> = files.into_values().collect();
         let data = LookupData {
             vocab: assets.vocab,
@@ -460,13 +535,36 @@ impl Lookup {
         Ok(Self {
             pool: WorkerPool::new("qwen4-ple", 2, 10),
             mmaps,
+            local_fs,
             data,
+            prewarm_started: AtomicBool::new(false),
+            prewarm_cancel: Arc::new(AtomicBool::new(false)),
+            prewarm_handle: Mutex::new(None),
         })
     }
 
+    /// Start worker threads immediately and prewarm local-FS PLE shards in the
+    /// background so startup never blocks on multi-GiB page-cache sweeps or
+    /// triggers direct memory reclaim spikes.
     fn warm(&self) {
-        prewarm_mmaps(&self.mmaps);
         let _ = self.pool.ensure_workers();
+        if !self.local_fs || self.mmaps.is_empty() {
+            return;
+        }
+        if self.prewarm_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Reserve ample headroom (14 GiB) above the 9.9 GiB PLE footprint so
+        // unified-memory hosts avoid direct reclaim / zram swap thrashing.
+        const RESERVE_BYTES: u64 = 14 * 1024 * 1024 * 1024;
+        let mmaps = self.mmaps.clone();
+        let cancel = Arc::clone(&self.prewarm_cancel);
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("qwen4-ple-prewarm".into())
+            .spawn(move || prewarm_mmaps_cancellable(&mmaps, &cancel, RESERVE_BYTES))
+        {
+            *lock_unpoisoned(&self.prewarm_handle) = Some(handle);
+        }
     }
 
     fn assemble(&self, tokens: &[u32], history: &[u32]) -> Result<Vec<u8>> {
@@ -880,5 +978,21 @@ mod tests {
             }
             assert_eq!(scalar_bytes, fast_bytes, "seed={seed} bit-exact mismatch");
         }
+    }
+
+    #[test]
+    fn cancellable_prewarm_runs_and_exits_cleanly() {
+        let path = std::env::temp_dir().join(format!("orin-ple-prewarm-{}", std::process::id()));
+        std::fs::write(&path, vec![0x5Au8; 64 * 1024]).unwrap();
+        let file = File::open(&path).unwrap();
+        // SAFETY: Test owns this immutable temp file until after `mmap` drops.
+        let mmap = Arc::new(unsafe { MmapOptions::new().map(&file) }.unwrap());
+        let cancel = AtomicBool::new(false);
+        prewarm_mmaps_cancellable(&[Arc::clone(&mmap)], &cancel, 0);
+        cancel.store(true, Ordering::Release);
+        prewarm_mmaps_cancellable(&[Arc::clone(&mmap)], &cancel, 0);
+        drop(mmap);
+        drop(file);
+        std::fs::remove_file(path).unwrap();
     }
 }

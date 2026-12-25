@@ -24,6 +24,26 @@ fn unsupported_direct(error: &std::io::Error) -> bool {
     )
 }
 
+/// FUSE mounts accept `O_DIRECT` opens but route every unbuffered chunk through
+/// userspace without kernel readahead, cutting read throughput sharply.
+fn skip_direct_io(file: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+        // SAFETY: `libc::statfs` is a plain C struct where an all-zero bit pattern is valid.
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `file` holds a live descriptor and `stat` is valid writable storage.
+        let rc = unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) };
+        rc == 0 && (stat.f_type as u64) == FUSE_SUPER_MAGIC
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        false
+    }
+}
+
 impl Reader {
     /// Reuse shard descriptors and accept EOF tails on sector-aligned direct reads.
     pub fn read(
@@ -61,14 +81,18 @@ impl Reader {
                     .map_err(|e| format!("{}: {e}", source.path.display()))?;
                 let size = usize::try_from(buffered.metadata().map_err(|e| e.to_string())?.len())
                     .map_err(|_| "Weight shard length overflow")?;
-                let direct = match OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECT)
-                    .open(&source.path)
-                {
-                    Ok(file) => Some(file),
-                    Err(error) if unsupported_direct(&error) => None,
-                    Err(error) => return Err(format!("{}: {error}", source.path.display())),
+                let direct = if skip_direct_io(&buffered) {
+                    None
+                } else {
+                    match OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_DIRECT)
+                        .open(&source.path)
+                    {
+                        Ok(file) => Some(file),
+                        Err(error) if unsupported_direct(&error) => None,
+                        Err(error) => return Err(format!("{}: {error}", source.path.display())),
+                    }
                 };
                 entry.insert(ReadFile {
                     buffered,

@@ -265,6 +265,10 @@ impl Model {
         self.0.warmup_serving(max_active)
     }
 
+    pub fn warmup_idle_step(&mut self, max_active: usize) -> Result<bool> {
+        self.0.warmup_idle_step(max_active)
+    }
+
     pub fn generate(
         &mut self,
         input: &[u32],

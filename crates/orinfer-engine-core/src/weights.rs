@@ -71,6 +71,93 @@ impl Weights {
         })
     }
 
+    fn open_shard(base: &Path, file: &str) -> Result<Shard> {
+        let path = resolve_file(base, file)?;
+        let input = File::open(&path).map_err(|e| format!("{file}: {e}"))?;
+        // SAFETY: Prepared cache files are immutable while the model loads.
+        // The read-only mapping owns its lifetime; tensor views never outlive it.
+        let mapping =
+            unsafe { MmapOptions::new().map(&input) }.map_err(|e| format!("{file}: {e}"))?;
+        let (header, metadata) =
+            SafeTensors::read_metadata(&mapping).map_err(|e| format!("{file}: {e}"))?;
+        Ok(Shard {
+            path,
+            mapping,
+            metadata,
+            data_start: 8 + header,
+        })
+    }
+
+    /// Open and validate safetensors shard headers concurrently ahead of `source`.
+    pub fn preload_shards<'a>(
+        &mut self,
+        buffers: impl IntoIterator<Item = &'a Buffer<TensorIdentity>>,
+    ) -> Result<()> {
+        let mut missing = std::collections::BTreeSet::new();
+        for buffer in buffers {
+            let Some(id) = buffer.data.as_ref() else {
+                continue;
+            };
+            let file = self
+                .index
+                .weight_map
+                .get(&id.tensor)
+                .ok_or_else(|| format!("{}: absent from weight_map", id.tensor))?;
+            if !self.shards.contains_key(file) {
+                missing.insert(file.clone());
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let files: Vec<String> = missing.into_iter().collect();
+        if files.len() == 1 {
+            let file = files.into_iter().next().unwrap();
+            let shard = Self::open_shard(&self.base, &file)?;
+            self.shards.insert(file, shard);
+            return Ok(());
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8)
+            .min(files.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let base = &self.base;
+        let opened: Vec<Result<Vec<(String, Shard)>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let files = &files;
+                    let next = &next;
+                    scope.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= files.len() {
+                                break;
+                            }
+                            let file = &files[idx];
+                            local.push((file.clone(), Self::open_shard(base, file)?));
+                        }
+                        Ok(local)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("Weight shard preload panicked".into()))
+                })
+                .collect()
+        });
+        for group in opened {
+            for (file, shard) in group? {
+                self.shards.insert(file, shard);
+            }
+        }
+        Ok(())
+    }
+
     /// Validate the standard container and binding without faulting tensor payload pages.
     pub fn source(&mut self, buffer: &Buffer<TensorIdentity>) -> Result<TensorSource> {
         let id = buffer
@@ -83,23 +170,8 @@ impl Weights {
             .get(&id.tensor)
             .ok_or_else(|| format!("{}: absent from weight_map", id.tensor))?;
         if !self.shards.contains_key(file) {
-            let path = resolve_file(&self.base, file)?;
-            let input = File::open(&path).map_err(|e| format!("{file}: {e}"))?;
-            // SAFETY: Prepared cache files are immutable while the model loads.
-            // The read-only mapping owns its lifetime; tensor views never outlive it.
-            let mapping =
-                unsafe { MmapOptions::new().map(&input) }.map_err(|e| format!("{file}: {e}"))?;
-            let (header, metadata) =
-                SafeTensors::read_metadata(&mapping).map_err(|e| format!("{file}: {e}"))?;
-            self.shards.insert(
-                file.clone(),
-                Shard {
-                    path,
-                    mapping,
-                    metadata,
-                    data_start: 8 + header,
-                },
-            );
+            let shard = Self::open_shard(&self.base, file)?;
+            self.shards.insert(file.clone(), shard);
         }
         let shard = &self.shards[file];
         let info = shard
@@ -313,6 +385,45 @@ mod tests {
                     .read(&spec)
                     .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn preload_shards_opens_multiple_shards_in_parallel() {
+        let fixture = Fixture::new();
+        let mut weight_map = serde_json::Map::new();
+        let mut specs = Vec::new();
+        for i in 0..4u8 {
+            let name = format!("T{i}");
+            let shard = format!("shard-{i}.safetensors");
+            let data = [i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7];
+            let metadata = HashMap::from([(format!("orin.layout.{name}"), "packed_u4".into())]);
+            let tensor = TensorView::new(safetensors::Dtype::I32, vec![2], &data).unwrap();
+            let bytes = safetensors::serialize([(name.as_str(), tensor)], Some(metadata)).unwrap();
+            fs::write(fixture.0.join("weights").join(&shard), bytes).unwrap();
+            weight_map.insert(name.clone(), serde_json::Value::String(shard));
+            specs.push((
+                data,
+                serde_json::from_value::<Buffer<TensorIdentity>>(serde_json::json!({
+                    "name": name, "dtype": "i32", "shape": [2], "layout": "packed_u4",
+                    "alignment": 256, "access": "read",
+                    "data": {"tensor": name, "sha256": sha256(&data)}
+                }))
+                .unwrap(),
+            ));
+        }
+        fs::write(
+            fixture.0.join("weights/model.safetensors.index.json"),
+            serde_json::to_vec(&serde_json::json!({"weight_map": weight_map})).unwrap(),
+        )
+        .unwrap();
+        let mut weights = Weights::open(&fixture.0, true).unwrap();
+        weights
+            .preload_shards(specs.iter().map(|(_, spec)| spec))
+            .unwrap();
+        assert_eq!(weights.shard_count(), 4);
+        for (expected, spec) in &specs {
+            assert_eq!(weights.read(spec).unwrap(), expected);
         }
     }
 

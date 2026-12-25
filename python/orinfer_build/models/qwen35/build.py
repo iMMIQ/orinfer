@@ -1256,6 +1256,8 @@ class Builder:
             compute_policy="int8_quality",
             config_signature=config_signature(self.config),
             prefill_profiles=[dict(tokens=CAPACITY, min_tokens=1, kind=spec["prefill_kind"])],
+            batch_profiles=[LANES],
+            prefill_batch_profiles=[dict(tokens=CAPACITY, min_tokens=1, kind=spec["prefill_kind"])],
             kernels=self.aot.kernels,
             dynamic_batch_kernels=self.aot.dynamic,
             buffer_contracts=[
