@@ -73,6 +73,26 @@ class CompiledPlanTests(unittest.TestCase):
         self.assertEqual(sorted(reranker["programs"]), ["rerank"])
         self.assertEqual(reranker["row_execution"]["capacity"], 2048)
 
+        qwen3_kernels = [
+            {"name": f"qwen3_embed/layer{layer}/rotate_down"}
+            for layer in range(36)
+            if layer not in (6, 35)
+        ] + [{"name": "qwen3_embed/layer0/qkv/rows/1-16"}]
+        qwen3 = encoder_plan(
+            "qwen3_embed",
+            {"chunk_tokens": 4096, "embedding": {"max_patches": 0, "rows": {}}},
+            qwen3_kernels,
+        )
+        self.assertEqual(sorted(qwen3["programs"]), ["embed"])
+        qwen3_ops = [op["name"] for op in qwen3["programs"]["embed"]]
+        self.assertIn("qwen3_embed/embedding", qwen3_ops)
+        self.assertIn("qwen3_embed/layer0/rotate_down", qwen3_ops)
+        self.assertNotIn("qwen3_embed/layer6/rotate_down", qwen3_ops)
+        self.assertNotIn("qwen3_embed/layer35/rotate_down", qwen3_ops)
+        self.assertIn("qwen3_embed/last_token_normalize", qwen3_ops)
+        self.assertEqual(qwen3["row_execution"]["capacity"], 4096)
+        self.assertIn("qwen3_embed/layer0/qkv", qwen3["row_execution"]["variants"])
+
     def test_wemm_embed_plan_emits_split_kv_and_w8_vision(self):
         cfg = {
             "text_config": {

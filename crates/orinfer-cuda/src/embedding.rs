@@ -62,8 +62,10 @@ impl Model {
         let e = &self.0.execution;
         e.upload_ids(&self.0.input, tokens)?;
         e.upload_ids(&self.0.spec.length, &[tokens.len() as u32])?;
-        let index: Vec<u8> = feature_index.iter().flat_map(|i| i.to_le_bytes()).collect();
-        e.upload_bytes(&self.0.spec.feature_index, &index)?;
+        if self.0.spec.max_patches > 0 {
+            let index: Vec<u8> = feature_index.iter().flat_map(|i| i.to_le_bytes()).collect();
+            e.upload_bytes(&self.0.spec.feature_index, &index)?;
+        }
         e.submit_program_rows(&self.0.spec.program, tokens.len(), ExecutionPhase::Prefill)?;
         let bytes = e.download_bytes(&self.0.spec.output, self.0.spec.dimension * 4)?;
         vector(&bytes, dimension)
@@ -82,6 +84,12 @@ impl Model {
             || feature_index.len() != tokens.len()
         {
             return Err("Invalid embedding length, tokens, dimensions or feature index".into());
+        }
+        if self.0.spec.max_patches == 0 {
+            if !images.is_empty() {
+                return Err("Text-only embedding model does not accept images".into());
+            }
+            return Ok(0);
         }
         let mut features = 0usize;
         for image in images {
@@ -446,13 +454,15 @@ impl Model {
             }
             let e = &self.0.execution;
             e.upload_ids(&self.0.input, &tokens)?;
-            e.upload_bytes(
-                &self.0.spec.feature_index,
-                &indices
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect::<Vec<_>>(),
-            )?;
+            if self.0.spec.max_patches > 0 {
+                e.upload_bytes(
+                    &self.0.spec.feature_index,
+                    &indices
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )?;
+            }
             crate::encoder_rows::upload(e, &rows, &packet)?;
             e.submit_program_rows(&self.0.spec.program, packet.rows, ExecutionPhase::Prefill)?;
             let bytes = e.download_bytes(

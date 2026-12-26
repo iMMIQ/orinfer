@@ -33,6 +33,7 @@ enum EmbeddingMode {
         vision: Box<VisionSpec>,
         tokens: WemmTokens,
     },
+    TextOnly,
 }
 
 struct Codec {
@@ -96,15 +97,19 @@ impl Codec {
                 tokens,
             }
         } else {
-            for (token, id) in [("[IMG]", 10), ("[IMG_BREAK]", 12), ("[IMG_END]", 13)] {
-                if tokenizer.token_to_id(token) != Some(id) {
-                    return Err(format!("Unexpected image token {token}"));
-                }
-            }
             let patches = frontend.metadata["embedding"]["max_patches"]
                 .as_u64()
                 .ok_or("Missing vision capacity")? as usize;
-            EmbeddingMode::Nemotron { patches }
+            if patches == 0 {
+                EmbeddingMode::TextOnly
+            } else {
+                for (token, id) in [("[IMG]", 10), ("[IMG_BREAK]", 12), ("[IMG_END]", 13)] {
+                    if tokenizer.token_to_id(token) != Some(id) {
+                        return Err(format!("Unexpected image token {token}"));
+                    }
+                }
+                EmbeddingMode::Nemotron { patches }
+            }
         };
         Ok(Self {
             tokenizer,
@@ -118,6 +123,7 @@ impl Codec {
         match &self.mode {
             EmbeddingMode::Nemotron { .. } => "nemotron-3.5-embed-1b",
             EmbeddingMode::Wemm { .. } => "wemm-embedding-2b",
+            EmbeddingMode::TextOnly => "qwen3-embed",
         }
     }
 
@@ -241,10 +247,14 @@ impl Codec {
         role: &str,
         local: bool,
         prefetched: &HashMap<String, Result<Vec<u8>>>,
+        truncate_prompt_tokens: Option<usize>,
     ) -> Result<Vec<Prepared>> {
         let patches = match &self.mode {
             EmbeddingMode::Wemm { vision, tokens } => {
                 return self.prepare_batch_wemm(vision, tokens, inputs, local, prefetched);
+            }
+            EmbeddingMode::TextOnly => {
+                return self.prepare_text_only_batch(inputs, truncate_prompt_tokens);
             }
             EmbeddingMode::Nemotron { patches } => *patches,
         };
@@ -348,10 +358,107 @@ impl Codec {
         }
         Ok(prepared)
     }
+    /// Verbatim text-only preparation for causal encoder models (e.g., Qwen3-8B / CLM):
+    /// preserves exact input text without retrieval prefixes or character rewriting,
+    /// tokenizes with `add_special_tokens = false`, and also accepts pre-tokenized
+    /// integer token-ID arrays.
+    fn prepare_text_only_batch(
+        &self,
+        inputs: &[Value],
+        truncate_prompt_tokens: Option<usize>,
+    ) -> Result<Vec<Prepared>> {
+        enum Item {
+            Text,
+            Tokens(Vec<u32>),
+        }
+        let max_len = truncate_prompt_tokens
+            .map(|n| n.min(self.context))
+            .unwrap_or(self.context);
+        let mut parsed = Vec::with_capacity(inputs.len());
+        let mut text_indices = Vec::new();
+        let mut text_prompts = Vec::new();
+        for (idx, input) in inputs.iter().enumerate() {
+            if let Some(text) = input.as_str() {
+                if text.is_empty() || text.len() > 4 * 1024 * 1024 {
+                    return Err("Embedding input is empty or exceeds the text limit".into());
+                }
+                text_indices.push(idx);
+                text_prompts.push(text.to_owned());
+                parsed.push(Item::Text);
+            } else if let Some(arr) = input.as_array() {
+                if arr.is_empty() {
+                    return Err("Embedding token array must be non-empty".into());
+                }
+                let mut ids = Vec::with_capacity(arr.len());
+                for v in arr {
+                    let id = v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or(
+                        "Embedding token array must contain non-negative integer token IDs",
+                    )?;
+                    ids.push(id);
+                }
+                parsed.push(Item::Tokens(ids));
+            } else if input.is_object() {
+                let mm = MultimodalInput::deserialize(input)
+                    .map_err(|e| format!("Invalid embedding input object: {e}"))?;
+                if !mm.images.is_empty() {
+                    return Err("Text-only embedding model does not accept images".into());
+                }
+                if mm.text.is_empty() || mm.text.len() > 4 * 1024 * 1024 {
+                    return Err("Embedding input is empty or exceeds the text limit".into());
+                }
+                text_indices.push(idx);
+                text_prompts.push(mm.text.to_owned());
+                parsed.push(Item::Text);
+            } else {
+                return Err("Embedding input must be a string or token ID array".into());
+            }
+        }
+        let mut encoded_map: HashMap<usize, Vec<u32>> = HashMap::with_capacity(text_indices.len());
+        if !text_prompts.is_empty() {
+            let encodings = self
+                .tokenizer
+                .encode_batch_fast(text_prompts, false)
+                .map_err(|e| e.to_string())?;
+            for (idx, enc) in text_indices.into_iter().zip(encodings) {
+                encoded_map.insert(idx, enc.get_ids().to_vec());
+            }
+        }
+        let mut prepared = Vec::with_capacity(parsed.len());
+        let mut prepared_bytes = 0usize;
+        for (idx, item) in parsed.into_iter().enumerate() {
+            let mut tokens = match item {
+                Item::Text => encoded_map.remove(&idx).expect("encoded text"),
+                Item::Tokens(ids) => ids,
+            };
+            if truncate_prompt_tokens.is_some() && tokens.len() > max_len {
+                tokens.truncate(max_len);
+            }
+            if tokens.is_empty() || tokens.len() > self.context {
+                return Err("Embedding input exceeds model context".into());
+            }
+            let index = vec![-1i32; tokens.len()];
+            prepared_bytes += tokens.len() * 8;
+            if prepared_bytes > 256 * 1024 * 1024 {
+                return Err("Embedding batch exceeds the 256 MiB preparation budget".into());
+            }
+            prepared.push(Prepared {
+                tokens,
+                images: Vec::new(),
+                index,
+            });
+        }
+        Ok(prepared)
+    }
     #[cfg(test)]
     fn prepare(&self, input: &Value, role: &str, local: bool) -> Result<Prepared> {
         Ok(self
-            .prepare_batch(std::slice::from_ref(input), role, local, &HashMap::new())?
+            .prepare_batch(
+                std::slice::from_ref(input),
+                role,
+                local,
+                &HashMap::new(),
+                None,
+            )?
             .into_iter()
             .next()
             .expect("single prepared item"))
@@ -491,6 +598,7 @@ fn prepare_request(
             "model",
             "dimensions",
             "encoding_format",
+            "truncate_prompt_tokens",
             "user",
         ]
         .contains(&key.as_str())
@@ -498,6 +606,22 @@ fn prepare_request(
             return Err(format!("Unknown embedding request field {key}"));
         }
     }
+    let truncate_prompt_tokens = match object.get("truncate_prompt_tokens") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            if !matches!(codec.mode, EmbeddingMode::TextOnly) {
+                return Err(
+                    "truncate_prompt_tokens is supported only for text-only embedding models"
+                        .into(),
+                );
+            }
+            Some(
+                v.as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or("Invalid truncate_prompt_tokens")? as usize,
+            )
+        }
+    };
     if object
         .get("model")
         .is_some_and(|m| m.as_str() != Some(model_id))
@@ -525,7 +649,13 @@ fn prepare_request(
         return Err("encoding_format must be float or base64".into());
     }
     let input = object.get("input").ok_or("Missing embedding input")?;
-    let inputs = if let Some(v) = input.as_array() {
+    let single_token_array = matches!(codec.mode, EmbeddingMode::TextOnly)
+        && input
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty() && arr.iter().all(Value::is_u64));
+    let inputs = if single_token_array {
+        std::slice::from_ref(input)
+    } else if let Some(v) = input.as_array() {
         v.as_slice()
     } else {
         std::slice::from_ref(input)
@@ -533,7 +663,7 @@ fn prepare_request(
     if inputs.is_empty() || inputs.len() > 128 {
         return Err("Embedding input batch must contain 1..128 items".into());
     }
-    let items = codec.prepare_batch(inputs, role, local, prefetched)?;
+    let items = codec.prepare_batch(inputs, role, local, prefetched, truncate_prompt_tokens)?;
     Ok(PreparedRequest {
         items,
         dimensions,
@@ -730,15 +860,16 @@ impl crate::encoder_service::Pipeline for EmbeddingExecutor {
     }
 
     fn health_metadata(frontend: &Self::Frontend) -> Value {
-        let family = match &frontend.codec.mode {
-            EmbeddingMode::Wemm { .. } => "wemm",
-            EmbeddingMode::Nemotron { .. } => "nemotron",
+        let (family, modalities, images) = match &frontend.codec.mode {
+            EmbeddingMode::Wemm { .. } => ("wemm", json!(["text", "image"]), true),
+            EmbeddingMode::Nemotron { .. } => ("nemotron", json!(["text", "image"]), true),
+            EmbeddingMode::TextOnly => ("qwen3", json!(["text"]), false),
         };
         json!({
             "task": "embedding",
             "embedding_family": family,
-            "modalities": ["text", "image"],
-            "images": true,
+            "modalities": modalities,
+            "images": images,
             "max_context": frontend.codec.context,
             "max_dimension": frontend.max_dimension,
             "dimensions": crate::ui::matryoshka_dimensions(frontend.max_dimension),
@@ -856,6 +987,84 @@ mod tests {
             codec
                 .prepare(&json!({"images":["unused"]}), "query", false)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn text_only_codec_accepts_token_ids_and_truncates() {
+        let model = tokenizers::models::wordlevel::WordLevel::builder()
+            .vocab(
+                [
+                    ("hello".to_string(), 1u32),
+                    ("world".to_string(), 2u32),
+                    ("[UNK]".to_string(), 0u32),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unk_token("[UNK]".to_string())
+            .build()
+            .unwrap();
+        let codec = Codec {
+            tokenizer: Tokenizer::new(model.clone()),
+            hashes: BTreeMap::new(),
+            context: 8,
+            mode: EmbeddingMode::TextOnly,
+        };
+        let req = prepare_request(
+            &codec,
+            4096,
+            json!({"model": "clm", "input": [10, 20, 30, 40], "truncate_prompt_tokens": 3}),
+            "clm",
+            false,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(req.items.len(), 1);
+        assert_eq!(req.items[0].tokens, vec![10, 20, 30]);
+        assert_eq!(req.items[0].index, vec![-1, -1, -1]);
+
+        let batch = prepare_request(
+            &codec,
+            4096,
+            json!({"model": "clm", "input": [[1, 2], [2, 1]]}),
+            "clm",
+            false,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(batch.items.len(), 2);
+        assert_eq!(batch.items[0].tokens, vec![1, 2]);
+        assert_eq!(batch.items[1].tokens, vec![2, 1]);
+
+        assert!(
+            prepare_request(
+                &codec,
+                4096,
+                json!({"model": "clm", "input": {"text": "hello", "images": ["x"]}}),
+                "clm",
+                false,
+                &HashMap::new(),
+            )
+            .is_err()
+        );
+
+        let nemotron = Codec {
+            tokenizer: Tokenizer::new(model),
+            hashes: BTreeMap::new(),
+            context: 8,
+            mode: EmbeddingMode::Nemotron { patches: 64 },
+        };
+        assert!(
+            prepare_request(
+                &nemotron,
+                2048,
+                json!({"model": "n", "input": "hello", "truncate_prompt_tokens": 3}),
+                "n",
+                false,
+                &HashMap::new(),
+            )
+            .is_err()
         );
     }
 }
