@@ -42,7 +42,14 @@ def main():
             continue
         if args.backend == "ascend" and any(
             p in relative.parts
-            for p in ["flash_next", "qwen35", "qwen_asr", "nemotron_embed", "qwen_reranker"]
+            for p in [
+                "flash_next",
+                "qwen35",
+                "qwen_asr",
+                "nemotron_embed",
+                "qwen3_embed",
+                "qwen_reranker",
+            ]
         ):
             continue
         if relative.parts[0] == "python":

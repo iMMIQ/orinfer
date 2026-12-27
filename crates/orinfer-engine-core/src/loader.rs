@@ -505,6 +505,10 @@ pub fn validate_frontend_assets(root: &Path, expected: &BTreeMap<String, String>
             "chat_template.jinja",
             "decision_config.json",
         ]
+    } else if expected.contains_key("tokenizer_config.json")
+        && !expected.contains_key("chat_template.jinja")
+    {
+        &["tokenizer.json", "tokenizer_config.json"]
     } else if expected.contains_key("tokenizer_config.json") {
         &[
             "tokenizer.json",
