@@ -39,6 +39,8 @@ def configuration(config, *, quantized=False):
             raise ValueError("Unsupported CLM embedding precision")
         if q.get("o_proj", "w8") not in ("w8", "w8_rotated"):
             raise ValueError("Unsupported CLM o_proj precision")
+        if q.get("sign_scope", "global") not in ("global", "per_layer"):
+            raise ValueError("Unsupported CLM sign_scope")
         if q.get("q2_mlp_layers") or q.get("q2_attn_layers"):
             raise ValueError("Mixed Q2 layers require a dedicated Q2 builder path")
         layers = q.get("rotated_w8_layers", [])

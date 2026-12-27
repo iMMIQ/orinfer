@@ -44,6 +44,11 @@ class Qwen3EmbedConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             configuration(bad_embed, quantized=True)
 
+        bad_scope = sample_config(quantized=True)
+        bad_scope["quantization_config"]["sign_scope"] = "layerwise"
+        with self.assertRaises(ValueError):
+            configuration(bad_scope, quantized=True)
+
 
 if __name__ == "__main__":
     unittest.main()

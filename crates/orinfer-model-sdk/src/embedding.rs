@@ -97,6 +97,19 @@ impl Spec {
             return Ok(());
         }
         if self.max_patches == 0 {
+            if !self.feature_index.is_empty()
+                || !self.vision_program.is_empty()
+                || !self.pixels.is_empty()
+                || !self.grid.is_empty()
+                || !self.vision_length.is_empty()
+                || !self.vision_output.is_empty()
+                || !self.features.is_empty()
+            {
+                return Err(
+                    "Text-only embedding contract must not declare vision buffers or programs"
+                        .into(),
+                );
+            }
             return Ok(());
         }
         if !(1..=64).contains(&self.patch_size)
@@ -306,6 +319,42 @@ mod tests {
         .unwrap();
         m.validate().unwrap();
         m.embedding.as_mut().unwrap().matryoshka_dimensions = Some(vec![8, 4]);
+        assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn text_only_embedding_validates_without_vision_buffers() {
+        let buffers: Vec<_> = [
+            ("Input", "i32", vec![512]),
+            ("Control", "i32", vec![1]),
+            ("Output", "f32", vec![128, 8]),
+            ("Length", "i32", vec![1]),
+            ("Ranges", "i32", vec![512, 2]),
+            ("Segments", "i32", vec![128, 2]),
+            ("Count", "i32", vec![1]),
+        ]
+        .into_iter()
+        .map(|(name, dtype, shape)| {
+            json!({"name":name,"dtype":dtype,"shape":shape,
+            "layout":"native_contiguous","alignment":256,"access":"read_write"})
+        })
+        .collect();
+        let mut m: crate::model::Manifest = serde_json::from_value(json!({
+            "schema_version":2,"target":"sm_87","model":"qwen3-embed-test","chunk_tokens":512,
+            "max_context":512,"vocab":16,"toolchain":{"test":"1"},"buffers":buffers,
+            "reset_buffers":[],"input":"Input","token":"Control","status":"Control",
+            "logits":"Output","position":"Control","weight_bytes":0,"weight_parameters":1,
+            "weight_scope":"test","kernels":[],
+            "programs":{"embed":[{"kind":"zero","destination":"Output","bytes":32}]},
+            "embedding":{
+                "rows":{"ranges":"Ranges","segments":"Segments","count":"Count","max_sequences":128,"alignment":32},
+                "dimension":8,"output":"Output","program":"embed","length":"Length",
+                "max_patches":0,"patch_size":1,"merge_size":1
+            }
+        }))
+        .unwrap();
+        m.validate().unwrap();
+        m.embedding.as_mut().unwrap().vision_program = "vision".into();
         assert!(m.validate().is_err());
     }
 }

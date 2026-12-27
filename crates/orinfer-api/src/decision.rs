@@ -975,7 +975,7 @@ impl crate::encoder_service::Pipeline for DecisionExecutor {
     type Prepared = PreparedDecision;
     type Output = Value;
 
-    fn remote_image_urls(request: &Value) -> Vec<String> {
+    fn remote_image_urls(_frontend: &Self::Frontend, request: &Value) -> Vec<String> {
         let mut urls = Vec::new();
         for field in ["images", "files"] {
             if let Some(items) = request.get(field).and_then(Value::as_array) {

@@ -8,6 +8,8 @@ from kernels.shared.rows import row_count
 @orin_jit
 def w8_embedding(capacity, vocab, hidden):
     """Gather and dequantize selected rows of a row-wise INT8 + FP16-scale embedding table."""
+    if hidden <= 0 or hidden % 256:
+        raise ValueError("Invalid W8 embedding hidden width")
     m = row_count(capacity, True)
 
     @T.prim_func
@@ -87,6 +89,8 @@ def qk_rope_8b(capacity, dynamic_rows=True, head_group=16):
 @orin_jit
 def w8a16_linear(capacity, n=4096, k=12288, bm=32, bn=64, bk=64, stages=2):
     """SM87 FP16 Tensor Core GEMM for W8A16 attention-sink down_proj (eliminates A8 cancellation)."""
+    if n <= 0 or k <= 0 or n % bn or k % bk:
+        raise ValueError("Invalid W8A16 linear shape or tile alignment")
     m = row_count(capacity, True)
 
     @T.prim_func

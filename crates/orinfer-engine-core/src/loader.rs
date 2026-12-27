@@ -93,7 +93,13 @@ fn load_impl(
         }
     }
     if verify_weights {
-        validate_frontend_assets(root, &model.frontend_assets)?;
+        let text_only_embedding = model.metadata.vision.is_none()
+            && model
+                .metadata
+                .embedding
+                .as_ref()
+                .is_some_and(|e| e.max_patches == 0);
+        validate_frontend_assets_with_mode(root, &model.frontend_assets, text_only_embedding)?;
     }
     let config_path = resolve_file(root, "config.json")?;
     let config_raw = fs::read(config_path).map_err(|e| e.to_string())?;
@@ -491,7 +497,17 @@ mod tests {
 }
 
 pub fn validate_frontend_assets(root: &Path, expected: &BTreeMap<String, String>) -> Result<()> {
-    let names: &[&str] = if expected.contains_key("processor_config.json") {
+    validate_frontend_assets_with_mode(root, expected, false)
+}
+
+fn validate_frontend_assets_with_mode(
+    root: &Path,
+    expected: &BTreeMap<String, String>,
+    text_only_embedding: bool,
+) -> Result<()> {
+    let names: &[&str] = if text_only_embedding {
+        &["tokenizer.json", "tokenizer_config.json"]
+    } else if expected.contains_key("processor_config.json") {
         &[
             "tokenizer.json",
             "tokenizer_config.json",
@@ -505,10 +521,6 @@ pub fn validate_frontend_assets(root: &Path, expected: &BTreeMap<String, String>
             "chat_template.jinja",
             "decision_config.json",
         ]
-    } else if expected.contains_key("tokenizer_config.json")
-        && !expected.contains_key("chat_template.jinja")
-    {
-        &["tokenizer.json", "tokenizer_config.json"]
     } else if expected.contains_key("tokenizer_config.json") {
         &[
             "tokenizer.json",
@@ -561,6 +573,27 @@ mod asset_tests {
                 .unwrap_err()
                 .contains("tokenizer.json")
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn two_file_frontend_assets_require_text_only_embedding_mode() {
+        let root = std::env::temp_dir().join(format!(
+            "orin-assets-text-embed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let mut hashes = BTreeMap::new();
+        for name in ["tokenizer.json", "tokenizer_config.json"] {
+            fs::write(root.join(name), b"original").unwrap();
+            hashes.insert(name.to_owned(), sha256(b"original"));
+        }
+        assert!(validate_frontend_assets(&root, &hashes).is_err());
+        validate_frontend_assets_with_mode(&root, &hashes, true).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 }

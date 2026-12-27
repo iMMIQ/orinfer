@@ -754,7 +754,10 @@ impl crate::encoder_service::Pipeline for EmbeddingExecutor {
     type Prepared = PreparedRequest;
     type Output = EmbeddingOutput;
 
-    fn remote_image_urls(request: &Value) -> Vec<String> {
+    fn remote_image_urls(frontend: &Self::Frontend, request: &Value) -> Vec<String> {
+        if matches!(frontend.codec.mode, EmbeddingMode::TextOnly) {
+            return Vec::new();
+        }
         let Some(input) = request.get("input") else {
             return Vec::new();
         };
@@ -1049,6 +1052,25 @@ mod tests {
             .is_err()
         );
 
+        let text_only_frontend = EmbeddingFrontend {
+            codec: Codec {
+                tokenizer: Tokenizer::new(model.clone()),
+                hashes: BTreeMap::new(),
+                context: 8,
+                mode: EmbeddingMode::TextOnly,
+            },
+            model_id: "clm".into(),
+            max_dimension: 4096,
+        };
+        let remote_req = json!({"model": "clm", "input": {"text": "hello", "images": ["https://example.com/a.png"]}});
+        assert!(
+            <EmbeddingExecutor as crate::encoder_service::Pipeline>::remote_image_urls(
+                &text_only_frontend,
+                &remote_req
+            )
+            .is_empty()
+        );
+
         let nemotron = Codec {
             tokenizer: Tokenizer::new(model),
             hashes: BTreeMap::new(),
@@ -1065,6 +1087,18 @@ mod tests {
                 &HashMap::new(),
             )
             .is_err()
+        );
+        let nemotron_frontend = EmbeddingFrontend {
+            codec: nemotron,
+            model_id: "n".into(),
+            max_dimension: 2048,
+        };
+        assert_eq!(
+            <EmbeddingExecutor as crate::encoder_service::Pipeline>::remote_image_urls(
+                &nemotron_frontend,
+                &remote_req
+            ),
+            vec!["https://example.com/a.png".to_string()]
         );
     }
 }

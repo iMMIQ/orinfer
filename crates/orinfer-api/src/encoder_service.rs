@@ -68,7 +68,7 @@ pub(crate) trait Pipeline: 'static {
     type Output: Send + 'static;
 
     /// Collect remote HTTP(S) image URLs to pre-fetch asynchronously on Tokio.
-    fn remote_image_urls(_request: &Value) -> Vec<String> {
+    fn remote_image_urls(_frontend: &Self::Frontend, _request: &Value) -> Vec<String> {
         Vec::new()
     }
 
@@ -536,7 +536,7 @@ async fn inference_request<P: Pipeline>(
     };
     let timeout = Duration::from_millis(state.timeout_ms);
     let deadline = Instant::now() + timeout;
-    let urls = P::remote_image_urls(&request);
+    let urls = P::remote_image_urls(&state.frontend, &request);
     let prefetched = if urls.is_empty() {
         HashMap::new()
     } else {

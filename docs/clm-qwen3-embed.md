@@ -29,14 +29,13 @@ When an embedding package declares `max_patches = 0` (and no `vision` contract),
 
 ```bash
 make build
-ORINFER_CHECKPOINT_DIR=/path/to/clm-e8p-hq-v3 \
-  bash tools/environments/cuda/run.sh python/orinfer_build/models/qwen3_embed/build.py \
+bash tools/environments/cuda/run.sh python/orinfer_build/models/qwen3_embed/build.py \
   artifacts/qwen3-embed-build \
   --source /path/to/clm-e8p-hq-v3 \
   --model-output artifacts/qwen3-embed-build/model \
   --context 4096 \
   --engine "$PWD/target/release/orinfer" \
-  --gpu-lock /tmp/qwen3-embed.lock
+  --gpu-lock-held
 ```
 
 Pre-quantized weights, original and teacher-distilled CLM projection heads (`heads/`), evaluation reports, and the standalone contrastive decision service are published at [`sprime01/CLM-v0.1-8B-Orinfer-E8P-HQ-v3`](https://huggingface.co/sprime01/CLM-v0.1-8B-Orinfer-E8P-HQ-v3).
