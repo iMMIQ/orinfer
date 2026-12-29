@@ -748,6 +748,24 @@ impl<'a> Response<'a> {
         }
         Some(content)
     }
+    fn request_metrics(&self) -> postprocess::RequestMetricsPayload {
+        let queue_time_ms = self.queue_s * 1000.0;
+        let time_to_first_token_ms = self.first_token_s.map(|s| s * 1000.0);
+        let generation_time_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        let mean_itl_ms = if self.count > 1 {
+            self.first_token_s
+                .zip(self.last_token_s)
+                .map(|(first, last)| ((last - first).max(0.0) / (self.count - 1) as f64) * 1000.0)
+        } else {
+            None
+        };
+        postprocess::RequestMetricsPayload {
+            queue_time_ms,
+            time_to_first_token_ms,
+            generation_time_ms,
+            mean_itl_ms,
+        }
+    }
     fn finish(&mut self, request: &RequestState, codec: &ChatCodec, model: &str) -> Result<()> {
         debug_assert!(self.pending.is_none());
         if let Some(error) = request.failure() {
@@ -800,6 +818,7 @@ impl<'a> Response<'a> {
                 cached_tokens: prefix.cached_tokens,
             },
         };
+        let request_metrics = self.request_metrics();
         let response = if job.prepared.stream {
             // SSE has already delivered content and scores. Complete is only
             // its terminal signal; do not retain a second full response.
@@ -818,6 +837,7 @@ impl<'a> Response<'a> {
                 reason,
                 logprobs,
                 usage,
+                request_metrics,
             )
         };
         if job.prepared.stream {
@@ -827,11 +847,11 @@ impl<'a> Response<'a> {
                 model,
                 job.prepared.include_usage,
                 reason,
+                (!job.prepared.include_usage).then_some(request_metrics),
             );
-            let usage_str = job
-                .prepared
-                .include_usage
-                .then(|| postprocess::usage_chunk(&job.id, job.created, model, usage));
+            let usage_str = job.prepared.include_usage.then(|| {
+                postprocess::usage_chunk(&job.id, job.created, model, usage, request_metrics)
+            });
             self.mailbox.send(ModelEvent::Chunk(ending));
             if let Some(usage) = usage_str {
                 self.mailbox.send(ModelEvent::Chunk(usage));
@@ -2076,6 +2096,9 @@ mod tests {
             "streaming EOS must emit finish_reason=stop"
         );
         assert_eq!(chunks.last().unwrap()["usage"]["prompt_tokens"], 11);
+        assert!(chunks.last().unwrap()["metrics"]["queue_time_ms"].is_number());
+        assert!(chunks.last().unwrap()["metrics"]["time_to_first_token_ms"].is_number());
+        assert!(chunks.last().unwrap()["metrics"]["generation_time_ms"].is_number());
         assert_eq!(activity.http_counters.completed.load(Ordering::Relaxed), 1);
 
         // Non-streaming EOS: must emit ModelEvent::Complete JSON with finish_reason="stop".
@@ -2118,7 +2141,29 @@ mod tests {
         assert_eq!(payload["choices"][0]["finish_reason"], "stop");
         assert_eq!(payload["choices"][0]["message"]["content"], "OK");
         assert_eq!(payload["usage"]["prompt_tokens"], 11);
+        assert!(payload["metrics"]["queue_time_ms"].is_number());
+        assert!(payload["metrics"]["time_to_first_token_ms"].is_number());
+        assert!(payload["metrics"]["generation_time_ms"].is_number());
         assert_eq!(activity.http_counters.completed.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn request_metrics_reports_queue_ttft_generation_and_mean_itl() {
+        let codec = token_boundary::tests::codec();
+        let (mailbox, _rx) = self::mailbox();
+        let mut response = Response::new(mailbox.job, &codec);
+        response.queue_s = 0.0125;
+        response.first_token_s = Some(0.050);
+        response.last_token_s = Some(0.250);
+        response.count = 5;
+        let metrics = response.request_metrics();
+        assert!((metrics.queue_time_ms - 12.5).abs() < 1e-6);
+        assert!((metrics.time_to_first_token_ms.unwrap() - 50.0).abs() < 1e-6);
+        assert!(metrics.generation_time_ms >= 0.0);
+        assert!((metrics.mean_itl_ms.unwrap() - 50.0).abs() < 1e-6);
+
+        response.count = 1;
+        assert_eq!(response.request_metrics().mean_itl_ms, None);
     }
 
     #[test]

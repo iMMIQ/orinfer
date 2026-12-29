@@ -570,6 +570,46 @@ pub struct BackendHealthStatistics {
     pub sampling_request_failures: usize,
     pub dspark_cost_cells: usize,
     pub dspark_budget_balance_s: f64,
+    /// Fraction `[0.0, 1.0]` of usable KV/memory headroom occupied by active
+    /// in-flight sequences (reclaimable prefix cache counts as headroom).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_cache_usage_ratio: Option<f64>,
+}
+
+/// Active KV occupancy ratio in `[0.0, 1.0]`, counting reclaimable prefix cache
+/// as available headroom so idle warm nodes report `0.0`.
+pub fn compute_kv_cache_usage_ratio(
+    active_bytes: usize,
+    free_bytes: usize,
+    reclaimable_prefix_bytes: usize,
+) -> Option<f64> {
+    let available = free_bytes.saturating_add(reclaimable_prefix_bytes);
+    let total = active_bytes.saturating_add(available);
+    if total == 0 {
+        return None;
+    }
+    Some((active_bytes as f64 / total as f64).clamp(0.0, 1.0))
+}
+
+/// Peak-headroom KV occupancy ratio in `[0.0, 1.0]` for backends that expose
+/// per-rank free memory and peak available headroom rather than active KV bytes.
+pub fn compute_peak_kv_usage_ratio(
+    idle: bool,
+    min_rank_free_bytes: usize,
+    reclaimable_prefix_bytes: usize,
+    peak_available_bytes: usize,
+    workspace_reserve_bytes: usize,
+) -> Option<f64> {
+    let usable_peak = peak_available_bytes.saturating_sub(workspace_reserve_bytes);
+    if usable_peak == 0 {
+        return None;
+    }
+    if idle {
+        return Some(0.0);
+    }
+    let free_with_reclaimable = min_rank_free_bytes.saturating_add(reclaimable_prefix_bytes);
+    let used = peak_available_bytes.saturating_sub(free_with_reclaimable);
+    Some((used as f64 / usable_peak as f64).clamp(0.0, 1.0))
 }
 
 #[cfg(test)]
@@ -819,5 +859,28 @@ mod tests {
         assert_eq!(hint(1, 0).common_tokens(&hint(1, 0)), 4);
         assert_eq!(hint(1, 0).common_tokens(&hint(1, 1)), 2);
         assert_eq!(hint(1, 0).common_tokens(&hint(2, 0)), 0);
+    }
+    #[test]
+    fn kv_cache_usage_ratio_treats_reclaimable_prefix_cache_as_headroom() {
+        assert_eq!(compute_kv_cache_usage_ratio(0, 0, 0), None);
+        assert_eq!(
+            compute_kv_cache_usage_ratio(0, 10 << 30, 6 << 30),
+            Some(0.0)
+        );
+        let ratio = compute_kv_cache_usage_ratio(4 << 30, 4 << 30, 2 << 30).unwrap();
+        assert!((ratio - 0.4).abs() < 1e-9);
+        assert_eq!(compute_kv_cache_usage_ratio(8 << 30, 0, 0), Some(1.0));
+
+        assert_eq!(
+            compute_peak_kv_usage_ratio(true, 10 << 30, 4 << 30, 14 << 30, 2 << 30),
+            Some(0.0)
+        );
+        let peak_ratio =
+            compute_peak_kv_usage_ratio(false, 6 << 30, 2 << 30, 14 << 30, 2 << 30).unwrap();
+        assert!((peak_ratio - 0.5).abs() < 1e-9);
+        assert_eq!(
+            compute_peak_kv_usage_ratio(false, 1 << 30, 0, 14 << 30, 2 << 30),
+            Some(1.0)
+        );
     }
 }

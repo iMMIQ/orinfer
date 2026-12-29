@@ -193,6 +193,7 @@ pub(super) async fn start_with_descriptor(
         slots: Arc::new(tokio::sync::Semaphore::new(128 + scheduler.max_active)),
         codec,
         model: model_id,
+        instance_id: generate_instance_id(),
         context,
         mtp_drafts,
         prompt_lookup,

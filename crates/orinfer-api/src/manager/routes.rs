@@ -1097,7 +1097,7 @@ pub(super) fn public_router(manager: Arc<Manager>) -> Router {
         .route(
             "/health",
             get(|| async {
-                Json(json!({"status":"ready","service":"orinfer","lazy_loading":true}))
+                Json(json!({"status":"ready","version":env!("CARGO_PKG_VERSION"),"service":"orinfer","lazy_loading":true}))
             }),
         )
         .route("/metrics", get(metrics))

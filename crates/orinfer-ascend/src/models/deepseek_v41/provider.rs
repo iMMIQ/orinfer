@@ -175,6 +175,7 @@ pub struct Runtime {
     next_slot: usize,
     pressure_offload_budget: offload::PressureOffloadBudget,
     health: HealthCounters,
+    peak_available_bytes: std::cell::Cell<usize>,
 }
 #[derive(Default)]
 struct HealthCounters {
@@ -429,6 +430,7 @@ impl Runtime {
             next_slot: 1,
             pressure_offload_budget: Default::default(),
             health: Default::default(),
+            peak_available_bytes: std::cell::Cell::new(0),
         })
     }
     pub fn expert_cache_statistics(&self) -> Option<crate::execution::ExpertCacheStatistics> {
@@ -450,12 +452,23 @@ impl Runtime {
         let mut statistics = self.statistics.clone();
         statistics.speculation = self.speculation_statistics().cloned();
         let (min_rank_free_bytes, max_rank_free_bytes) = self.team.rank_free_range();
+        let device_prefix_bytes = self.cache.device.bytes;
+        let free_with_reclaimable = min_rank_free_bytes.saturating_add(device_prefix_bytes);
+        let peak = self.peak_available_bytes.get().max(free_with_reclaimable);
+        self.peak_available_bytes.set(peak);
+        let kv_cache_usage_ratio = scheduler::compute_peak_kv_usage_ratio(
+            self.resident.is_empty(),
+            min_rank_free_bytes,
+            device_prefix_bytes,
+            peak,
+            memory::DEVICE_WORKSPACE,
+        );
         let (dspark_cost_cells, dspark_budget_balance_s) = self.speculation_policy.diagnostics();
         statistics.backend_health = Some(scheduler::BackendHealthStatistics {
             min_rank_free_bytes,
             max_rank_free_bytes,
             device_prefix_entries: self.cache.device.entries.len(),
-            device_prefix_bytes: self.cache.device.bytes,
+            device_prefix_bytes,
             host_prefix_entries: self.cache.host.entries.len(),
             host_prefix_bytes: self.cache.host.bytes.saturating_mul(self.team.ranks()),
             prefix_evictions: self.health.prefix_evictions,
@@ -466,6 +479,7 @@ impl Runtime {
             sampling_request_failures: self.health.sampling_request_failures,
             dspark_cost_cells,
             dspark_budget_balance_s,
+            kv_cache_usage_ratio,
         });
         statistics
     }

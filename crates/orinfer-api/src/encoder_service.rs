@@ -405,6 +405,7 @@ async fn health<P: Pipeline>(
     };
     let mut payload = json!({
         "status": state.lifecycle.name(),
+        "version": env!("CARGO_PKG_VERSION"),
         "model": state.model.as_ref(),
     });
     if let (Some(dst), Some(extra)) = (
@@ -715,7 +716,10 @@ mod tests {
             .await
             .unwrap();
         let value: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value, json!({"status":"ready","model":"test-rerank"}));
+        assert_eq!(
+            value,
+            json!({"status":"ready","version":env!("CARGO_PKG_VERSION"),"model":"test-rerank"})
+        );
     }
 
     #[tokio::test]

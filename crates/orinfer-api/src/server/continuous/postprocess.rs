@@ -11,6 +11,8 @@ struct Chunk<'a, D: Serialize> {
     choices: [ChunkChoice<'a, D>; 1],
     #[serde(skip_serializing_if = "Option::is_none")]
     usage: Option<()>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metrics: Option<RequestMetricsPayload>,
 }
 
 #[derive(Serialize)]
@@ -82,6 +84,14 @@ struct ToolCallArgsFn<'a> {
 #[derive(Serialize)]
 struct EmptyDelta {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub(super) struct RequestMetricsPayload {
+    pub queue_time_ms: f64,
+    pub time_to_first_token_ms: Option<f64>,
+    pub generation_time_ms: f64,
+    pub mean_itl_ms: Option<f64>,
+}
+
 #[derive(Serialize)]
 struct UsageChunk<'a> {
     id: &'a str,
@@ -90,6 +100,7 @@ struct UsageChunk<'a> {
     model: &'a str,
     choices: [(); 0],
     usage: UsagePayload,
+    metrics: RequestMetricsPayload,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -119,6 +130,7 @@ struct CompletePayload<'a> {
     model: &'a str,
     choices: [CompleteChoice<'a>; 1],
     usage: UsagePayload,
+    metrics: RequestMetricsPayload,
 }
 
 #[derive(Serialize)]
@@ -173,6 +185,7 @@ impl PendingScore {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serialize_chunk<D: Serialize>(
     id: &str,
     created: u64,
@@ -181,6 +194,7 @@ fn serialize_chunk<D: Serialize>(
     delta: D,
     finish_reason: Option<&str>,
     logprobs: Option<&[EmittedScore]>,
+    metrics: Option<RequestMetricsPayload>,
 ) -> String {
     let payload = Chunk {
         id,
@@ -197,6 +211,7 @@ fn serialize_chunk<D: Serialize>(
             }),
         }],
         usage: include_usage.then_some(()),
+        metrics,
     };
     serde_json::to_string(&payload).expect("typed chat chunk serializes")
 }
@@ -211,6 +226,7 @@ pub(super) fn role_chunk(id: &str, created: u64, model: &str, include_usage: boo
             role: "assistant",
             content: "",
         },
+        None,
         None,
         None,
     )
@@ -233,6 +249,7 @@ pub(super) fn delta_chunk(
             ContentDelta { content: text },
             None,
             logprobs,
+            None,
         ),
         output::OutputDelta::Reasoning(text) => serialize_chunk(
             id,
@@ -242,6 +259,7 @@ pub(super) fn delta_chunk(
             ReasoningDelta {
                 reasoning_content: text,
             },
+            None,
             None,
             None,
         ),
@@ -267,6 +285,7 @@ pub(super) fn delta_chunk(
             },
             None,
             None,
+            None,
         ),
         output::OutputDelta::ToolCallArgs { index, arguments } => serialize_chunk(
             id,
@@ -281,6 +300,7 @@ pub(super) fn delta_chunk(
             },
             None,
             None,
+            None,
         ),
     }
 }
@@ -291,6 +311,7 @@ pub(super) fn finish_chunk(
     model: &str,
     include_usage: bool,
     reason: &str,
+    metrics: Option<RequestMetricsPayload>,
 ) -> String {
     serialize_chunk(
         id,
@@ -300,10 +321,17 @@ pub(super) fn finish_chunk(
         EmptyDelta {},
         Some(reason),
         None,
+        metrics,
     )
 }
 
-pub(super) fn usage_chunk(id: &str, created: u64, model: &str, usage: UsagePayload) -> String {
+pub(super) fn usage_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    usage: UsagePayload,
+    metrics: RequestMetricsPayload,
+) -> String {
     serde_json::to_string(&UsageChunk {
         id,
         object: "chat.completion.chunk",
@@ -311,10 +339,12 @@ pub(super) fn usage_chunk(id: &str, created: u64, model: &str, usage: UsagePaylo
         model,
         choices: [],
         usage,
+        metrics,
     })
     .expect("typed usage chunk serializes")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn complete_bytes(
     id: &str,
     created: u64,
@@ -323,6 +353,7 @@ pub(super) fn complete_bytes(
     reason: &str,
     logprobs: Option<&[EmittedScore]>,
     usage: UsagePayload,
+    metrics: RequestMetricsPayload,
 ) -> axum::body::Bytes {
     let payload = CompletePayload {
         id,
@@ -339,6 +370,7 @@ pub(super) fn complete_bytes(
             }),
         }],
         usage,
+        metrics,
     };
     axum::body::Bytes::from(serde_json::to_vec(&payload).expect("typed completion serializes"))
 }

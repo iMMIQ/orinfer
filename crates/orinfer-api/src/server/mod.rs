@@ -55,6 +55,7 @@ struct Service {
     slots: Arc<tokio::sync::Semaphore>,
     codec: Arc<ChatCodec>,
     model: Arc<str>,
+    instance_id: Arc<str>,
     context: usize,
     mtp_drafts: usize,
     prompt_lookup: bool,
@@ -267,10 +268,20 @@ fn counted_error(state: &Service, status: StatusCode, message: impl Into<String>
     state.activity.http_counters.observe_status(status);
     error(status, message)
 }
+pub(super) fn generate_instance_id() -> Arc<str> {
+    let mut random = [0u8; 8];
+    let _ = getrandom::fill(&mut random);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = std::process::id();
+    format!("{nanos:x}-{pid:x}-{}", hex::encode(random)).into()
+}
 async fn health(State(state): State<Service>) -> Response {
     let output_limit = state.default_max_completion_tokens;
     (if state.activity.lifecycle.is_ready() { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, Json(
-        json!({"status":state.activity.lifecycle.name(),"failure":state.activity.lifecycle.failure(),"model":state.model.as_ref(),"max_context":state.context,
+        json!({"status":state.activity.lifecycle.name(),"version":env!("CARGO_PKG_VERSION"),"instance_id":state.instance_id.as_ref(),"failure":state.activity.lifecycle.failure(),"model":state.model.as_ref(),"max_context":state.context,
         "frontend_assets":state.codec.asset_hashes,
         "verify_weights":state.verify_weights,
         "resident_experts":state.resident_experts,

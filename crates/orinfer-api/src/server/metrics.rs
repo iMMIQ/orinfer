@@ -140,6 +140,18 @@ impl Measurements {
             ("orinfer_prompt_tokens_total", self.prompt_tokens),
             ("orinfer_cached_prompt_tokens_total", self.cached_tokens),
             ("orinfer_generated_tokens_total", self.output_tokens),
+            (
+                "orinfer_prefill_tokens_total",
+                statistics.prefill_tokens as u64,
+            ),
+            (
+                "orinfer_decode_tokens_total",
+                statistics.decode_tokens as u64,
+            ),
+            (
+                "orinfer_admission_deferrals_total",
+                statistics.admission_deferrals as u64,
+            ),
         ] {
             let _ = writeln!(out, "# TYPE {name} counter\n{name}{{{label}}} {value}");
         }
@@ -164,6 +176,15 @@ impl Measurements {
             let _ = writeln!(out, "# TYPE {name} counter\n{name}{{{label}}} {value}");
         }
         if let Some(health) = &statistics.backend_health {
+            if let Some(ratio) = health.kv_cache_usage_ratio
+                && ratio.is_finite()
+            {
+                let clamped = ratio.clamp(0.0, 1.0);
+                let _ = writeln!(
+                    out,
+                    "# TYPE orinfer_kv_cache_usage_ratio gauge\norinfer_kv_cache_usage_ratio{{{label}}} {clamped}"
+                );
+            }
             for (name, value) in [
                 (
                     "orinfer_device_rank_free_bytes_min",
@@ -373,6 +394,9 @@ mod tests {
         ));
         assert!(text.contains("orinfer_cached_prompt_tokens_total{model=\"test\\\"model\"} 75"));
         let stats = orinfer_engine::scheduler::Statistics {
+            prefill_tokens: 1234,
+            decode_tokens: 567,
+            admission_deferrals: 3,
             backend_health: Some(orinfer_engine::scheduler::BackendHealthStatistics {
                 min_rank_free_bytes: 10 << 30,
                 max_rank_free_bytes: 12 << 30,
@@ -388,11 +412,16 @@ mod tests {
                 sampling_request_failures: 1,
                 dspark_cost_cells: 512,
                 dspark_budget_balance_s: -0.25,
+                kv_cache_usage_ratio: Some(0.42),
             }),
             ..Default::default()
         };
         let rendered = metrics.render("dsv41", 4, 2, &stats);
         for metric in [
+            "orinfer_prefill_tokens_total{model=\"dsv41\"} 1234",
+            "orinfer_decode_tokens_total{model=\"dsv41\"} 567",
+            "orinfer_admission_deferrals_total{model=\"dsv41\"} 3",
+            "orinfer_kv_cache_usage_ratio{model=\"dsv41\"} 0.42",
             "orinfer_device_rank_free_bytes_min{model=\"dsv41\"}",
             "orinfer_prefix_cache_host_evict_max_seconds{model=\"dsv41\"} 0.015",
             "orinfer_prefix_cache_save_skips_total{model=\"dsv41\"} 2",

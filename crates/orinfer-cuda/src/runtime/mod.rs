@@ -55,16 +55,60 @@ pub struct ModelRuntime {
     idle_admission_since: Option<Instant>,
     last_cache_trim: Option<(Instant, requests::CacheTrimSnapshot)>,
     idle_warmup_stage: u8,
+    last_free_bytes: std::cell::Cell<Option<(Instant, usize)>>,
 }
 impl ModelRuntime {
     pub fn expert_cache_statistics(&self) -> Option<crate::execution::ExpertCacheStatistics> {
         self.execution.expert_statistics()
+    }
+    fn cached_free_bytes(&self) -> Option<usize> {
+        const REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+        let now = Instant::now();
+        if let Some((at, bytes)) = self.last_free_bytes.get()
+            && now.saturating_duration_since(at) < REFRESH_INTERVAL
+        {
+            return Some(bytes);
+        }
+        let free = self.execution.free_bytes().ok().and_then(|gpu| {
+            crate::scheduler::usable_host_bytes()
+                .ok()
+                .map(|host| gpu.min(host))
+        });
+        if let Some(bytes) = free {
+            self.last_free_bytes.set(Some((now, bytes)));
+            return Some(bytes);
+        }
+        self.last_free_bytes.get().map(|(_, bytes)| bytes)
     }
     pub fn scheduling_statistics(&self) -> crate::scheduler::Statistics {
         let mut statistics = self.scheduler_statistics.clone();
         statistics.batch_execution = self.execution.batch_statistics();
         statistics.prefill_suspend_s = self.execution.workspace_save_s();
         statistics.prefill_resume_s = self.execution.workspace_restore_s();
+        let free_bytes = self.cached_free_bytes();
+        let active_kv = self.execution.active_kv_bytes();
+        let device_prefix_bytes = self.prefix_cache.device.bytes;
+        let kv_cache_usage_ratio = free_bytes.and_then(|free| {
+            crate::scheduler::compute_kv_cache_usage_ratio(active_kv, free, device_prefix_bytes)
+        });
+        statistics.backend_health = Some(crate::scheduler::BackendHealthStatistics {
+            min_rank_free_bytes: free_bytes.unwrap_or(0),
+            max_rank_free_bytes: free_bytes.unwrap_or(0),
+            device_prefix_entries: self.prefix_cache.device.entries.len(),
+            device_prefix_bytes,
+            host_prefix_entries: self.prefix_cache.host.entries.len(),
+            host_prefix_bytes: self.prefix_cache.host.bytes,
+            prefix_evictions: self
+                .prefix_statistics
+                .evictions
+                .saturating_add(self.cache_reclamation.device),
+            host_prefix_evictions: self
+                .prefix_statistics
+                .host_evictions
+                .saturating_add(self.cache_reclamation.host),
+            kv_cache_usage_ratio,
+            ..Default::default()
+        });
         statistics
     }
     #[cfg(test)]
@@ -183,6 +227,7 @@ impl ModelRuntime {
             idle_admission_since: None,
             last_cache_trim: None,
             idle_warmup_stage: 0,
+            last_free_bytes: std::cell::Cell::new(None),
         })
     }
     fn prepare_inputs(&self, tokens: &[u32], history: &[u32]) -> Result<()> {

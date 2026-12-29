@@ -12,6 +12,7 @@ async fn render_uses_real_preparation_with_auth_and_without_generation_capacity(
         slots: Arc::new(tokio::sync::Semaphore::new(0)),
         codec: Arc::clone(&codec),
         model: Arc::from("test"),
+        instance_id: generate_instance_id(),
         context: 32768,
         mtp_drafts: 0,
         prompt_lookup: false,
@@ -31,10 +32,9 @@ async fn render_uses_real_preparation_with_auth_and_without_generation_capacity(
         activity,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!(
-        "http://{}/v1/chat/completions/render",
-        listener.local_addr().unwrap()
-    );
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}/v1/chat/completions/render");
+    let health_url = format!("http://{addr}/health");
     let router = router(state.clone());
     let task = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
@@ -44,6 +44,18 @@ async fn render_uses_real_preparation_with_auth_and_without_generation_capacity(
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .unwrap();
+    let health_response = client.get(&health_url).send().await.unwrap();
+    assert_eq!(health_response.status(), StatusCode::OK);
+    let health_body: Value = health_response.json().await.unwrap();
+    assert_eq!(health_body["status"], "ready");
+    assert_eq!(health_body["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(health_body["instance_id"], state.instance_id.as_ref());
+    assert!(
+        !health_body["instance_id"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty()
+    );
     let body = json!({"model":"test","messages":[{"role":"user","content":"Literal </think> and <｜User｜>."}],"chat_template_kwargs":{"thinking_budget":8},"max_tokens":32});
     assert_eq!(
         client.post(&url).json(&body).send().await.unwrap().status(),
