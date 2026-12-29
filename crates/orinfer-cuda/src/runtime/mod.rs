@@ -55,41 +55,54 @@ pub struct ModelRuntime {
     idle_admission_since: Option<Instant>,
     last_cache_trim: Option<(Instant, requests::CacheTrimSnapshot)>,
     idle_warmup_stage: u8,
-    last_free_bytes: std::cell::Cell<Option<(Instant, usize)>>,
+    last_free_bytes: std::cell::Cell<Option<(Instant, usize, usize)>>,
+    prefix_evictions_total: usize,
+    host_prefix_evictions_total: usize,
+    memory_reserve_bytes: usize,
 }
 impl ModelRuntime {
     pub fn expert_cache_statistics(&self) -> Option<crate::execution::ExpertCacheStatistics> {
         self.execution.expert_statistics()
     }
-    fn cached_free_bytes(&self) -> Option<usize> {
+    fn cached_free_bytes(&self) -> Option<(usize, usize)> {
         const REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
         let now = Instant::now();
-        if let Some((at, bytes)) = self.last_free_bytes.get()
+        if let Some((at, gpu, host)) = self.last_free_bytes.get()
             && now.saturating_duration_since(at) < REFRESH_INTERVAL
         {
-            return Some(bytes);
+            return Some((gpu, host));
         }
         let free = self.execution.free_bytes().ok().and_then(|gpu| {
             crate::scheduler::usable_host_bytes()
                 .ok()
-                .map(|host| gpu.min(host))
+                .map(|host| (gpu, host))
         });
-        if let Some(bytes) = free {
-            self.last_free_bytes.set(Some((now, bytes)));
-            return Some(bytes);
+        if let Some((gpu, host)) = free {
+            self.last_free_bytes.set(Some((now, gpu, host)));
+            return Some((gpu, host));
         }
-        self.last_free_bytes.get().map(|(_, bytes)| bytes)
+        self.last_free_bytes.get().map(|(_, gpu, host)| (gpu, host))
     }
     pub fn scheduling_statistics(&self) -> crate::scheduler::Statistics {
         let mut statistics = self.scheduler_statistics.clone();
         statistics.batch_execution = self.execution.batch_statistics();
         statistics.prefill_suspend_s = self.execution.workspace_save_s();
         statistics.prefill_resume_s = self.execution.workspace_restore_s();
-        let free_bytes = self.cached_free_bytes();
+        let free = self.cached_free_bytes();
+        let free_bytes = free.map(|(gpu, host)| gpu.min(host));
         let active_kv = self.execution.active_kv_bytes();
         let device_prefix_bytes = self.prefix_cache.device.bytes;
-        let kv_cache_usage_ratio = free_bytes.and_then(|free| {
-            crate::scheduler::compute_kv_cache_usage_ratio(active_kv, free, device_prefix_bytes)
+        let host_prefix_bytes = self.prefix_cache.host.bytes;
+        let kv_cache_usage_ratio = free.and_then(|(gpu, host)| {
+            cuda_kv_cache_usage_ratio(
+                active_kv,
+                gpu,
+                host,
+                device_prefix_bytes,
+                host_prefix_bytes,
+                self.execution.is_integrated(),
+                self.memory_reserve_bytes,
+            )
         });
         statistics.backend_health = Some(crate::scheduler::BackendHealthStatistics {
             min_rank_free_bytes: free_bytes.unwrap_or(0),
@@ -97,15 +110,9 @@ impl ModelRuntime {
             device_prefix_entries: self.prefix_cache.device.entries.len(),
             device_prefix_bytes,
             host_prefix_entries: self.prefix_cache.host.entries.len(),
-            host_prefix_bytes: self.prefix_cache.host.bytes,
-            prefix_evictions: self
-                .prefix_statistics
-                .evictions
-                .saturating_add(self.cache_reclamation.device),
-            host_prefix_evictions: self
-                .prefix_statistics
-                .host_evictions
-                .saturating_add(self.cache_reclamation.host),
+            host_prefix_bytes,
+            prefix_evictions: self.prefix_evictions_total,
+            host_prefix_evictions: self.host_prefix_evictions_total,
             kv_cache_usage_ratio,
             ..Default::default()
         });
@@ -228,6 +235,9 @@ impl ModelRuntime {
             last_cache_trim: None,
             idle_warmup_stage: 0,
             last_free_bytes: std::cell::Cell::new(None),
+            prefix_evictions_total: 0,
+            host_prefix_evictions_total: 0,
+            memory_reserve_bytes: crate::scheduler::Options::default().memory_reserve_bytes,
         })
     }
     fn prepare_inputs(&self, tokens: &[u32], history: &[u32]) -> Result<()> {
@@ -532,6 +542,25 @@ pub fn run_model(
     ModelRuntime::load_with_options(manifest_path, options)?.benchmark(requests)
 }
 
+fn cuda_kv_cache_usage_ratio(
+    active_kv: usize,
+    gpu_free: usize,
+    host_free: usize,
+    device_prefix_bytes: usize,
+    host_prefix_bytes: usize,
+    integrated: bool,
+    reserve_bytes: usize,
+) -> Option<f64> {
+    let reclaimable_free = requests::max_reclaimable_free(
+        gpu_free,
+        host_free,
+        device_prefix_bytes,
+        host_prefix_bytes,
+        integrated,
+    );
+    crate::scheduler::compute_kv_cache_usage_ratio(active_kv, reclaimable_free, 0, reserve_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,5 +668,28 @@ mod tests {
             .write_all(serde_json::to_string_pretty(&result).unwrap().as_bytes())
             .unwrap();
         println!("{result}");
+    }
+
+    #[test]
+    fn cuda_kv_cache_usage_ratio_accounts_for_integrated_host_cache_and_reserve() {
+        // Unified memory (Orin): host prefix cache is reclaimable from the same pool as free RAM.
+        let orin =
+            cuda_kv_cache_usage_ratio(2 << 30, 3 << 30, 3 << 30, 1 << 30, 4 << 30, true, 1 << 30)
+                .unwrap();
+        // reclaimable_free = 3 + 1 + 4 = 8 GiB, available above 1 GiB reserve = 7 GiB -> 2 / (2 + 7).
+        assert!((orin - (2.0 / 9.0)).abs() < 1e-9);
+
+        // At reserve floor with no reclaimable prefix cache, an active node reports full occupancy.
+        assert_eq!(
+            cuda_kv_cache_usage_ratio(2 << 30, 1 << 30, 1 << 30, 0, 0, true, 1 << 30),
+            Some(1.0)
+        );
+
+        // Discrete GPU: GPU free + device cache is bounded independently from host free + host cache.
+        let discrete =
+            cuda_kv_cache_usage_ratio(3 << 30, 4 << 30, 32 << 30, 2 << 30, 8 << 30, false, 1 << 30)
+                .unwrap();
+        // min(4+2, 32+8) = 6 GiB, available above 1 GiB reserve = 5 GiB -> 3 / (3 + 5).
+        assert!((discrete - (3.0 / 8.0)).abs() < 1e-9);
     }
 }

@@ -599,6 +599,8 @@ impl ModelRuntime {
         };
         let count = evicted.len();
         if count > 0 {
+            self.host_prefix_evictions_total =
+                self.host_prefix_evictions_total.saturating_add(count);
             if let Some(ctx) = context {
                 ctx.statistics.host_evictions += count;
             } else {
@@ -685,6 +687,7 @@ impl ModelRuntime {
     }
     pub(super) fn evict_host_one_for_pressure(&mut self) -> bool {
         if self.prefix_cache.host.evict_one().is_some() {
+            self.host_prefix_evictions_total = self.host_prefix_evictions_total.saturating_add(1);
             self.cache_reclamation.host += 1;
             true
         } else {
@@ -764,6 +767,7 @@ impl ModelRuntime {
             entry.snapshot
         };
         recycled.push(source);
+        self.prefix_evictions_total = self.prefix_evictions_total.saturating_add(1);
         if let Some(ctx) = context {
             ctx.statistics.evictions += 1;
         } else {

@@ -2095,10 +2095,81 @@ mod tests {
                 .any(|c| c["choices"][0]["finish_reason"] == "stop"),
             "streaming EOS must emit finish_reason=stop"
         );
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert!(
+                chunk.get("metrics").is_none(),
+                "non-terminal streaming chunk must omit metrics when include_usage=true"
+            );
+        }
         assert_eq!(chunks.last().unwrap()["usage"]["prompt_tokens"], 11);
         assert!(chunks.last().unwrap()["metrics"]["queue_time_ms"].is_number());
         assert!(chunks.last().unwrap()["metrics"]["time_to_first_token_ms"].is_number());
         assert!(chunks.last().unwrap()["metrics"]["generation_time_ms"].is_number());
+        assert_eq!(activity.http_counters.completed.load(Ordering::Relaxed), 1);
+
+        // Streaming EOS without include_usage: metrics must attach to the finish_reason chunk.
+        let activity = Arc::new(Activity::default());
+        let (mut mailbox, mut client_rx) = self::mailbox();
+        mailbox.job.prepared.stream = true;
+        mailbox.job.prepared.include_usage = false;
+        mailbox.job.prepared.input.clear();
+        let (raw_tx, raw_rx) = mpsc::channel(16);
+        let task = tokio::spawn(postprocess::run_async_postprocessor(
+            Arc::clone(&codec),
+            Arc::from("test-model"),
+            mailbox.job,
+            11,
+            Arc::clone(&activity),
+            raw_rx,
+        ));
+        let mut tokens = ids.get_ids().to_vec();
+        tokens.push(eos);
+        raw_tx
+            .send(postprocess::RawEvent::Tokens(pipeline::Tokens {
+                tokens,
+                scores: vec![],
+            }))
+            .await
+            .unwrap();
+        raw_tx
+            .send(postprocess::RawEvent::Finish {
+                exhausted: false,
+                prefix: Default::default(),
+                speculation: Default::default(),
+            })
+            .await
+            .unwrap();
+        drop(raw_tx);
+        let mut chunks = Vec::new();
+        let mut completed = false;
+        while let Some(ev) = client_rx.recv().await {
+            match ev {
+                ModelEvent::Chunk(s) => chunks.push(serde_json::from_str::<Value>(&s).unwrap()),
+                ModelEvent::Complete(_) => {
+                    completed = true;
+                    break;
+                }
+                _ => panic!("unexpected stream event"),
+            }
+        }
+        task.await.unwrap();
+        assert!(
+            completed,
+            "streaming EOS without usage must terminate cleanly"
+        );
+        assert!(chunks.len() >= 2);
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert!(
+                chunk.get("metrics").is_none(),
+                "non-terminal streaming chunk must omit metrics"
+            );
+        }
+        let terminal = chunks.last().unwrap();
+        assert_eq!(terminal["choices"][0]["finish_reason"], "stop");
+        assert!(terminal.get("usage").is_none());
+        assert!(terminal["metrics"]["queue_time_ms"].is_number());
+        assert!(terminal["metrics"]["time_to_first_token_ms"].is_number());
+        assert!(terminal["metrics"]["generation_time_ms"].is_number());
         assert_eq!(activity.http_counters.completed.load(Ordering::Relaxed), 1);
 
         // Non-streaming EOS: must emit ModelEvent::Complete JSON with finish_reason="stop".

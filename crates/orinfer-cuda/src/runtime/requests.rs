@@ -91,6 +91,8 @@ impl ModelRuntime {
         self.scheduler_statistics = Default::default();
         self.execution.reset_batch_statistics();
         self.prefix_statistics = Default::default();
+        self.prefix_evictions_total = 0;
+        self.host_prefix_evictions_total = 0;
         self.iteration_costs.clear();
         self.sampled_lookup_costs.clear();
         self.dynamic_speculation = Default::default();
@@ -540,6 +542,7 @@ impl ModelRuntime {
     ) -> Result<bool> {
         self.reap_abandoned()?;
         options.validate()?;
+        self.memory_reserve_bytes = options.memory_reserve_bytes;
         if self.reserved_requests.len() >= options.max_active {
             return Ok(false);
         }
@@ -1624,6 +1627,7 @@ impl ModelRuntime {
         profile_mark("entry");
         self.reap_abandoned()?;
         options.validate()?;
+        self.memory_reserve_bytes = options.memory_reserve_bytes;
         self.dynamic_speculation
             .set_calibration_limit(options.target_tpot_ms / 1000.);
         self.prefill_alternative = None;

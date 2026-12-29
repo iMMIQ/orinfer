@@ -577,13 +577,17 @@ pub struct BackendHealthStatistics {
 }
 
 /// Active KV occupancy ratio in `[0.0, 1.0]`, counting reclaimable prefix cache
-/// as available headroom so idle warm nodes report `0.0`.
+/// as available headroom above `reserve_bytes` so idle warm nodes report `0.0`
+/// and reserve-saturated active nodes report `1.0`.
 pub fn compute_kv_cache_usage_ratio(
     active_bytes: usize,
     free_bytes: usize,
     reclaimable_prefix_bytes: usize,
+    reserve_bytes: usize,
 ) -> Option<f64> {
-    let available = free_bytes.saturating_add(reclaimable_prefix_bytes);
+    let available = free_bytes
+        .saturating_add(reclaimable_prefix_bytes)
+        .saturating_sub(reserve_bytes);
     let total = active_bytes.saturating_add(available);
     if total == 0 {
         return None;
@@ -862,14 +866,21 @@ mod tests {
     }
     #[test]
     fn kv_cache_usage_ratio_treats_reclaimable_prefix_cache_as_headroom() {
-        assert_eq!(compute_kv_cache_usage_ratio(0, 0, 0), None);
+        assert_eq!(compute_kv_cache_usage_ratio(0, 0, 0, 0), None);
+        assert_eq!(compute_kv_cache_usage_ratio(0, 512 << 20, 0, 1 << 30), None);
         assert_eq!(
-            compute_kv_cache_usage_ratio(0, 10 << 30, 6 << 30),
+            compute_kv_cache_usage_ratio(0, 10 << 30, 6 << 30, 1 << 30),
             Some(0.0)
         );
-        let ratio = compute_kv_cache_usage_ratio(4 << 30, 4 << 30, 2 << 30).unwrap();
+        let ratio = compute_kv_cache_usage_ratio(4 << 30, 4 << 30, 2 << 30, 0).unwrap();
         assert!((ratio - 0.4).abs() < 1e-9);
-        assert_eq!(compute_kv_cache_usage_ratio(8 << 30, 0, 0), Some(1.0));
+        let reserved = compute_kv_cache_usage_ratio(2 << 30, 3 << 30, 2 << 30, 1 << 30).unwrap();
+        assert!((reserved - (2.0 / 6.0)).abs() < 1e-9);
+        assert_eq!(
+            compute_kv_cache_usage_ratio(2 << 30, 1 << 30, 0, 1 << 30),
+            Some(1.0)
+        );
+        assert_eq!(compute_kv_cache_usage_ratio(8 << 30, 0, 0, 0), Some(1.0));
 
         assert_eq!(
             compute_peak_kv_usage_ratio(true, 10 << 30, 4 << 30, 14 << 30, 2 << 30),

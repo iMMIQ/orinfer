@@ -176,6 +176,7 @@ pub struct Runtime {
     pressure_offload_budget: offload::PressureOffloadBudget,
     health: HealthCounters,
     peak_available_bytes: std::cell::Cell<usize>,
+    memory_reserve_bytes: usize,
 }
 #[derive(Default)]
 struct HealthCounters {
@@ -431,6 +432,7 @@ impl Runtime {
             pressure_offload_budget: Default::default(),
             health: Default::default(),
             peak_available_bytes: std::cell::Cell::new(0),
+            memory_reserve_bytes: scheduler::Options::default().memory_reserve_bytes,
         })
     }
     pub fn expert_cache_statistics(&self) -> Option<crate::execution::ExpertCacheStatistics> {
@@ -461,7 +463,7 @@ impl Runtime {
             min_rank_free_bytes,
             device_prefix_bytes,
             peak,
-            memory::DEVICE_WORKSPACE,
+            memory::DEVICE_WORKSPACE.saturating_add(self.memory_reserve_bytes),
         );
         let (dspark_cost_cells, dspark_budget_balance_s) = self.speculation_policy.diagnostics();
         statistics.backend_health = Some(scheduler::BackendHealthStatistics {
@@ -710,6 +712,7 @@ impl Runtime {
         options: &scheduler::Options,
     ) -> Result<bool> {
         self.reap()?;
+        self.memory_reserve_bytes = options.memory_reserve_bytes;
         let total_tokens = self.validate_input(
             input.input_tokens,
             input.images,
@@ -767,7 +770,11 @@ impl Runtime {
                 protected,
                 protected_host,
             };
-            return memory::ensure_budget(&mut pressure, needed);
+            let admitted = memory::ensure_budget(&mut pressure, needed)?;
+            if !admitted {
+                self.statistics.admission_deferrals += 1;
+            }
+            return Ok(admitted);
         }
         let cached = matched.map_or(0, |hit| self.entry(hit).tokens.len());
         if input.input_tokens.len().saturating_sub(cached) > capacity {
@@ -803,6 +810,7 @@ impl Runtime {
             }
             // Let live owners progress while the scheduler waits for memory
             // to admit a cold prompt. Its aged memory guard prevents starvation.
+            self.statistics.admission_deferrals += 1;
             return Ok(false);
         }
         let mut pressure = AdmissionPressure {
@@ -810,11 +818,15 @@ impl Runtime {
             protected,
             protected_host,
         };
-        if memory::reclaim_one(&mut pressure)? {
-            memory::ensure_budget(&mut pressure, needed)
+        let admitted = if memory::reclaim_one(&mut pressure)? {
+            memory::ensure_budget(&mut pressure, needed)?
         } else {
-            self.team.has_budget(needed)
+            self.team.has_budget(needed)?
+        };
+        if !admitted {
+            self.statistics.admission_deferrals += 1;
         }
+        Ok(admitted)
     }
 
     pub fn start_request(
@@ -1314,6 +1326,7 @@ impl Runtime {
         maintenance: impl FnOnce(),
     ) -> Result<Vec<StepOutput>> {
         self.reap()?;
+        self.memory_reserve_bytes = options.memory_reserve_bytes;
         if requests.iter().any(|r| r.owner != self.owner || r.released) {
             return Err("Foreign or released A2 request".into());
         }
